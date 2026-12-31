@@ -8,9 +8,6 @@
 /// their tokens plus the newest tokens of the unfinished pool, and attends over those keys.
 namespace blood_serve.ptx_attn
 
-
-
-
 pub const HEADS: u64 = 16
 pub const KV_HEADS: u64 = 2
 pub const HEAD: u64 = 256
@@ -78,35 +75,6 @@ fn kern(name: str, count: u64, body: str) -> str {
 /// Flat thread id in `%r0`; `%p0` set and returned when it is beyond `total`.
 fn place(total: str) -> str {
     "mov.u32 %r0, %ctaid.x;\nmov.u32 %r1, %ntid.x;\nmov.u32 %r2, %tid.x;\nmad.lo.u32 %r0, %r1, %r0, %r2;\ncvt.u32.u64 %r3, $total;\nsetp.ge.u32 %p0, %r0, %r3;\n@%p0 ret;\n"
-}
-
-/// One thread one output row: `out[(t + off) * out_stride + row * 4]` is the dot of the
-/// `cols`-wide BF16 row `row` of `w` with `x[t * x_stride, +cols]`.
-/// Batch mode (`%d12` != 0): the row is `poss[t]` and the base moves by `seqs[t] * %d11`,
-/// for writing a sequence's cache; `%d9` is the sequence numbers, `%d10` the positions.
-fn dot_program() -> str {
-    // %d0 x, %d1 w, %d2 out, %d3 total, %d4 tokens, %d5 cols, %d6 x_stride, %d7 out_stride, %d8 off,
-    // %d9 seqs, %d10 poss, %d11 slot_stride, %d12 mode
-    let b = place("%d3")
-    b.push("cvt.u32.u64 %r10, %d4;\ndiv.u32 %r5, %r0, %r10;\nmul.lo.u32 %r6, %r5, %r10;\nsub.u32 %r7, %r0, %r6;\n")
-    b.push("cvt.u64.u32 %d19, %r7;\ncvt.u32.u64 %r11, %d6;\nmul.lo.u32 %r11, %r11, 4;\ncvt.u64.u32 %d13, %r11;\nmul.lo.u64 %d19, %d19, %d13;\nadd.u64 %d19, %d0, %d19;\n")
-    b.push("cvt.u32.u64 %r8, %d5;\nmul.lo.u32 %r9, %r5, %r8;\nadd.u32 %r9, %r9, %r9;\ncvt.u64.u32 %d13, %r9;\nadd.u64 %d13, %d1, %d13;\n")
-    b.push("mov.u64 %d30, 0;\n")
-    b.push("cvt.u32.u64 %r20, %d12;\nsetp.eq.u32 %p6, %r20, 0;\n@%p6 bra dot_row;\n")
-    b.push("mul.wide.u32 %d20, %r7, 4;\nadd.u64 %d20, %d10, %d20;\nld.global.u32 %r21, [%d20];\n") // poss[t]
-    b.push("mul.wide.u32 %d20, %r7, 4;\nadd.u64 %d20, %d9, %d20;\nld.global.u32 %r22, [%d20];\n") // seqs[t]
-    b.push("cvt.u32.u64 %r20, %d11;\nmul.wide.u32 %d30, %r22, %r20;\n")
-    b.push("mov.u32 %r7, %r21;\n")
-    b.push("dot_row:\n")
-    b.push("cvt.u32.u64 %r11, %d8;\nadd.u32 %r7, %r7, %r11;\ncvt.u64.u32 %d14, %r7;\ncvt.u32.u64 %r13, %d7;\nmul.lo.u32 %r13, %r13, 4;\ncvt.u64.u32 %d15, %r13;\nmul.lo.u64 %d14, %d14, %d15;\n")
-    b.push("add.u64 %d14, %d2, %d14;\nmul.wide.u32 %d15, %r5, 4;\nadd.u64 %d14, %d14, %d15;\nadd.u64 %d14, %d14, %d30;\n")
-    b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r12, %r8;\n")
-    b.push("dotloop:\nld.global.f32 %f1, [%d19];\n")
-    b.push("ld.global.u16 %h0, [%d13];\ncvt.u32.u16 %r16, %h0;\nshl.b32 %r16, %r16, 16;\nmov.b32 %f2, %r16;\n")
-    b.push("fma.rn.f32 %f0, %f1, %f2, %f0;\nadd.u64 %d19, %d19, 4;\nadd.u64 %d13, %d13, 2;\n")
-    b.push("sub.u32 %r12, %r12, 1;\nsetp.ne.u32 %p5, %r12, 0;\n@%p5 bra dotloop;\n")
-    b.push("st.global.f32 [%d14], %f0;\n")
-    kern("attn_dot", 13, b)
 }
 
 /// RMS norm, rope and write of every query, key and indexer-query head of every token:
@@ -370,90 +338,117 @@ fn sel_program() -> str {
     kern("attn_sel", 9, b)
 }
 
-/// One score per (token, query head, kept key): `dot(q, k) / 16`, plus the kept row maximum.
-/// Keys and queries are already normed and roped; the kept keys are the `counts[t]` token
-/// indices of `kept[t]`, which `attn_sel` chose (all of them while the sequence fits the
-/// budget). Probabilities are packed: `probs[(t * 16 + h) * MAXKEEP + j]`, `j < counts[t]`.
-/// Batch mode (`%d10` != 0): the keys of sequence `seqs[t]` are at `kc + seqs[t] * %d9`;
-/// `%d7` is the sequence numbers, `%d8` the positions.
-fn scores_program() -> str {
-    // %d0 qn, %d1 kc, %d2 probs, %d3 pmax, %d4 len, %d5 tokens, %d6 slots,
-    // %d7 seqs, %d8 poss, %d9 k_slot_stride, %d10 mode, %d11 kept, %d12 counts
-    let b = place("%d5")
-    b.push("div.u32 %r4, %r0, 16;\nmul.lo.u32 %r5, %r4, 16;\nsub.u32 %r6, %r0, %r5;\n")
-    b.push("mul.wide.u32 %d13, %r4, 4;\nadd.u64 %d13, %d12, %d13;\nld.global.u32 %r13, [%d13];\n")
-    b.push("mul.wide.u32 %d19, %r4, 8204;\nadd.u64 %d19, %d11, %d19;\n")
-    b.push("mul.wide.u32 %d12, %r4, 16384;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d13, %r6, 1024;\nadd.u64 %d12, %d12, %d13;\n")
-    b.push("mov.u64 %d30, 0;\n")
-    b.push("cvt.u32.u64 %r20, %d10;\nsetp.eq.u32 %p4, %r20, 0;\n@%p4 bra scores_row;\n")
-    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d7, %d20;\nld.global.u32 %r21, [%d20];\n")
-    b.push("cvt.u32.u64 %r22, %d9;\nmul.wide.u32 %d30, %r21, %r22;\n")
-    b.push("scores_row:\n")
-    b.push("div.u32 %r14, %r6, 8;\nmul.lo.u32 %r14, %r14, 1024;\ncvt.u64.u32 %d14, %r14;\n")
-    b.push("add.u32 %r17, %r5, %r6;\nmul.lo.u32 %r18, %r17, 2051;\nshl.b32 %r18, %r18, 2;\ncvt.u64.u32 %d18, %r18;\nadd.u64 %d18, %d2, %d18;\n")
-    b.push("mov.f32 %f0, 0fFF800000;\nmov.u32 %r15, 0;\n")
-    b.push("keyloop:\n")
-    b.push("mul.wide.u32 %d20, %r15, 4;\nadd.u64 %d20, %d19, %d20;\nld.global.u32 %r20, [%d20];\n")
-    b.push("mul.wide.u32 %d15, %r20, 2048;\nadd.u64 %d15, %d1, %d15;\nadd.u64 %d15, %d15, %d14;\nadd.u64 %d15, %d15, %d30;\n")
-    b.push("mov.u64 %d16, %d15;\nmov.u64 %d17, %d12;\nmov.f32 %f1, 0f00000000;\nmov.u32 %r16, 256;\n")
-    b.push("dotloop:\n")
-    b.push("ld.global.f32 %f2, [%d17];\nld.global.f32 %f3, [%d16];\nfma.rn.f32 %f1, %f2, %f3, %f1;\n")
-    b.push("add.u64 %d17, %d17, 4;\nadd.u64 %d16, %d16, 4;\n")
-    b.push("sub.u32 %r16, %r16, 1;\nsetp.ne.u32 %p1, %r16, 0;\n@%p1 bra dotloop;\n")
-    b.push("mul.rn.f32 %f1, %f1, 0f3D800000;\n")
-    b.push("mul.wide.u32 %d20, %r15, 4;\nadd.u64 %d20, %d18, %d20;\nst.global.f32 [%d20], %f1;\n")
-    b.push("max.f32 %f0, %f1, %f0;\n")
-    b.push("add.u32 %r15, %r15, 1;\nsetp.ne.u32 %p3, %r15, %r13;\n@%p3 bra keyloop;\n")
-    b.push("mul.wide.u32 %d18, %r17, 4;\nadd.u64 %d18, %d3, %d18;\nst.global.f32 [%d18], %f0;\n")
-    kern("attn_scores", 13, b)
+/// The attention itself: scores, softmax, the values' sum and the gate, for `heads` query heads of
+/// one token that use the same keys. A group is 256 threads: each of its eight warps has every
+/// eighth block of `keys` kept keys, and a lane has eight of the 256 channels. `ctaid.x` is the
+/// block of heads and `ctaid.y` the token. `%d0` the queries, `%d1` and `%d2` the key and value caches,
+/// `%d3` the kept keys (`MAXKEEP` u32 a token), `%d4` how many, `%d5` the tokens' sequences, `%r6`
+/// bytes from one sequence's cache to the next, `%r7` 0 for a single sequence, `%d8` the query
+/// product, whose odd halves are the gates, `%d9` out. The score is `dot(q, k) / 16`.
+fn heads_program(heads: u64, keys: u64) -> str {
+    // Shared memory, for each head: a score for each kept key, later the warps' sums of the 256
+    // channels. Then for each head a number of each warp: the largest score, later the sum of the shares.
+    let room: u64 = 8208
+    let b = ".shared .align 16 .b8 sh[${heads * (room + 32)}];\n${blood_serve.ptx.warps()}mov.u32 %r25, sh;\nsetp.eq.u32 %p1, %r21, 0;\nmov.u32 %r30, %ctaid.y;\nmov.u32 %r31, %ctaid.x;\nmul.lo.u32 %r31, %r31, $heads;\n"
+    b.push("mul.wide.u32 %d20, %r30, ${MAXKEEP * 4};\nadd.u64 %d20, %d20, %d3;\nmul.wide.u32 %d21, %r30, 4;\nadd.u64 %d22, %d21, %d4;\nld.global.u32 %r33, [%d22];\nsub.u32 %r36, %r33, 1;\n")
+    b.push("mov.u64 %d23, 0;\nsetp.ne.u32 %p2, %r7, 0;\nadd.u64 %d22, %d21, %d5;\n@%p2 ld.global.u32 %r34, [%d22];\n@%p2 mul.wide.u32 %d23, %r34, %r6;\n")
+    b.push("shr.u32 %r32, %r31, 3;\nmul.wide.u32 %d24, %r32, 1024;\nadd.u64 %d23, %d23, %d24;\nmul.wide.u32 %d24, %r21, 32;\nadd.u64 %d23, %d23, %d24;\nadd.u64 %d1, %d1, %d23;\nadd.u64 %d2, %d2, %d23;\n")
+    b.push("mul.wide.u32 %d25, %r30, 16384;\nmul.wide.u32 %d26, %r31, 1024;\nadd.u64 %d25, %d25, %d26;\nadd.u64 %d9, %d9, %d25;\nadd.u64 %d25, %d25, %d0;\nadd.u64 %d25, %d25, %d24;\n")
+    for h in 0..heads { b.push("${blood_serve.ptx.load_floats(10 + h * 8, 8, "%d25", h * 1024)}mov.f32 %f${200 + h}, 0fFF800000;\n") }
+    b.push("mul.lo.u32 %r38, %r23, $keys;\n")
+    b.push(key_rounds("score", "%d1", keys, scores_round(heads, keys, room)))
+    for h in 0..heads { b.push("shl.b32 %r40, %r23, 2;\nadd.u32 %r40, %r40, %r25;\n@%p1 st.shared.f32 [%r40+${heads * room + h * 32}], %f${200 + h};\n") }
+    b.push("bar.sync 0;\n")
+    for h in 0..heads {
+        b.push(warp_numbers(220, heads * room + h * 32))
+        for i in 1..8u64 { b.push("max.f32 %f220, %f220, %f${220 + i};\n") }
+        b.push("mov.f32 %f${200 + h}, %f220;\nmov.f32 %f${210 + h}, 0f00000000;\n")
+    }
+    b.push(blood_serve.ptx.clear_floats(160, heads * 8))
+    b.push(key_rounds("value", "%d2", keys, values_round(heads, keys, room)))
+    b.push("bar.sync 0;\nshl.b32 %r41, %r23, 10;\nshl.b32 %r42, %r21, 5;\nadd.u32 %r41, %r41, %r42;\nadd.u32 %r41, %r41, %r25;\n")
+    for h in 0..heads {
+        for i in 0..2u64 {
+            let f = 160 + h * 8 + i * 4
+            b.push("st.shared.v4.f32 [%r41+${h * room + i * 16}], {%f$f, %f${f + 1}, %f${f + 2}, %f${f + 3}};\n")
+        }
+        b.push("@%p1 st.shared.f32 [%r40+${heads * room + h * 32}], %f${210 + h};\n")
+    }
+    // Now a thread finishes one channel of each head.
+    b.push("bar.sync 0;\nshl.b32 %r43, %r21, 3;\nadd.u32 %r43, %r43, %r23;\nshl.b32 %r44, %r43, 2;\nadd.u32 %r44, %r44, %r25;\nmul.wide.u32 %d27, %r43, 4;\nadd.u64 %d9, %d9, %d27;\n")
+    b.push("mul.wide.u32 %d28, %r30, 32768;\nadd.u64 %d28, %d28, %d8;\nmul.wide.u32 %d29, %r31, 2048;\nadd.u64 %d28, %d28, %d29;\nadd.u64 %d28, %d28, %d27;\n")
+    for h in 0..heads { b.push("ld.global.f32 %f${250 + h}, [%d28+${h * 2048 + 1024}];\n") }
+    for h in 0..heads {
+        b.push("${warp_numbers(220, heads * room + h * 32)}${blood_serve.ptx.sum8(220)}")
+        for w in 0..8u64 { b.push("ld.shared.f32 %f${230 + w}, [%r44+${h * room + w * 1024}];\n") }
+        b.push("${blood_serve.ptx.sum8(230)}div.rn.f32 %f230, %f230, %f220;\n${blood_serve.ptx.sigmoid(250 + h, 250 + h)}mul.rn.f32 %f230, %f230, %f${250 + h};\nst.global.f32 [%d9+${h * 1024}], %f230;\n")
+    }
+    blood_serve.ptx.kernel("attn_heads_$heads", 10, b)
 }
 
-/// Softmax over the kept keys and the value sum: one thread 64 output channels of one head.
-/// The kept keys are the `counts[t]` token indices of `kept[t]`, packed as the probabilities.
-/// Batch mode (`%d10` != 0): the values of sequence `seqs[t]` are at `vc + seqs[t] * %d9`;
-/// `%d7` is the sequence numbers, `%d8` the positions.
-fn out_program() -> str {
-    // %d0 probs, %d1 pmax, %d2 vc, %d3 att, %d4 len, %d5 tokens, %d6 slots,
-    // %d7 seqs, %d8 poss, %d9 v_slot_stride, %d10 mode, %d11 kept, %d12 counts
-    let b = place("%d5")
-    b.push("div.u32 %r4, %r0, 64;\nrem.u32 %r5, %r0, 64;\ndiv.u32 %r6, %r5, 4;\nrem.u32 %r7, %r5, 4;\n")
-    b.push("mul.wide.u32 %d13, %r4, 4;\nadd.u64 %d13, %d12, %d13;\nld.global.u32 %r13, [%d13];\n")
-    b.push("mul.wide.u32 %d12, %r4, 16384;\nadd.u64 %d12, %d3, %d12;\nmul.wide.u32 %d13, %r6, 1024;\nadd.u64 %d12, %d12, %d13;\n")
-    b.push("mul.wide.u32 %d13, %r7, 256;\nadd.u64 %d12, %d12, %d13;\n")
-    b.push("div.u32 %r8, %r6, 8;\nmul.lo.u32 %r8, %r8, 1024;\nmul.lo.u32 %r7, %r7, 256;\n")
-    b.push("mov.u64 %d30, 0;\n")
-    b.push("cvt.u32.u64 %r20, %d10;\nsetp.eq.u32 %p3, %r20, 0;\n@%p3 bra out_row;\n")
-    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d7, %d20;\nld.global.u32 %r21, [%d20];\n")
-    b.push("cvt.u32.u64 %r22, %d9;\nmul.wide.u32 %d30, %r21, %r22;\n")
-    b.push("out_row:\n")
-    b.push("mov.u32 %r9, 0;\nadd.u32 %r9, %r9, %r8;\nadd.u32 %r9, %r9, %r7;\n")
-    b.push("mul.lo.u32 %r14, %r4, 16;\nadd.u32 %r14, %r14, %r6;\n")
-    b.push("mul.lo.u32 %r16, %r14, 2051;\nshl.b32 %r16, %r16, 2;\n")
-    b.push("cvt.u64.u32 %d14, %r16;\nadd.u64 %d14, %d0, %d14;\n")
-    b.push("mul.wide.u32 %d15, %r14, 4;\nadd.u64 %d15, %d1, %d15;\nld.global.f32 %f0, [%d15];\n")
-    b.push("mov.u32 %r17, %r13;\nmov.f32 %f1, 0f00000000;\n")
-    b.push("sumloop:\n")
-    b.push("ld.global.f32 %f2, [%d14];\nsub.rn.f32 %f2, %f2, %f0;\nmul.rn.f32 %f2, %f2, 0f3FB8AA3B;\nex2.approx.f32 %f2, %f2;\nadd.rn.f32 %f1, %f1, %f2;\n")
-    b.push("add.u64 %d14, %d14, 4;\n")
-    b.push("sub.u32 %r17, %r17, 1;\nsetp.ne.u32 %p1, %r17, 0;\n@%p1 bra sumloop;\n")
-    b.push("div.rn.f32 %f1, 0f3F800000, %f1;\n")
-    let acc = ""
-    for j in 0..64u64 { acc.push("mov.f32 %f${300 + j}, 0f00000000;\n") }
-    b.push(acc)
-    b.push("cvt.u64.u32 %d17, %r16;\nadd.u64 %d14, %d0, %d17;\n")
-    b.push("mul.wide.u32 %d19, %r4, 8204;\nadd.u64 %d19, %d11, %d19;\nmov.u64 %d21, %d19;\n")
-    b.push("cvt.u64.u32 %d23, %r9;\nadd.u64 %d23, %d2, %d23;\n")
-    b.push("mov.u32 %r17, %r13;\n")
-    b.push("keyloop:\n")
-    b.push("ld.global.f32 %f2, [%d14];\nsub.rn.f32 %f2, %f2, %f0;\nmul.rn.f32 %f2, %f2, 0f3FB8AA3B;\nex2.approx.f32 %f2, %f2;\n")
-    b.push("ld.global.u32 %r20, [%d21];\nadd.u64 %d21, %d21, 4;\n")
-    b.push("mul.wide.u32 %d16, %r20, 2048;\nadd.u64 %d16, %d16, %d23;\nadd.u64 %d16, %d16, %d30;\n")
-    for j in 0..64u64 { b.push("ld.global.f32 %f${400 + j}, [%d16+${j * 4}];\n") }
-    for j in 0..64u64 { b.push("fma.rn.f32 %f${300 + j}, %f2, %f${400 + j}, %f${300 + j};\n") }
-    b.push("add.u64 %d14, %d14, 4;\n")
-    b.push("sub.u32 %r17, %r17, 1;\nsetp.ne.u32 %p2, %r17, 0;\n@%p2 bra keyloop;\n")
-    for j in 0..64u64 { b.push("mul.rn.f32 %f${300 + j}, %f${300 + j}, %f1;\nst.global.f32 [%d12+${j * 4}], %f${300 + j};\n") }
-    kern("attn_out", 13, b)
+/// The numbers of the eight warps at `offset` in shared memory, in `%f<to>` and the next seven.
+fn warp_numbers(to: u64, offset: u64) -> str {
+    let b = ""
+    for i in 0..2u64 {
+        let f = to + i * 4
+        b.push("ld.shared.v4.f32 {%f$f, %f${f + 1}, %f${f + 2}, %f${f + 3}}, [%r25+${offset + i * 16}];\n")
+    }
+    b
+}
+
+/// Runs `body` for the kept keys of this warp, `keys` a round. In `body` the rows of the cache at
+/// `from` are in `%f<50 + 8 * u>`, their places among the kept keys in `%r<110 + u>`, and `%p<10 + u>`
+/// tells whether there is a key `u`; if not, the last key stands in. The next round's key numbers
+/// are loaded with this round's rows, so that a round waits for memory once.
+fn key_rounds(label: str, from: str, keys: u64, body: str) -> str {
+    let next = ""
+    for u in 0..keys {
+        next.push("add.u32 %r${120 + u}, %r35, $u;\nmin.u32 %r${120 + u}, %r${120 + u}, %r36;\nmul.wide.u32 %d30, %r${120 + u}, 4;\nadd.u64 %d30, %d30, %d20;\nld.global.u32 %r${100 + u}, [%d30];\n")
+    }
+    let b = "mov.u32 %r35, %r38;\nsetp.ge.u32 %p2, %r35, %r33;\n@%p2 bra ${label}_done;\n$next$label:\n"
+    for u in 0..keys {
+        b.push("mov.u32 %r${110 + u}, %r${120 + u};\nadd.u32 %r37, %r35, $u;\nsetp.lt.u32 %p${10 + u}, %r37, %r33;\n")
+        b.push("mul.wide.u32 %d31, %r${100 + u}, ${KROWS * 4};\nadd.u64 %d31, %d31, $from;\n${blood_serve.ptx.load_floats(50 + u * 8, 8, "%d31", 0)}")
+    }
+    b.push("add.u32 %r35, %r35, ${keys * 8};\n$next${body}setp.lt.u32 %p2, %r35, %r33;\n@%p2 bra $label;\n${label}_done:\n")
+    b
+}
+
+/// The scores of a round's keys: to shared memory, and the largest so far of head `h` in `%f<200 + h>`.
+fn scores_round(heads: u64, keys: u64, room: u64) -> str {
+    let b = ""
+    let sums: Vec<u64> = []
+    for h in 0..heads {
+        for u in 0..keys {
+            let s = 120 + h * keys + u
+            sums.push(s)
+            b.push("mul.rn.f32 %f$s, %f${10 + h * 8}, %f${50 + u * 8};\n")
+            for i in 1..8u64 { b.push("fma.rn.f32 %f$s, %f${10 + h * 8 + i}, %f${50 + u * 8 + i}, %f$s;\n") }
+        }
+    }
+    b.push(blood_serve.ptx.sum_lanes(sums, 1))
+    for u in 0..keys {
+        b.push("shl.b32 %r39, %r${110 + u}, 2;\nadd.u32 %r39, %r39, %r25;\nand.pred %p3, %p1, %p${10 + u};\n")
+        for h in 0..heads {
+            let s = 120 + h * keys + u
+            b.push("mul.rn.f32 %f$s, %f$s, 0f3D800000;\n@%p3 st.shared.f32 [%r39+${h * room}], %f$s;\n@%p${10 + u} max.f32 %f${200 + h}, %f${200 + h}, %f$s;\n")
+        }
+    }
+    b
+}
+
+/// Adds a round's values times their shares to head `h`'s eight channels from `%f<160 + 8 * h>` on,
+/// and the shares to `%f<210 + h>`. A share is `exp(score - largest)`; the division by their sum comes last.
+fn values_round(heads: u64, keys: u64, room: u64) -> str {
+    let b = ""
+    for u in 0..keys {
+        b.push("shl.b32 %r39, %r${110 + u}, 2;\nadd.u32 %r39, %r39, %r25;\n")
+        for h in 0..heads {
+            b.push("ld.shared.f32 %f2, [%r39+${h * room}];\nsub.rn.f32 %f2, %f2, %f${200 + h};\nmul.rn.f32 %f2, %f2, 0f3FB8AA3B;\nex2.approx.f32 %f2, %f2;\nselp.f32 %f2, %f2, 0f00000000, %p${10 + u};\nadd.rn.f32 %f${210 + h}, %f${210 + h}, %f2;\n")
+            for i in 0..8u64 { b.push("fma.rn.f32 %f${160 + h * 8 + i}, %f2, %f${50 + u * 8 + i}, %f${160 + h * 8 + i};\n") }
+        }
+    }
+    b
 }
 
 /// Turns the `attn_sel` output into floats so the host can read it: threads `0..keptn`
@@ -470,27 +465,10 @@ fn keepf_program() -> str {
     kern("attn_keepf", 6, b)
 }
 
-/// The per-head gate: `att[i] *= sigmoid(gate[i])`, the gate living in the odd half of `qfull`.
-fn gate_program() -> str {
-    // %d0 att, %d1 qfull, %d2 total
-    let b = place("%d2")
-    b.push("div.u32 %r4, %r0, 4096;\nrem.u32 %r5, %r0, 4096;\n")
-    b.push("div.u32 %r6, %r5, 256;\nrem.u32 %r7, %r5, 256;\n")
-    b.push("mul.wide.u32 %d12, %r4, 32768;\nadd.u64 %d12, %d1, %d12;\n")
-    b.push("mul.wide.u32 %d13, %r6, 2048;\nadd.u64 %d12, %d12, %d13;\nadd.u64 %d12, %d12, 1024;\n")
-    b.push("mul.wide.u32 %d14, %r7, 4;\nadd.u64 %d12, %d12, %d14;\n")
-    b.push("ld.global.f32 %f0, [%d12];\n")
-    b.push("mul.rn.f32 %f0, %f0, 0fBFB8AA3B;\nex2.approx.f32 %f0, %f0;\n")
-    b.push("add.rn.f32 %f0, %f0, 0f3F800000;\ndiv.rn.f32 %f1, 0f3F800000, %f0;\n")
-    b.push("mul.wide.u32 %d13, %r4, 16384;\nadd.u64 %d13, %d0, %d13;\nmul.wide.u32 %d14, %r5, 4;\nadd.u64 %d13, %d13, %d14;\n")
-    b.push("ld.global.f32 %f2, [%d13];\nmul.rn.f32 %f2, %f2, %f1;\nst.global.f32 [%d13], %f2;\n")
-    kern("attn_gate", 3, b)
-}
-
 /// Every program of the attention block, as one PTX text.
 pub fn program() -> str {
     let products = "${blood_serve.ptx_split.programs("attn_in", EMBED, false)}${blood_serve.ptx_split.programs("attn_back", HEADS * HEAD, false)}"
-    "$products${dot_program()}${post_program()}${pool_program()}${iscore_program()}${sel_program()}${scores_program()}${out_program()}${keepf_program()}${gate_program()}"
+    "$products${post_program()}${pool_program()}${iscore_program()}${sel_program()}${heads_program(1, 8)}${heads_program(4, 4)}${keepf_program()}"
 }
 
 /// The rope table: 64 floats a position, pair `j` at `[pos * 64 + j * 2]` and `+ 1`, the cos and
@@ -562,7 +540,7 @@ pub fn cache_new(slots: u64) -> Cache needs { blood_serve.gpu.Accelerator } fail
 }
 
 /// The scratch buffers the attention programs share, reserved once by the caller and passed to
-/// `launch` for every call. Sized for `tokens` tokens and `maxp` pools: `probs` and `kept` hold
+/// `launch` for every call. Sized for `tokens` tokens and `maxp` pools: `kept` holds
 /// the most tokens one query can keep, `iscore` the `maxp` pool scores of every token.
 pub struct Scratch {
     pub qfull: u64,
@@ -571,8 +549,6 @@ pub struct Scratch {
     pub qn: u64,
     pub iqbuf: u64,
     pub att: u64,
-    pub probs: u64,
-    pub pmax: u64,
     pub iscore: u64,
     pub selbuf: u64,
     pub kept: u64,
@@ -588,8 +564,6 @@ pub fn scratch_new(tokens: u64, maxp: u64) -> Scratch needs { blood_serve.gpu.Ac
         qn: reserve(tokens * HEADS * HEAD * 4)?,
         iqbuf: reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?,
         att: reserve(tokens * HEADS * HEAD * 4)?,
-        probs: reserve(tokens * HEADS * MAXKEEP * 4)?,
-        pmax: reserve(tokens * HEADS * 4)?,
         iscore: reserve(tokens * maxp * 4)?,
         selbuf: reserve(tokens * (SELPOOLS + 128) * 4)?,
         kept: reserve(tokens * MAXKEEP * 4)?,
@@ -599,7 +573,7 @@ pub fn scratch_new(tokens: u64, maxp: u64) -> Scratch needs { blood_serve.gpu.Ac
 
 /// Releases the scratch `scratch_new` reserved.
 pub fn scratch_free(s: Scratch) needs { blood_serve.gpu.Accelerator } {
-    for a in [s.qfull, s.ktmp, s.iqraw, s.qn, s.iqbuf, s.att, s.probs, s.pmax, s.iscore, s.selbuf, s.kept, s.counts] { blood_serve.gpu.Accelerator.release(a) }
+    for a in [s.qfull, s.ktmp, s.iqraw, s.qn, s.iqbuf, s.att, s.iscore, s.selbuf, s.kept, s.counts] { blood_serve.gpu.Accelerator.release(a) }
 }
 
 fn product(name: str, x: u64, x_stride: u64, w: u64, rows: u64, n: u64, o: blood_serve.ptx_split.To)
@@ -650,12 +624,12 @@ fn cached(at: u64, stride: u64, slot_stride: u64, seqs: u64, poss: u64, len: u64
 /// at `x_at` writing `tokens * EMBED` floats to `out_at`. The keys, values and indexer rows
 /// live at `k_at`, `v_at`, `raw_at`, `pooled_at`. One sequence's own cache passes its
 /// positions from `len` with `mode` 0; a pool of sequences passes the per-token sequence
-/// numbers and positions at `seqs_at` and `poss_at`, `slot_stride` bytes per slot, `slots`
-/// slots and `mode` 1. `maxp` is the pool count of the cache: `(len + tokens + POOL - 1) / POOL`
+/// numbers and positions at `seqs_at` and `poss_at`, `slot_stride` bytes per slot,
+/// and `mode` 1. `maxp` is the pool count of the cache: `(len + tokens + POOL - 1) / POOL`
 /// for one sequence, `(maxlen + POOL - 1) / POOL` for a pool, where `maxlen` is the largest
 /// position any token reaches.
 pub fn launch(w: Weights, rope: u64, s: Scratch, k_at: u64, v_at: u64, raw_at: u64, pooled_at: u64,
-    slot_stride: u64, slots: u64, seqs_at: u64, poss_at: u64, len: u64, maxp: u64,
+    slot_stride: u64, seqs_at: u64, poss_at: u64, len: u64, maxp: u64,
     x_at: u64, out_at: u64, tokens: u64, mode: u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
     project_q(w, s, x_at, tokens)?
     project_k(w, s, x_at, tokens)?
@@ -666,9 +640,9 @@ pub fn launch(w: Weights, rope: u64, s: Scratch, k_at: u64, v_at: u64, raw_at: u
     go("attn_pool", tokens, [raw_at, pooled_at, w.ik_norm, rope, len, tokens, seqs_at, poss_at, slot_stride, slot_stride, mode])?
     go("attn_iscore", tokens * maxp, [s.iqbuf, pooled_at, s.iscore, maxp, tokens, len, seqs_at, poss_at, slot_stride, mode])?
     go("attn_sel", tokens, [s.iscore, s.selbuf, s.kept, s.counts, len, tokens, poss_at, mode, maxp])?
-    go("attn_scores", tokens * HEADS, [s.qn, k_at, s.probs, s.pmax, len, tokens * HEADS, slots, seqs_at, poss_at, slot_stride, mode, s.kept, s.counts])?
-    go("attn_out", tokens * HEADS * 4, [s.probs, s.pmax, v_at, s.att, len, tokens * HEADS * 4, slots, seqs_at, poss_at, slot_stride, mode, s.kept, s.counts])?
-    go("attn_gate", tokens * HEADS * HEAD, [s.att, s.qfull, tokens * HEADS * HEAD])?
+    // Few tokens: a group for each head, so that more of the GPU works on them. Many: four heads share the reads.
+    let heads: u64 = if tokens <= 4 { 1 } else { 4 }
+    blood_serve.gpu.Accelerator.start("attn_heads_$heads", (HEADS / heads, tokens), (256, 1), [s.qn, k_at, v_at, s.kept, s.counts, seqs_at, slot_stride, mode, s.qfull, s.att]) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     project_o(w, s, out_at, tokens)?
 }
 
@@ -684,7 +658,7 @@ pub fn run(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens: u64,
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
-    launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, c.slots, 0, 0, len, maxp, xbuf, obuf, tokens, 0)?
+    launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, 0, 0, len, maxp, xbuf, obuf, tokens, 0)?
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     scratch_free(s)
     for a in [xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
@@ -704,7 +678,7 @@ pub fn run_keep(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens:
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
-    launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, c.slots, 0, 0, len, maxp, xbuf, obuf, tokens, 0)?
+    launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, 0, 0, len, maxp, xbuf, obuf, tokens, 0)?
     go("attn_keepf", tokens * MAXKEEP + tokens, [s.kept, keptf, s.counts, countsf, tokens * MAXKEEP, tokens])?
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     let kv = Vec.filled<f32>(tokens * MAXKEEP, 0.0f32)
@@ -741,7 +715,7 @@ pub fn run_seqs(w: Weights, rope: u64, k_at: u64, v_at: u64, raw_at: u64, pooled
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
-    launch(w, rope, s, k_at, v_at, raw_at, pooled_at, slot_stride, slots, seqs_at, poss_at, 0, maxp, xbuf, obuf, tokens, 1)?
+    launch(w, rope, s, k_at, v_at, raw_at, pooled_at, slot_stride, seqs_at, poss_at, 0, maxp, xbuf, obuf, tokens, 1)?
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     scratch_free(s)
     for a in [xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }

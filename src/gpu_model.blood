@@ -143,8 +143,6 @@ priv fn attn_scratch(mut allocs: Vec<u64>, nmax: u64, ctx: u64) -> blood_serve.p
         qn: take(mut allocs, nmax * H * HD * 4)?,
         iqbuf: take(mut allocs, nmax * blood_serve.ptx_attn.IDX_HEADS * blood_serve.ptx_attn.IDX_HEAD * 4)?,
         att: take(mut allocs, nmax * H * HD * 4)?,
-        probs: take(mut allocs, nmax * H * MK * 4)?,
-        pmax: take(mut allocs, nmax * H * 4)?,
         iscore: take(mut allocs, nmax * maxp * 4)?,
         selbuf: take(mut allocs, nmax * (blood_serve.ptx_attn.SELPOOLS + 128) * 4)?,
         kept: take(mut allocs, nmax * MK * 4)?,
@@ -226,7 +224,7 @@ pub fn load_opt(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64,
     }
     let ple = blood_serve.ple.State.new()
     let ple_dev: Option<blood_serve.ptxple.Dev> = if phys == m.ple_at {
-        .Some(blood_serve.ptxple.init(m.ple.weights)?)
+        .Some(blood_serve.ptxple.init(m.ple.weights, nmax)?)
     } else {
         .None
     }
@@ -357,13 +355,13 @@ priv fn attn_dev(w: blood_serve.ptx_attn.Weights, c: blood_serve.ptx_attn.Cache,
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     if len + n > c.slots { fail blood_serve.gpu.GpuError { why: "the cache is full" } }
     let maxp = (len + n + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
-    blood_serve.ptx_attn.launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, c.slots, 0, 0, len, maxp, x_at, out_at, n, 0) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+    blood_serve.ptx_attn.launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, 0, 0, len, maxp, x_at, out_at, n, 0) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
 }
 
 /// Runs the layer over the `n` rows of `WIDE` f32 in `l.x`, in place, waiting after every
 /// program so each one's wall-clock nanoseconds go to `parts`: the profiled version of `run`.
 /// The residual never crosses the bus between the mixer, the branch and the experts; layer 1's
-/// PLE runs its five programs on the device, and only the n-gram row lookup gathers on the host.
+/// PLE runs its programs on the device, and only the n-gram row lookup gathers on the host.
 pub fn run_timed(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, tokens: [u32], n: u64) -> Run
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
@@ -372,9 +370,7 @@ pub fn run_timed(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mo
     if l.phys == m.ple_at {
         let tp = std.time.wall_ns().to_u64()
         if l.ple_dev is .Some(d) {
-            let dv = d.clone()
-            let pr = blood_serve.ptxple.run(mut dv, files, m.ple.weights, m.ple.table, mut l.ple_state, tokens, l.x)?
-            l.ple_dev = .Some(dv)
+            let pr = blood_serve.ptxple.run(d, files, m.ple.weights, m.ple.table, mut l.ple_state, tokens, l.x)?
             let t1 = std.time.wall_ns().to_u64()
             parts.push(("ple_lookup", pr.lookup_ns))
             parts.push(("ple_device", t1 - tp - pr.lookup_ns))
@@ -428,9 +424,7 @@ pub fn run(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, t
     let t0 = std.time.wall_ns().to_u64()
     if l.phys == m.ple_at {
         if l.ple_dev is .Some(d) {
-            let dv = d.clone()
-            let _ = blood_serve.ptxple.run(mut dv, files, m.ple.weights, m.ple.table, mut l.ple_state, tokens, l.x)?
-            l.ple_dev = .Some(dv)
+            let _ = blood_serve.ptxple.run(d, files, m.ple.weights, m.ple.table, mut l.ple_state, tokens, l.x)?
         }
     }
     mix_go(l, l.attn_mix, n)?
@@ -477,7 +471,7 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, pool
             if maxlen > pool.ctx { fail blood_serve.gpu.GpuError { why: "the cache is full" } }
             let maxp = (maxlen + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
             blood_serve.ptx_attn.launch(w, l.attn_rope, s, cch.k, cch.v, cch.raw, cch.pooled,
-                pool.seq_bytes, pool.ctx, seqs_at, poss_at, 0, maxp, l.mixed, l.branch, n, 1) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+                pool.seq_bytes, seqs_at, poss_at, 0, maxp, l.mixed, l.branch, n, 1) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         } }
     }
     blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?

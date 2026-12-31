@@ -47,25 +47,17 @@ fn gndec(files: blood_serve.st.Files, name: str) -> Vec<f32> fails { blood_serve
     v
 }
 
-/// The kept set `attention.blood` chooses for token `t`: every pool of the highest scores
-/// (the same heap walk as `attention.top_pools`), plus the newest tokens of the unfinished
-/// pool. Returns a mark per token of the sequence.
-fn cpu_keep(files: blood_serve.st.Files, x: [f32], iqf: [f32], iq_norm: [f32], ik_norm: [f32],
-    eps: f32, t: u64, mut mark: [bool]) needs { std.tasks.Tasks } fails { blood_serve.ptx_attn.Error } {
-    let r = attention.Rope { dims: 64, base: 1.0e7, sections: [32, 0, 0, 0] }
-    let iw = attention.IndexerWeights {
-        q: forward.Dense { w: iqf[0..512 * 2048], inputs: 2048 },
-        k: forward.Dense { w: iqf[512 * 2048..640 * 2048], inputs: 2048 },
-        q_norm: iq_norm,
-        k_norm: ik_norm,
-        config: attention.Indexer { heads: 4, head_size: 128, top_k: 2048 },
-    }
-    // The raw indexer keys of every token, pooled every four tokens, exactly as `Cache.eval`.
-    let raw: Vec<f32> = Vec.filled(x.len() / 2048 * 128, 0.0f32)
-    for m in 0..x.len() / 2048 {
-        forward.apply(iw.k, x[m * 2048..(m + 1) * 2048], 0, mut raw[m * 128..(m + 1) * 128], 4)
-    }
-    let pools = (t + 1) / 4
+/// The rope `attention.blood` gives the indexer.
+fn rope() -> attention.Rope { attention.Rope { dims: 64, base: 1.0e7, sections: [32, 0, 0, 0] } }
+
+/// The indexer keys of `x`, pooled every four tokens, exactly as `Cache.eval`. A pool depends on
+/// its own four tokens only, so every token's choice can use the first pools of this one list.
+fn cpu_pools(x: [f32], iqf: [f32], ik_norm: [f32], eps: f32) -> Vec<f32> needs { std.tasks.Tasks } fails { blood_serve.ptx_attn.Error } {
+    let n = x.len() / 2048
+    let k = forward.Dense { w: iqf[512 * 2048..640 * 2048], inputs: 2048 }
+    let raw: Vec<f32> = Vec.filled(n * 128, 0.0f32)
+    for m in 0..n { forward.apply(k, x[m * 2048..(m + 1) * 2048], 0, mut raw[m * 128..(m + 1) * 128], 4) }
+    let pools = n / 4
     let pooled: Vec<f32> = Vec.filled(pools * 128, 0.0f32)
     for p in 0..pools {
         let mean: Vec<f32> = Vec.filled(128, 0.0f32)
@@ -75,17 +67,27 @@ fn cpu_keep(files: blood_serve.st.Files, x: [f32], iqf: [f32], iq_norm: [f32], i
         for j in 0..128 { mean[j] /= 4.0 }
         forward.rms_norm(mean.view_of(), ik_norm, eps, mut pooled[p * 128..(p + 1) * 128])
         // CPU pool_new ropes at state.len - POOL_SIZE = the pool's first position (4p).
-        attention.imrope(mut pooled[p * 128..(p + 1) * 128], 128, r,
+        attention.imrope(mut pooled[p * 128..(p + 1) * 128], 128, rope(),
             attention.Position { temporal: p * 4, height: p * 4, width: p * 4 })
     }
+    pooled
+}
+
+/// The kept set `attention.blood` chooses for token `t`: every pool of the highest scores
+/// (the same heap walk as `attention.top_pools`), plus the newest tokens of the unfinished
+/// pool. `pooled` is from `cpu_pools`. Sets a mark per token of the sequence.
+fn cpu_keep(pooled: [f32], x: [f32], iqf: [f32], iq_norm: [f32], eps: f32, t: u64, mut mark: [bool])
+    needs { std.tasks.Tasks } fails { blood_serve.ptx_attn.Error } {
+    let q = forward.Dense { w: iqf[0..512 * 2048], inputs: 2048 }
+    let pools = (t + 1) / 4
     // The query of token `t`, normed and roped.
     let iqr: Vec<f32> = Vec.filled(512, 0.0f32)
-    forward.apply(iw.q, x[t * 2048..(t + 1) * 2048], 0, mut iqr, 4)
+    forward.apply(q, x[t * 2048..(t + 1) * 2048], 0, mut iqr, 4)
     let iq: Vec<f32> = Vec.filled(512, 0.0f32)
     for h in 0..4 {
         forward.rms_norm(iqr[h * 128..(h + 1) * 128], iq_norm, eps, mut iq[h * 128..(h + 1) * 128])
     }
-    attention.imrope(mut iq, 128, r, attention.Position { temporal: t, height: t, width: t })
+    attention.imrope(mut iq, 128, rope(), attention.Position { temporal: t, height: t, width: t })
     let score: Vec<f32> = Vec.with_capacity<f32>(pools)
     for p in 0..pools {
         score.push(attention.index_score(iq.view_of(), pooled[p * 128..(p + 1) * 128], 128))
@@ -145,6 +147,7 @@ test "topk: layer 3 with 3000 tokens matches attention.blood within 1e-3 and kee
             // Within the budget every token is kept; past it the sets must match.
             let bad: u64 = 0
             let worst = 0.0f32
+            let pooled = cpu_pools(x.view_of(), iqf.view_of(), ik_norm.view_of(), eps)?
             for t in 0..n {
                 let cnt = cv[t].to_u64()
                 if t < 2051 {
@@ -154,7 +157,7 @@ test "topk: layer 3 with 3000 tokens matches attention.blood within 1e-3 and kee
                 let gmark: Vec<bool> = Vec.filled(t + 1, false)
                 for j in 0..cnt { gmark[kv[t * 2051 + j].to_u64()] = true }
                 let cmark: Vec<bool> = Vec.filled(t + 1, false)
-                cpu_keep(files, x.view_of(), iqf.view_of(), iq_norm.view_of(), ik_norm.view_of(), eps, t, mut cmark)?
+                cpu_keep(pooled.view_of(), x.view_of(), iqf.view_of(), iq_norm.view_of(), eps, t, mut cmark)?
                 let diff: u64 = 0
                 for j in 0..t + 1 { if gmark[j] != cmark[j] { diff += 1 } }
                 if diff != 0 { bad += 1; dbg("token $t differs in $diff keys"); if diff.to_f32() > worst { worst = diff.to_f32() } }

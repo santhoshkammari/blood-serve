@@ -52,7 +52,6 @@ pub struct Engine {
     /// Layer 1's PLE, per slot: the two-token context, the ring position, and the rings
     /// themselves (`slots` rows of `PLE_HIST` floats at `ple_rings`).
     pub ple_states: Vec<blood_serve.ple.State>,
-    pub ple_olds: Vec<u64>,
     pub ple_rings: u64,
     pub peak: u64,
     /// Every layer's weights when they stay loaded, else empty: then a pass loads one at a time.
@@ -98,16 +97,16 @@ priv fn layer_bytes(phys: u64, nmax: u64) -> u64 {
     } else {
         // The attention weights: q, k, v, o, the two norms, the fused indexer, its two norms, rope.
         b += 8192 * 2048 * 2 + 512 * 2048 * 2 * 2 + 4096 * 2048 * 2 + 256 * 2 * 2 + 640 * 2048 * 2 + 128 * 2 * 2 + nmax * 64 * 4
-        // The attention scratch: qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, then the
+        // The attention scratch: qfull, ktmp, iqraw, qn, iqbuf, att, then the
         // selection's iscore, selbuf, kept and counts.
         let mk = blood_serve.ptx_attn.MAXKEEP
-        b += nmax * (8192 * 4 + 512 * 4 + 640 * 4 + 16 * 256 * 4 + 4 * 128 * 4 + 16 * 256 * 4 + 16 * mk * 4 + 16 * 4)
+        b += nmax * (8192 * 4 + 512 * 4 + 640 * 4 + 16 * 256 * 4 + 4 * 128 * 4 + 16 * 256 * 4)
         b += nmax * (((nmax + 3) / 4) * 4 + (blood_serve.ptx_attn.SELPOOLS + 128) * 4 + mk * 4 + 4)
     }
     if phys == 1 {
-        // Layer 1's PLE: the two projections, the three norms, the conv, the scratch. The ring
-        // is pooled per slot in the base, not loaded with the layer.
-        b += 2048 * 8192 * 2 + 2048 * 2048 * 2 + 8192 * 4 * 3 + 32768 * 4 + (8192 + 2048 + 8192 * 2) * 4 + 384 + 128
+        // Layer 1's PLE: the two projections, the three norms, the conv, its own ring and the
+        // scratch. The rings of the slots are in the base.
+        b += 2048 * 8192 * 2 + 2048 * 2048 * 2 + 8192 * 4 * 3 + 32768 * 4 + 9 * 8192 * 4 + nmax * blood_serve.ptxple.TOKEN_BYTES
     }
     b
 }
@@ -156,11 +155,9 @@ pub fn open(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers: u64,
     blood_serve.gpu.Accelerator.write_floats(ple_rings, Vec.filled(slots * PLE_HIST, 0.0f32))?
     let lens: Vec<u64> = Vec.with_capacity<u64>(slots)
     let ple_states: Vec<blood_serve.ple.State> = Vec.with_capacity<blood_serve.ple.State>(slots)
-    let ple_olds: Vec<u64> = Vec.with_capacity<u64>(slots)
     for i in 0..slots {
         lens.push(0u64)
         ple_states.push(blood_serve.ple.State.new())
-        ple_olds.push(0u64)
     }
     let base = head_bytes(nmax) + state_bytes(n_layers, slots, nmax, ctx)
     let peak = base
@@ -176,7 +173,7 @@ pub fn open(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers: u64,
             layers.push(l)
         }
     }
-    Engine { hd, n_layers, pool, pass_buf, lens, ple_states, ple_olds, ple_rings, peak, layers, nmax, ctx }
+    Engine { hd, n_layers, pool, pass_buf, lens, ple_states, ple_rings, peak, layers, nmax, ctx }
 }
 
 /// Releases everything `open` reserved.
@@ -205,7 +202,6 @@ pub fn reset_slot(mut eng: Engine, slot: u64) needs { blood_serve.gpu.Accelerato
     blood_serve.gpu.Accelerator.write_floats(eng.ple_rings + slot * PLE_RING, Vec.filled(PLE_HIST, 0.0f32))?
     eng.lens[slot] = 0
     eng.ple_states[slot] = blood_serve.ple.State.new()
-    eng.ple_olds[slot] = 0
 }
 
 /// Starts one loaded layer over the pass's rows: layer 1's PLE first, then the layer itself.
@@ -214,8 +210,7 @@ priv fn run_layer(mut eng: Engine, l: blood_serve.gpu_model.Layer, files: blood_
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
     if l.phys == m.ple_at {
         if l.ple_dev is .Some(d) {
-            let dv = d.clone()
-            let _ = blood_serve.ptxple.run_seqs(mut dv, files, m.ple.weights, m.ple.table, mut eng.ple_states, eng.ple_rings, PLE_RING, mut eng.ple_olds, seqs, toks, l.x)?
+            blood_serve.ptxple.run_seqs(d, files, m.ple.weights, m.ple.table, mut eng.ple_states, eng.ple_rings, PLE_RING, seqs, toks, l.x)?
         }
     }
     let _ = blood_serve.gpu_model.run_batch(l, poss, toks.len(), blood_serve.gpustate.seqs_at(eng.pass_buf), blood_serve.gpustate.pos_at(eng.pass_buf), eng.pool, wait)?

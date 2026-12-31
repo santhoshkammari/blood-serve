@@ -1,196 +1,120 @@
 /// PTX programs for layer 1's PLE (per-layer embedding). The n-gram table stays on the CPU: it
-/// is about 41 GB over 128 shards, far too big for the GPU, so `run` looks the rows up with
-/// `ple.indices` and `ple.gather` and sends only the gathered rows. Everything after the lookup
-/// runs on the device, with the convolution history ring in GPU memory between calls. The maths
-/// follows `ple.apply` in `ple.blood`: BF16 weights, FP32 sums, the same order inside each dot.
+/// is about 41 GB over 128 shards, far too big for the GPU, so the rows are looked up with
+/// `ple.indices` and `ple.gather` and only the gathered ones are sent. Everything after the lookup
+/// runs on the device, with the history rings of the convolution in GPU memory between calls.
+/// The maths follows `ple.apply` in `ple.blood`: BF16 weights, FP32 sums.
 ///
-/// Five programs per token, in stream order: `ple_proj` (key and value projections), `ple_part`
-/// (partial sums of squares for the two norms and the gate dot), `ple_gate` (gate, gated values,
-/// their partial sums), `ple_norm` (normalized values), `ple_conv` (residual add, ring write).
+/// Three programs serve all rows of a pass: `ple_proj`, a `ptx_split` product with the key and the
+/// value matrix, `ple_gate`, the two norms, the gate, the gated and the normalized values, and
+/// `ple_conv`, the convolution over each sequence's history and the residual add.
 namespace blood_serve.ptxple
 
 priv const D: u64 = 2048
 priv const WIDTH: u64 = 8192
 priv const STREAMS: u64 = 4
-priv const NCHUNK: u64 = 8 // 2048 channels in chunks of 256
 priv const HISTORY: u64 = 9
 
-priv fn eps_hex() -> str { blood_serve.ptx.float(1.0e-6f32) }
-priv fn log2e_hex() -> str { blood_serve.ptx.float(1.4426950408889634f32) }
-priv fn inv_d_hex() -> str { blood_serve.ptx.float(1.0f32 / D.to_f32().sqrt()) }
-priv const ONE: str = "0f3F800000"
-priv const HALF: str = "0f3F000000"
-/// `1 / 2048`, as PTX writes it — computed, not typed by hand.
-priv fn inv_d_width() -> str { blood_serve.ptx.float(1.0f32 / D.to_f32()) }
+/// The scratch bytes of one row of a pass: its embedding, key, value, gated and normalized
+/// values, its sequence and the place of its sequence's oldest history row.
+pub const TOKEN_BYTES: u64 = (D * 2 + WIDTH * 3) * 4 + 8
 
-/// The key and value projections: one thread per output of the key (8192), the first 2048 of
-/// those also one output of the value, each a BF16 row against the token's 2048 gathered floats.
-priv fn proj_program() -> str {
-    let b = blood_serve.ptx.place("8192", "1")
-    b.push("mul.wide.u32 %d30, %r20, 4096;\nadd.u64 %d30, %d30, %d1;\nmov.u64 %d31, %d0;\n")
-    b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r31, 0;\npjp_k:\n")
-    b.push(proj_dot("pjp_k"))
-    b.push("mul.wide.u32 %d31, %r20, 4;\nadd.u64 %d31, %d31, %d3;\nst.global.f32 [%d31], %f0;\n")
-    b.push("setp.ge.u32 %p0, %r20, 2048;\n@%p0 ret;\n")
-    b.push("mul.wide.u32 %d30, %r20, 4096;\nadd.u64 %d30, %d30, %d2;\nmov.u64 %d31, %d0;\n")
-    b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r31, 0;\npjp_v:\n")
-    b.push(proj_dot("pjp_v"))
-    b.push("mul.wide.u32 %d31, %r20, 4;\nadd.u64 %d31, %d31, %d4;\nst.global.f32 [%d31], %f0;\n")
-    blood_serve.ptx.kernel("ple_proj", 5, b)
+/// The norms and the gate. A group is one stream (`ctaid.x`) of one row (`ctaid.y`), and a thread
+/// has eight channels. `%d0` keys, `%d1` x, `%d2` values, `%d3` to `%d5` the gains of the key, the
+/// query and the result, `%d6` gated out, `%d7` normalized out. The gate is
+/// `sigmoid(sign(score) * sqrt(|score|))` with `score = dot(norm(key), norm(x)) / sqrt(2048)`, and
+/// exactly 0.5 for a score of 0, as `ple.gate` has it.
+priv fn gate() -> str {
+    let mean = blood_serve.ptx.float(1.0f32 / D.to_f32())
+    let eps = blood_serve.ptx.float(1.0e-6f32)
+    // Shared memory: eight partial sums each of key^2, x^2, their product, and gated^2.
+    let b = ".shared .align 16 .b8 sh[128];\nmov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.x;\nmov.u32 %r22, %ctaid.y;\nmov.u32 %r23, sh;\n"
+    b.push("mul.wide.u32 %d20, %r20, 32;\nmul.wide.u32 %d21, %r22, 8192;\nadd.u64 %d21, %d21, %d20;\nadd.u64 %d2, %d2, %d21;\n")
+    b.push("mul.wide.u32 %d21, %r21, 8192;\nadd.u64 %d20, %d20, %d21;\n")
+    for g in 3..6u64 { b.push("add.u64 %d$g, %d$g, %d20;\n") }
+    b.push("mul.wide.u32 %d21, %r22, 32768;\nadd.u64 %d20, %d20, %d21;\n")
+    for g in [0u64, 1, 6, 7] { b.push("add.u64 %d$g, %d$g, %d20;\n") }
+    for g in 0..6u64 { b.push(blood_serve.ptx.load_floats(10 + g * 10, 8, "%d$g", 0)) }
+    b.push(blood_serve.ptx.clear_floats(0, 4))
+    for i in 0..8u64 {
+        b.push("fma.rn.f32 %f0, %f${10 + i}, %f${10 + i}, %f0;\nfma.rn.f32 %f1, %f${20 + i}, %f${20 + i}, %f1;\n")
+        b.push("mul.rn.f32 %f8, %f${10 + i}, %f${40 + i};\nmul.rn.f32 %f9, %f${20 + i}, %f${50 + i};\nfma.rn.f32 %f2, %f8, %f9, %f2;\n")
+    }
+    b.push("${blood_serve.ptx.sum_lanes([0, 1, 2], 8)}and.b32 %r24, %r20, 31;\nsetp.eq.u32 %p1, %r24, 0;\nshr.u32 %r25, %r20, 3;\nadd.u32 %r25, %r25, %r23;\n")
+    for s in 0..3u64 { b.push("@%p1 st.shared.f32 [%r25+${s * 32}], %f$s;\n") }
+    b.push("bar.sync 0;\n")
+    for s in 0..3u64 { b.push(partial_sums(70 + s * 8, s * 32)) }
+    for s in [70u64, 78] { b.push("mul.rn.f32 %f$s, %f$s, $mean;\nadd.rn.f32 %f$s, %f$s, $eps;\n${blood_serve.ptx.inverse_root(s, s)}") }
+    b.push("mul.rn.f32 %f4, %f86, %f70;\nmul.rn.f32 %f4, %f4, %f78;\nmul.rn.f32 %f4, %f4, ${blood_serve.ptx.float(1.0f32 / D.to_f32().sqrt())};\n")
+    b.push("abs.f32 %f5, %f4;\nmax.f32 %f5, %f5, $eps;\nsqrt.rn.f32 %f5, %f5;\nneg.f32 %f6, %f5;\nsetp.lt.f32 %p2, %f4, 0f00000000;\nselp.f32 %f5, %f6, %f5, %p2;\n")
+    b.push("${blood_serve.ptx.sigmoid(5, 5)}setp.eq.f32 %p2, %f4, 0f00000000;\nselp.f32 %f5, 0f3F000000, %f5, %p2;\n")
+    for i in 0..8u64 { b.push("mul.rn.f32 %f${30 + i}, %f${30 + i}, %f5;\nfma.rn.f32 %f3, %f${30 + i}, %f${30 + i}, %f3;\n") }
+    b.push("${blood_serve.ptx.store4(30, "%d6", 0)}${blood_serve.ptx.store4(34, "%d6", 16)}${blood_serve.ptx.sum_lanes([3], 8)}")
+    b.push("@%p1 st.shared.f32 [%r25+96], %f3;\nbar.sync 0;\n${partial_sums(70, 96)}mul.rn.f32 %f70, %f70, $mean;\nadd.rn.f32 %f70, %f70, $eps;\n${blood_serve.ptx.inverse_root(70, 70)}")
+    for i in 0..8u64 { b.push("mul.rn.f32 %f${30 + i}, %f${30 + i}, %f70;\nmul.rn.f32 %f${30 + i}, %f${30 + i}, %f${60 + i};\n") }
+    b.push("${blood_serve.ptx.store4(30, "%d7", 0)}${blood_serve.ptx.store4(34, "%d7", 16)}")
+    blood_serve.ptx.kernel("ple_gate", 8, b)
 }
 
-/// One pass of the projection dot: 1024 BF16 words at `%d30` against two floats at `%d31`,
-/// counted in `%r31`, summed in `%f0`, looping back to `$label`.
-priv fn proj_dot(label: str) -> str {
-    let b = "ld.global.b32 %r40, [%d30];\n"
-    b.push("ld.global.f32 %f41, [%d31];\nld.global.f32 %f42, [%d31+4];\n")
-    b.push("shl.b32 %r43, %r40, 16;\nand.b32 %r40, %r40, 4294901760;\nmov.b32 %f43, %r43;\nmov.b32 %f44, %r40;\n")
-    b.push("fma.rn.f32 %f0, %f43, %f41, %f0;\nfma.rn.f32 %f0, %f44, %f42, %f0;\n")
-    b.push("add.u64 %d30, %d30, 4;\nadd.u64 %d31, %d31, 8;\n")
-    b.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 1024;\n@%p2 bra $label;\n")
-    b
+/// The sum of the eight warps' partial sums at `offset` in shared memory, in `%f<to>`.
+priv fn partial_sums(to: u64, offset: u64) -> str {
+    let b = ""
+    for h in 0..2u64 {
+        let f = to + h * 4
+        b.push("ld.shared.v4.f32 {%f$f, %f${f + 1}, %f${f + 2}, %f${f + 3}}, [%r23+${offset + h * 16}];\n")
+    }
+    "$b${blood_serve.ptx.sum8(to)}"
 }
 
-/// The partial sums: one thread per (stream, 256-channel chunk), 32 threads. For its chunk it
-/// sums the squares of the raw key row and of the raw residual, and the sum of
-/// `key * gain_key * x * gain_query` — the gate dot with the two norm scales left out, since
-/// `dot(k, q) = scale_k * scale_q * sum(key * gk * x * gq)`. The CPU sums squares in F64
-/// (`forward.rms_norm`); F32 here differs far below the test tolerance, as in `gpu_model`.
-priv fn part_program() -> str {
-    let b = blood_serve.ptx.place("32", "1")
-    b.push("div.u32 %r26, %r20, 8;\nrem.u32 %r27, %r20, 8;\n") // stream, chunk
-    b.push("mul.wide.u32 %d33, %r26, 8192;\nmul.wide.u32 %d34, %r27, 1024;\nadd.u64 %d33, %d33, %d34;\n") // offset in bytes
-    b.push("add.u64 %d30, %d0, %d33;\nadd.u64 %d31, %d1, %d33;\nadd.u64 %d32, %d2, %d33;\nadd.u64 %d35, %d3, %d33;\n")
-    b.push("mov.f32 %f0, 0f00000000;\nmov.f32 %f1, 0f00000000;\nmov.f32 %f2, 0f00000000;\nmov.u32 %r31, 0;\nppp_l:\n")
-    b.push("ld.global.f32 %f3, [%d30];\nld.global.f32 %f4, [%d31];\nld.global.f32 %f5, [%d32];\nld.global.f32 %f6, [%d35];\n")
-    b.push("mul.rn.f32 %f7, %f3, %f5;\nmul.rn.f32 %f8, %f4, %f6;\n")
-    b.push("fma.rn.f32 %f0, %f3, %f3, %f0;\nfma.rn.f32 %f1, %f4, %f4, %f1;\nfma.rn.f32 %f2, %f7, %f8, %f2;\n")
-    b.push("add.u64 %d30, %d30, 4;\nadd.u64 %d31, %d31, 4;\nadd.u64 %d32, %d32, 4;\nadd.u64 %d35, %d35, 4;\n")
-    b.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra ppp_l;\n")
-    b.push("mul.wide.u32 %d30, %r20, 12;\nadd.u64 %d30, %d30, %d4;\n")
-    b.push("st.global.f32 [%d30], %f0;\nst.global.f32 [%d30+4], %f1;\nst.global.f32 [%d30+8], %f2;\n")
-    blood_serve.ptx.kernel("ple_part", 5, b)
-}
-
-/// The gate: one thread per (stream, chunk), 32 threads. Each sums its stream's eight partial
-/// triples, takes the two RMS scales and the gate `sigmoid(sign(score) * sqrt(|score|))` with
-/// `score = dot * 1 / sqrt(2048)`, writes `gated = value * g` for its 256 channels and the
-/// partial sums of their squares. `score == 0` gives exactly 0.5, as `ple.gate` does.
-priv fn gate_program() -> str {
-    let b = blood_serve.ptx.place("32", "1")
-    b.push("div.u32 %r26, %r20, 8;\nrem.u32 %r27, %r20, 8;\n")
-    b.push("mul.wide.u32 %d30, %r26, 96;\nadd.u64 %d30, %d30, %d1;\n") // this stream's partials
-    b.push("mov.f32 %f0, 0f00000000;\nmov.f32 %f1, 0f00000000;\nmov.f32 %f2, 0f00000000;\nmov.u32 %r31, 0;\npgg_l:\n")
-    b.push("ld.global.f32 %f3, [%d30];\nld.global.f32 %f4, [%d30+4];\nld.global.f32 %f5, [%d30+8];\n")
-    b.push("add.rn.f32 %f0, %f0, %f3;\nadd.rn.f32 %f1, %f1, %f4;\nadd.rn.f32 %f2, %f2, %f5;\n")
-    b.push("add.u64 %d30, %d30, 12;\nadd.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 8;\n@%p2 bra pgg_l;\n")
-    b.push("mul.rn.f32 %f3, %f0, ${inv_d_width()};\nadd.rn.f32 %f3, %f3, ${eps_hex()};\nrsqrt.approx.f32 %f3, %f3;\n")
-    b.push("mul.rn.f32 %f4, %f1, ${inv_d_width()};\nadd.rn.f32 %f4, %f4, ${eps_hex()};\nrsqrt.approx.f32 %f4, %f4;\n")
-    b.push("mul.rn.f32 %f7, %f2, %f3;\nmul.rn.f32 %f7, %f7, %f4;\nmul.rn.f32 %f4, %f7, ${inv_d_hex()};\n") // score = dot * scalek * scaleq / sqrt(d)
-    b.push("setp.eq.f32 %p3, %f4, 0f00000000;\nsetp.lt.f32 %p4, %f4, 0f00000000;\n")
-    b.push("abs.f32 %f5, %f4;\nmax.f32 %f5, %f5, ${eps_hex()};\nsqrt.rn.f32 %f5, %f5;\n")
-    b.push("neg.f32 %f6, %f5;\nselp.f32 %f6, %f5, %f6, %p4;\n") // root, or -root when score < 0
-    b.push("mul.f32 %f6, %f6, ${log2e_hex()};\nex2.approx.f32 %f6, %f6;\nadd.f32 %f6, %f6, $ONE;\n")
-    b.push("div.rn.f32 %f6, $ONE, %f6;\nselp.f32 %f6, $HALF, %f6, %p3;\n")
-    b.push("mul.wide.u32 %d34, %r27, 1024;\nmul.wide.u32 %d33, %r26, 8192;\nadd.u64 %d33, %d33, %d34;\n")
-    b.push("add.u64 %d30, %d0, %d34;\nadd.u64 %d31, %d2, %d33;\n") // value: chunk only (shared); gated: wide
-    b.push("mov.f32 %f7, 0f00000000;\nmov.u32 %r31, 0;\npgg_s:\n")
-    b.push("ld.global.f32 %f8, [%d30];\nmul.rn.f32 %f8, %f8, %f6;\nst.global.f32 [%d31], %f8;\nfma.rn.f32 %f7, %f8, %f8, %f7;\n")
-    b.push("add.u64 %d30, %d30, 4;\nadd.u64 %d31, %d31, 4;\n")
-    b.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra pgg_s;\n")
-    b.push("mul.wide.u32 %d30, %r20, 4;\nadd.u64 %d30, %d30, %d3;\nst.global.f32 [%d30], %f7;\n")
-    blood_serve.ptx.kernel("ple_gate", 4, b)
-}
-
-/// The normalized values: one thread per stream, 4 threads. Each sums its stream's eight
-/// partial sums of `gated^2`, takes `1 / sqrt(sum / 2048 + eps)` and writes
-/// `normalized = gated * scale * gain_conv` over its 2048 channels.
-priv fn norm_program() -> str {
-    let b = blood_serve.ptx.place("4", "1")
-    b.push("mul.wide.u32 %d30, %r20, 32;\nadd.u64 %d30, %d30, %d3;\n") // partials2 + stream * 32
-    b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r31, 0;\npgn_l:\n")
-    b.push("ld.global.f32 %f1, [%d30];\nadd.rn.f32 %f0, %f0, %f1;\nadd.u64 %d30, %d30, 4;\n")
-    b.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 8;\n@%p2 bra pgn_l;\n")
-    b.push("mul.rn.f32 %f0, %f0, ${inv_d_width()};\nadd.rn.f32 %f0, %f0, ${eps_hex()};\nrsqrt.approx.f32 %f0, %f0;\n")
-    b.push("mul.wide.u32 %d30, %r20, 8192;\nadd.u64 %d31, %d0, %d30;\nadd.u64 %d32, %d1, %d30;\nadd.u64 %d33, %d2, %d30;\n")
-    b.push("mov.u32 %r31, 0;\npgn_w:\n")
-    b.push("ld.global.f32 %f1, [%d31];\nld.global.f32 %f2, [%d32];\n")
-    b.push("mul.rn.f32 %f1, %f1, %f0;\nmul.rn.f32 %f1, %f1, %f2;\nst.global.f32 [%d33], %f1;\n")
-    b.push("add.u64 %d31, %d31, 4;\nadd.u64 %d32, %d32, 4;\nadd.u64 %d33, %d33, 4;\n")
-    b.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 2048;\n@%p2 bra pgn_w;\n")
-    blood_serve.ptx.kernel("ple_norm", 4, b)
-}
-
-/// The dilated convolution and the residual add: one thread per channel, 8192 threads. Reads
-/// the three old taps of the ring (`oldest`, `oldest + 3`, `oldest + 6` mod 9, as `ple.convolve`
-/// does), adds `gated + silu(sum)` to the residual in place, and writes this token's normalized
-/// values over the oldest row. `oldest` comes from the host, which advances it after the launch.
-priv fn conv_program() -> str {
-    let b = blood_serve.ptx.place("8192", "1")
-    b.push("cvt.u32.u64 %r25, %d5;\n")
-    b.push("mov.u32 %r26, %r25;\nadd.u32 %r26, %r26, 3;\nrem.u32 %r26, %r26, 9;\n")
-    b.push("mov.u32 %r27, %r25;\nadd.u32 %r27, %r27, 6;\nrem.u32 %r27, %r27, 9;\n")
-    b.push("mul.wide.u32 %d30, %r25, 32768;\nmul.wide.u32 %d31, %r26, 32768;\nmul.wide.u32 %d32, %r27, 32768;\n")
-    b.push("mul.wide.u32 %d33, %r20, 4;\n")
-    b.push("add.u64 %d30, %d30, %d4;\nadd.u64 %d31, %d31, %d4;\nadd.u64 %d32, %d32, %d4;\n")
-    b.push("add.u64 %d30, %d30, %d33;\nadd.u64 %d31, %d31, %d33;\nadd.u64 %d32, %d32, %d33;\n")
-    b.push("mul.wide.u32 %d34, %r20, 16;\nadd.u64 %d34, %d34, %d3;\n") // the four taps
-    b.push("add.u64 %d35, %d0, %d33;\nadd.u64 %d36, %d1, %d33;\nadd.u64 %d37, %d2, %d33;\n") // x, gated, normalized
-    b.push("ld.global.f32 %f0, [%d30];\nld.global.f32 %f1, [%d31];\nld.global.f32 %f2, [%d32];\nld.global.f32 %f3, [%d37];\n")
-    b.push("ld.global.f32 %f4, [%d34];\nld.global.f32 %f5, [%d34+4];\nld.global.f32 %f6, [%d34+8];\nld.global.f32 %f7, [%d34+12];\n")
-    b.push("mul.rn.f32 %f8, %f4, %f0;\nmul.rn.f32 %f9, %f5, %f1;\nadd.rn.f32 %f8, %f8, %f9;\n")
-    b.push("mul.rn.f32 %f9, %f6, %f2;\nadd.rn.f32 %f8, %f8, %f9;\n")
-    b.push("mul.rn.f32 %f9, %f7, %f3;\nadd.rn.f32 %f8, %f8, %f9;\n") // sum, in ple.convolve's order
-    b.push("neg.f32 %f9, %f8;\nmul.f32 %f9, %f9, ${log2e_hex()};\nex2.approx.f32 %f9, %f9;\nadd.f32 %f9, %f9, $ONE;\n")
-    b.push("div.rn.f32 %f9, %f8, %f9;\n") // silu(sum)
-    b.push("ld.global.f32 %f10, [%d35];\nld.global.f32 %f11, [%d36];\n")
-    b.push("add.rn.f32 %f11, %f11, %f9;\nadd.rn.f32 %f10, %f10, %f11;\nst.global.f32 [%d35], %f10;\n")
-    b.push("st.global.f32 [%d30], %f3;\n") // the ring takes this token's normalized values
-    blood_serve.ptx.kernel("ple_conv", 6, b)
+/// The dilated convolution and the residual add. A group is one stream (`ctaid.x`) of one
+/// sequence, whose rows it does in order, and a thread has eight channels. Reads the three old
+/// taps of the ring (`oldest`, `oldest + 3` and `oldest + 6` mod 9, as `ple.convolve` does), adds
+/// `gated + silu(sum)` to the residual in place, and writes the row's normalized values over the
+/// oldest ones. `%d0` x, `%d1` gated, `%d2` normalized, `%d3` the taps, `%d4` the rings, `%r5`
+/// bytes from one ring to the next, `%d6` the rows' sequences, `%d7` where the oldest is, `%r8` rows.
+priv fn conv() -> str {
+    let first = "mov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.x;\nmul.wide.u32 %d20, %r21, 8192;\nmul.wide.u32 %d21, %r20, 32;\nadd.u64 %d20, %d20, %d21;\n"
+    first.push("mul.wide.u32 %d21, %r31, %r5;\nadd.u64 %d21, %d21, %d4;\nadd.u64 %d21, %d21, %d20;\n")
+    first.push("mul.wide.u32 %d22, %r30, 4;\nadd.u64 %d22, %d22, %d7;\nld.global.u32 %r33, [%d22];\n")
+    first.push("shl.b64 %d22, %d20, 2;\nadd.u64 %d22, %d22, %d3;\n${blood_serve.ptx.load_floats(100, 32, "%d22", 0)}")
+    let b = "mul.wide.u32 %d23, %r30, 32768;\nadd.u64 %d23, %d23, %d20;\n"
+    for g in 0..3u64 {
+        b.push("add.u64 %d${24 + g}, %d23, %d$g;\n${blood_serve.ptx.load_floats(40 + g * 10, 8, "%d${24 + g}", 0)}")
+        b.push("add.u32 %r34, %r33, ${g * 3};\nrem.u32 %r34, %r34, $HISTORY;\nmul.wide.u32 %d${27 + g}, %r34, 32768;\nadd.u64 %d${27 + g}, %d${27 + g}, %d21;\n")
+        b.push(blood_serve.ptx.load_floats(10 + g * 10, 8, "%d${27 + g}", 0))
+    }
+    for i in 0..8u64 {
+        let tap = 100 + i * 4
+        b.push("mul.rn.f32 %f0, %f$tap, %f${10 + i};\nfma.rn.f32 %f0, %f${tap + 1}, %f${20 + i}, %f0;\nfma.rn.f32 %f0, %f${tap + 2}, %f${30 + i}, %f0;\nfma.rn.f32 %f0, %f${tap + 3}, %f${60 + i}, %f0;\n")
+        b.push("${blood_serve.ptx.silu(0, 1)}add.rn.f32 %f0, %f0, %f${50 + i};\nadd.rn.f32 %f${40 + i}, %f${40 + i}, %f0;\n")
+    }
+    for h in [0u64, 4] { b.push("${blood_serve.ptx.store4(40 + h, "%d24", h * 4)}${blood_serve.ptx.store4(60 + h, "%d27", h * 4)}") }
+    b.push("add.u32 %r33, %r33, 1;\nrem.u32 %r33, %r33, $HISTORY;\n")
+    blood_serve.ptx.kernel("ple_conv", 9, blood_serve.ptx.sequence_rows("%d6", "%r8", first, b))
 }
 
 /// Every program of the PLE, ready for `blood_serve.cuda.Cuda.open`.
-pub fn program() -> str {
-    "${blood_serve.ptx.HEAD}${proj_program()}${part_program()}${gate_program()}${norm_program()}${conv_program()}"
-}
+pub fn program() -> str { "${blood_serve.ptx.HEAD}${blood_serve.ptx_split.programs("ple_proj", D, false)}${gate()}${conv()}" }
 
-/// The device's copy of one PLE: the two projection matrices as their BF16 bytes, the three
-/// gain norms and the convolution as the F32 the CPU parts decoded, the single-token scratch the
-/// five programs share, and the history ring with the host's copy of its position.
+/// The device's copy of one PLE: the key matrix with the value matrix behind it, as BF16, the three
+/// gain norms and the convolution as F32, the scratch for `rows` rows a pass, and one history ring
+/// for a caller without rings of its own.
 pub struct Dev {
-    pub key: u64,
-    pub value: u64,
-    pub nkey: u64,
-    pub nquery: u64,
-    pub nconv: u64,
-    pub conv1d: u64,
-    pub keybuf: u64,
-    pub valbuf: u64,
-    pub gated: u64,
-    pub normalized: u64,
-    pub partials: u64,
-    pub partials2: u64,
-    pub history: u64,
-    pub oldest: u64,
-    priv allocs: Vec<u64>,
+    pub rows: u64,
+    priv keys: u64,
+    priv nkey: u64,
+    priv nquery: u64,
+    priv nconv: u64,
+    priv taps: u64,
+    priv scratch: u64,
+    priv history: u64,
 }
 
-priv fn take(mut allocs: Vec<u64>, bytes: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    let at = blood_serve.gpu.Accelerator.reserve(bytes)?
-    allocs.push(at)
-    at
-}
-
-/// One BF16 matrix straight from the mapped shard, as `blood_serve.ptx_moe.put` does.
-priv fn put(w: blood_serve.mats.AnyMat) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    let data: [u8] = match w {
+priv fn dense(w: blood_serve.mats.AnyMat) -> [u8] fails { blood_serve.gpu.GpuError } {
+    match w {
         .Dense(b) => b.data,
         .Fused(_) => fail blood_serve.gpu.GpuError { why: "the PLE key and value must be dense" },
         .Concat(_) => fail blood_serve.gpu.GpuError { why: "the PLE key and value must be dense" },
     }
-    let at = blood_serve.gpu.Accelerator.reserve(data.len())?
-    blood_serve.gpu.Accelerator.write(at, data)?
-    at
 }
 
 priv fn putf(v: [f32]) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
@@ -199,40 +123,58 @@ priv fn putf(v: [f32]) -> u64 needs { blood_serve.gpu.Accelerator } fails { bloo
     at
 }
 
-/// Uploads the PLE weights (about 40 MB) and zeroes the history ring. The table is not touched:
-/// its rows are looked up per call and sent with the embeddings.
-pub fn init(w: blood_serve.ple.Weights) -> Dev needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    let allocs: Vec<u64> = []
-    let key = put(w.key)?
-    let value = put(w.value)?
-    let nkey = putf(w.norm_key)?
-    let nquery = putf(w.norm_query)?
-    let nconv = putf(w.norm_conv)?
-    let conv1d = putf(w.conv1d)?
-    allocs.push(key)
-    allocs.push(value)
-    allocs.push(nkey)
-    allocs.push(nquery)
-    allocs.push(nconv)
-    allocs.push(conv1d)
-    let keybuf = take(mut allocs, WIDTH * 4)?
-    let valbuf = take(mut allocs, D * 4)?
-    let gated = take(mut allocs, WIDTH * 4)?
-    let normalized = take(mut allocs, WIDTH * 4)?
-    let partials = take(mut allocs, STREAMS * NCHUNK * 3 * 4)?
-    let partials2 = take(mut allocs, STREAMS * NCHUNK * 4)?
-    let history = take(mut allocs, HISTORY * WIDTH * 4)?
-    blood_serve.gpu.Accelerator.write_floats(history, Vec.filled(HISTORY * WIDTH, 0.0f32))?
+/// Uploads the PLE weights (about 42 MB) and zeroes the history ring. The table is not touched.
+pub fn init(w: blood_serve.ple.Weights, rows: u64) -> Dev needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let key = dense(w.key)?
+    let value = dense(w.value)?
+    let keys = blood_serve.gpu.Accelerator.reserve(key.len() + value.len())?
+    blood_serve.gpu.Accelerator.write(keys, key)?
+    blood_serve.gpu.Accelerator.write(keys + key.len(), value)?
     Dev {
-        key, value, nkey, nquery, nconv, conv1d,
-        keybuf, valbuf, gated, normalized, partials, partials2,
-        history, oldest: 0, allocs,
+        rows, keys,
+        nkey: putf(w.norm_key)?, nquery: putf(w.norm_query)?, nconv: putf(w.norm_conv)?, taps: putf(w.conv1d)?,
+        scratch: blood_serve.gpu.Accelerator.reserve(rows * TOKEN_BYTES)?,
+        history: putf(Vec.filled(HISTORY * WIDTH, 0.0f32))?,
     }
 }
 
 /// Releases everything `init` reserved.
-pub fn free(dev: Dev) needs { blood_serve.gpu.Accelerator } {
-    for at in dev.allocs { blood_serve.gpu.Accelerator.release(at) }
+pub fn free(d: Dev) needs { blood_serve.gpu.Accelerator } {
+    for at in [d.keys, d.nkey, d.nquery, d.nconv, d.taps, d.scratch, d.history] { blood_serve.gpu.Accelerator.release(at) }
+}
+
+/// Starts the three programs over the rows whose embeddings are `emb`. `places` has the sequence
+/// of every row and then, for every row, the place of the oldest values in its sequence's ring.
+/// The rows of a sequence are next to each other and in order.
+priv fn launch(d: Dev, emb: [f32], places: [u32], ring_at: u64, ring_stride: u64, x_at: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let n = places.len() / 2
+    if n > d.rows { fail blood_serve.gpu.GpuError { why: "more rows than the PLE has room for" } }
+    let keys = d.scratch + n * D * 4
+    let values = keys + n * WIDTH * 4
+    let gated = values + n * D * 4
+    let normalized = gated + n * WIDTH * 4
+    let seqs = normalized + n * WIDTH * 4
+    blood_serve.gpu.Accelerator.write_floats(d.scratch, emb)?
+    blood_serve.gpu.Accelerator.write_numbers(seqs, places)?
+    let o = blood_serve.ptx_split.to(keys, WIDTH * 4)
+    o.split = WIDTH
+    o.out2 = values
+    o.out2_stride = D * 4
+    blood_serve.ptx_split.start("ple_proj", d.scratch, D * 4, d.keys, WIDTH + D, n, o)?
+    blood_serve.gpu.Accelerator.start("ple_gate", (STREAMS, n), (256, 1), [keys, x_at, values, d.nkey, d.nquery, d.nconv, gated, normalized])?
+    blood_serve.gpu.Accelerator.start("ple_conv", (STREAMS, n), (256, 1), [x_at, gated, normalized, d.taps, ring_at, ring_stride, seqs, seqs + n * 4, n])?
+}
+
+/// Looks up the rows of `token` after the two tokens `st` remembers, and gathers its embedding.
+/// Returns the place of the oldest values in the sequence's ring, which moves on by one.
+priv fn look_up(files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: blood_serve.ple.Table, mut st: blood_serve.ple.State, token: u32, mut emb: [f32]) -> u32
+    fails { blood_serve.ple.Error, blood_serve.st.Err } {
+    let rows = Vec.filled(16, 0u64)
+    blood_serve.ple.indices(w, mut st, token, mut rows)
+    blood_serve.ple.gather(files, t, rows, mut emb)?
+    let oldest = st.oldest
+    st.oldest = (oldest + 1) % HISTORY
+    oldest.to_u32()
 }
 
 /// What `run` gives back: wall-clock nanoseconds of the whole call, of the CPU lookup, and of
@@ -243,87 +185,36 @@ pub struct Run {
     pub device_ns: u64,
 }
 
-/// One PLE step over `tokens` on the residual at device address `xat` (`tokens.len() * 8192`
-/// floats, written in place). The rows are looked up and gathered on the host with `ple.indices`
-/// and `ple.gather`, which also move `st`'s two-token context, and only the gathered rows cross
-/// the bus. The five programs of one token run in stream order, and the ring advances between
-/// tokens, so one call of `n` tokens and `n` calls of one token do the same thing.
-pub fn run(mut dev: Dev, files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: blood_serve.ple.Table, mut st: blood_serve.ple.State, tokens: [u32], xat: u64) -> Run
+/// One PLE step over the next `tokens` of one sequence, whose ring is the device's own, on the
+/// residual at `x_at` (8192 floats a token, changed in place). Waits until it is done.
+pub fn run(d: Dev, files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: blood_serve.ple.Table, mut st: blood_serve.ple.State, tokens: [u32], x_at: u64) -> Run
     needs { blood_serve.gpu.Accelerator, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err } {
     let n = tokens.len()
     let t0 = std.time.wall_ns().to_u64()
-    if n == 0 { return Run { total_ns: 0, lookup_ns: 0, device_ns: 0 } }
-    let rows = Vec.filled(16, 0u64)
     let emb = Vec.filled(n * D, 0.0f32)
-    for tk in 0..n {
-        blood_serve.ple.indices(w, mut st, tokens[tk], mut rows)
-        blood_serve.ple.gather(files, t, rows, mut emb.slice_mut(tk * D, (tk + 1) * D))?
-    }
+    let places = Vec.filled(n * 2, 0u32)
+    for r in 0..n { places[n + r] = look_up(files, w, t, mut st, tokens[r], mut emb.slice_mut(r * D, (r + 1) * D))? }
     let t1 = std.time.wall_ns().to_u64()
-    let eat = blood_serve.gpu.Accelerator.reserve(n * D * 4)?
-    blood_serve.gpu.Accelerator.write_floats(eat, emb)?
-    for tk in 0..n {
-        let embt = eat + tk * D * 4
-        let xt = xat + tk * WIDTH * 4
-        blood_serve.gpu.Accelerator.start("ple_proj", (32, 1), (256, 1), [embt, dev.key, dev.value, dev.keybuf, dev.valbuf])?
-        blood_serve.gpu.Accelerator.start("ple_part", (1, 1), (32, 1), [dev.keybuf, xt, dev.nkey, dev.nquery, dev.partials])?
-        blood_serve.gpu.Accelerator.start("ple_gate", (1, 1), (32, 1), [dev.valbuf, dev.partials, dev.gated, dev.partials2])?
-        blood_serve.gpu.Accelerator.start("ple_norm", (STREAMS, 1), (1, 1), [dev.gated, dev.nconv, dev.normalized, dev.partials2])?
-        blood_serve.gpu.Accelerator.start("ple_conv", (32, 1), (256, 1), [xt, dev.gated, dev.normalized, dev.conv1d, dev.history, dev.oldest])?
-        dev.oldest = (dev.oldest + 1) % HISTORY
-    }
-    blood_serve.gpu.Accelerator.release(eat)
-    // The wait that ends the timing: the driver reads through the stream, so everything
-    // started above is done when it returns.
+    launch(d, emb, places, d.history, 0, x_at)?
     let one = Vec.filled(1, 0.0f32)
-    blood_serve.gpu.Accelerator.read_floats(mut one, xat)?
+    blood_serve.gpu.Accelerator.read_floats(mut one, x_at)?
     let t2 = std.time.wall_ns().to_u64()
     Run { total_ns: t2 - t0, lookup_ns: t1 - t0, device_ns: t2 - t1 }
 }
 
-/// One PLE step over a batch: row `r` of `tokens` belongs to sequence `seqs[r]`, whose
-/// two-token context is `sts[seq]` and whose history ring is the `HISTORY * WIDTH` floats at
-/// `ring_at + seq * ring_stride`, its next row written by `olds[seq]`. As `run`, down to the
-/// five programs per token in stream order; the host lookup moves `sts[seq]` out (and
-/// `olds[seq]` advances), the rows of different sequences touch disjoint rings, so they may
-/// interleave, but rows of one sequence must appear in token order. `sts` and `olds` carry
-/// the moved context and the advanced ring positions back out.
-pub fn run_seqs(mut dev: Dev, files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: blood_serve.ple.Table,
-    mut sts: Vec<blood_serve.ple.State>, ring_at: u64, ring_stride: u64, mut olds: Vec<u64>,
-    seqs: [u32], tokens: [u32], xat: u64) -> Run
-    needs { blood_serve.gpu.Accelerator, std.sys.Clock }
+/// Starts one PLE step over a pass: row `r` of `tokens` belongs to sequence `seqs[r]`, whose
+/// context is `sts[seqs[r]]` and whose ring is at `ring_at + seqs[r] * ring_stride`.
+pub fn run_seqs(d: Dev, files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: blood_serve.ple.Table,
+    mut sts: Vec<blood_serve.ple.State>, ring_at: u64, ring_stride: u64, seqs: [u32], tokens: [u32], x_at: u64)
+    needs { blood_serve.gpu.Accelerator }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err } {
     let n = tokens.len()
-    let t0 = std.time.wall_ns().to_u64()
-    if n == 0 { return Run { total_ns: 0, lookup_ns: 0, device_ns: 0 } }
-    let rows = Vec.filled(16, 0u64)
     let emb = Vec.filled(n * D, 0.0f32)
+    let places = Vec.filled(n * 2, 0u32)
     for r in 0..n {
-        let s = seqs[r]
-        blood_serve.ple.indices(w, mut sts[s], tokens[r], mut rows)
-        blood_serve.ple.gather(files, t, rows, mut emb.slice_mut(r * D, (r + 1) * D))?
+        places[r] = seqs[r]
+        places[n + r] = look_up(files, w, t, mut sts[seqs[r]], tokens[r], mut emb.slice_mut(r * D, (r + 1) * D))?
     }
-    let t1 = std.time.wall_ns().to_u64()
-    let eat = blood_serve.gpu.Accelerator.reserve(n * D * 4)?
-    blood_serve.gpu.Accelerator.write_floats(eat, emb)?
-    for r in 0..n {
-        let s = seqs[r]
-        let embt = eat + r * D * 4
-        let xt = xat + r * WIDTH * 4
-        let ring = ring_at + s.to_u64() * ring_stride
-        blood_serve.gpu.Accelerator.start("ple_proj", (32, 1), (256, 1), [embt, dev.key, dev.value, dev.keybuf, dev.valbuf])?
-        blood_serve.gpu.Accelerator.start("ple_part", (1, 1), (32, 1), [dev.keybuf, xt, dev.nkey, dev.nquery, dev.partials])?
-        blood_serve.gpu.Accelerator.start("ple_gate", (1, 1), (32, 1), [dev.valbuf, dev.partials, dev.gated, dev.partials2])?
-        blood_serve.gpu.Accelerator.start("ple_norm", (STREAMS, 1), (1, 1), [dev.gated, dev.nconv, dev.normalized, dev.partials2])?
-        blood_serve.gpu.Accelerator.start("ple_conv", (32, 1), (256, 1), [xt, dev.gated, dev.normalized, dev.conv1d, ring, olds[s]])?
-        olds[s] = (olds[s] + 1) % HISTORY
-        sts[s].oldest = olds[s]
-    }
-    blood_serve.gpu.Accelerator.release(eat)
-    // The wait that ends the timing, as in `run`.
-    let one = Vec.filled(1, 0.0f32)
-    blood_serve.gpu.Accelerator.read_floats(mut one, xat)?
-    let t2 = std.time.wall_ns().to_u64()
-    Run { total_ns: t2 - t0, lookup_ns: t1 - t0, device_ns: t2 - t1 }
+    launch(d, emb, places, ring_at, ring_stride, x_at)?
 }

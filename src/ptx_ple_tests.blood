@@ -43,24 +43,24 @@ test "gpu ple matches cpu ple on prompt 0" {
         let lookup_ns = tm - tl
         let arith_ns = cpu1_total - lookup_ns
         dbg("cpu ple: 4 workers total=${cpu_total}ns, 1 worker total=${cpu1_total}ns, lookup=${lookup_ns}ns, arithmetic=${arith_ns}ns")
-        // The GPU path: weights up once, the five programs per token, the ring on the device.
+        // The GPU path: weights up once, the three programs, the ring on the device.
         let cuda = blood_serve.cuda.Cuda.open(program()) catch { blood_serve.gpu.GpuError { why } => { dbg("open: $why"); fail blood_serve.gpu.GpuError { why } } }
         provide { blood_serve.cuda.Nvidia(cuda) } {
-            let dev = init(m.ple.weights)?
+            let dev = init(m.ple.weights, n)?
             let xbuf = blood_serve.gpu.Accelerator.reserve(n * wide * 4)?
             blood_serve.gpu.Accelerator.write_floats(xbuf, x0)?
             let stg = blood_serve.ple.State.new()
-            let res = run(mut dev, files, m.ple.weights, m.ple.table, mut stg, ids, xbuf)?
+            let res = run(dev, files, m.ple.weights, m.ple.table, mut stg, ids, xbuf)?
             let got = Vec.filled(n * wide, 0.0f32)
             blood_serve.gpu.Accelerator.read_floats(mut got, xbuf)?
             dbg("gpu ple: total=${res.total_ns}ns lookup=${res.lookup_ns}ns device=${res.device_ns}ns")
             // The same step, one token per call, each starting from that token's own residual.
-            let dev1 = init(m.ple.weights)?
+            let dev1 = init(m.ple.weights, n)?
             let st1 = blood_serve.ple.State.new()
             let step = Vec.filled(n * wide, 0.0f32)
             for t in 0..n {
                 blood_serve.gpu.Accelerator.write_floats(xbuf, x0[t * wide..(t + 1) * wide])?
-                let _ = run(mut dev1, files, m.ple.weights, m.ple.table, mut st1, ids[t..t + 1], xbuf)?
+                let _ = run(dev1, files, m.ple.weights, m.ple.table, mut st1, ids[t..t + 1], xbuf)?
                 let one = Vec.filled(wide, 0.0f32)
                 blood_serve.gpu.Accelerator.read_floats(mut one, xbuf)?
                 for j in 0..wide { step[t * wide + j] = one[j] }

@@ -4,8 +4,8 @@
 /// rank part and the injection logits, the rank part goes through SiLU and `up`, and the output
 /// is the mean over streams of `U * sigmoid(gate)`. BF16 weights, FP32 sums.
 ///
-/// The matrix products reuse `attn_dot` from `blood_serve.ptx_attn`: the test loads both
-/// programs into one module.
+/// The engine has its own faster mixer in `gpu_model.blood`; this one is the plain version, with a
+/// product of one thread a row.
 namespace blood_serve.ptx_hyper
 
 /// The mixer's weights on the GPU.
@@ -36,6 +36,35 @@ fn kern(name: str, count: u64, body: str) -> str {
 
 fn place(total: str) -> str {
     "mov.u32 %r0, %ctaid.x;\nmov.u32 %r1, %ntid.x;\nmov.u32 %r2, %tid.x;\nmad.lo.u32 %r0, %r1, %r0, %r2;\ncvt.u32.u64 %r3, $total;\nsetp.ge.u32 %p0, %r0, %r3;\n@%p0 ret;\n"
+}
+
+/// One thread one output row: `out[(t + off) * out_stride + row * 4]` is the dot of the
+/// `cols`-wide BF16 row `row` of `w` with `x[t * x_stride, +cols]`.
+/// Batch mode (`%d12` != 0): the row is `poss[t]` and the base moves by `seqs[t] * %d11`,
+/// for writing a sequence's cache; `%d9` is the sequence numbers, `%d10` the positions.
+fn dot_program() -> str {
+    // %d0 x, %d1 w, %d2 out, %d3 total, %d4 tokens, %d5 cols, %d6 x_stride, %d7 out_stride, %d8 off,
+    // %d9 seqs, %d10 poss, %d11 slot_stride, %d12 mode
+    let b = place("%d3")
+    b.push("cvt.u32.u64 %r10, %d4;\ndiv.u32 %r5, %r0, %r10;\nmul.lo.u32 %r6, %r5, %r10;\nsub.u32 %r7, %r0, %r6;\n")
+    b.push("cvt.u64.u32 %d19, %r7;\ncvt.u32.u64 %r11, %d6;\nmul.lo.u32 %r11, %r11, 4;\ncvt.u64.u32 %d13, %r11;\nmul.lo.u64 %d19, %d19, %d13;\nadd.u64 %d19, %d0, %d19;\n")
+    b.push("cvt.u32.u64 %r8, %d5;\nmul.lo.u32 %r9, %r5, %r8;\nadd.u32 %r9, %r9, %r9;\ncvt.u64.u32 %d13, %r9;\nadd.u64 %d13, %d1, %d13;\n")
+    b.push("mov.u64 %d30, 0;\n")
+    b.push("cvt.u32.u64 %r20, %d12;\nsetp.eq.u32 %p6, %r20, 0;\n@%p6 bra dot_row;\n")
+    b.push("mul.wide.u32 %d20, %r7, 4;\nadd.u64 %d20, %d10, %d20;\nld.global.u32 %r21, [%d20];\n") // poss[t]
+    b.push("mul.wide.u32 %d20, %r7, 4;\nadd.u64 %d20, %d9, %d20;\nld.global.u32 %r22, [%d20];\n") // seqs[t]
+    b.push("cvt.u32.u64 %r20, %d11;\nmul.wide.u32 %d30, %r22, %r20;\n")
+    b.push("mov.u32 %r7, %r21;\n")
+    b.push("dot_row:\n")
+    b.push("cvt.u32.u64 %r11, %d8;\nadd.u32 %r7, %r7, %r11;\ncvt.u64.u32 %d14, %r7;\ncvt.u32.u64 %r13, %d7;\nmul.lo.u32 %r13, %r13, 4;\ncvt.u64.u32 %d15, %r13;\nmul.lo.u64 %d14, %d14, %d15;\n")
+    b.push("add.u64 %d14, %d2, %d14;\nmul.wide.u32 %d15, %r5, 4;\nadd.u64 %d14, %d14, %d15;\nadd.u64 %d14, %d14, %d30;\n")
+    b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r12, %r8;\n")
+    b.push("dotloop:\nld.global.f32 %f1, [%d19];\n")
+    b.push("ld.global.u16 %h0, [%d13];\ncvt.u32.u16 %r16, %h0;\nshl.b32 %r16, %r16, 16;\nmov.b32 %f2, %r16;\n")
+    b.push("fma.rn.f32 %f0, %f1, %f2, %f0;\nadd.u64 %d19, %d19, 4;\nadd.u64 %d13, %d13, 2;\n")
+    b.push("sub.u32 %r12, %r12, 1;\nsetp.ne.u32 %p5, %r12, 0;\n@%p5 bra dotloop;\n")
+    b.push("st.global.f32 [%d14], %f0;\n")
+    kern("mix_dot", 13, b)
 }
 
 /// One stream of one token: RMS norm over 2048 with the gain `1 + weight`, written to `u`.
@@ -102,7 +131,7 @@ fn out_program() -> str {
 
 /// Every program of the mixer, as one PTX text.
 pub fn program() -> str {
-    "${norm_program()}${silu_program()}${out_program()}"
+    "${dot_program()}${norm_program()}${silu_program()}${out_program()}"
 }
 
 fn reserve(bytes: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { Error } {
@@ -147,13 +176,13 @@ pub fn run(w: Weights, x: [f32], tokens: u64, mut out: [f32], mut logits: [f32])
     blood_serve.gpu.Accelerator.write_floats(xbuf, x) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     go("hyper_norm", tokens * 4, [xbuf, u, w.norm, tokens * 4])?
 
-    go("attn_dot", tokens * 256, [u, w.down, lo, tokens * 256, tokens, 8192, 8192, 260, 0])?
+    go("mix_dot", tokens * 256, [u, w.down, lo, tokens * 256, tokens, 8192, 8192, 260, 0])?
 
-    go("attn_dot", tokens * 4, [u, w.inject, lo + 1024, tokens * 4, tokens, 8192, 8192, 260, 0])?
+    go("mix_dot", tokens * 4, [u, w.inject, lo + 1024, tokens * 4, tokens, 8192, 8192, 260, 0])?
 
     go("hyper_silu", tokens * 256, [lo, tokens * 256])?
 
-    go("attn_dot", tokens * 8192, [lo, w.up, gate, tokens * 8192, tokens, 256, 260, 8192, 0])?
+    go("mix_dot", tokens * 8192, [lo, w.up, gate, tokens * 8192, tokens, 256, 260, 8192, 0])?
 
     go("hyper_out", tokens * 2048, [u, gate, lo, obuf, lbuf, tokens * 2048])?
 
