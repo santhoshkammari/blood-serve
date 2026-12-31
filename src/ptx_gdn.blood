@@ -1,0 +1,523 @@
+/// One Gated DeltaNet block (Qwen4-35B-A3B layer 0) as PTX programs written in Blood, run
+/// through `blood_serve.cuda`. The maths follows `recurrent.blood` (hemogoblin, MIT) in
+/// structure: projections, 4-tap causal convolution with SiLU, per-head L2 norm of Q and K, the
+/// rank-one delta state update with the softplus decay, readout, RMS norm with a sigmoid gate,
+/// and the output projection. BF16 weights are uploaded as raw bytes and decoded in the program
+/// by shifting into the high half of an f32; every sum is f32. The convolution history and the
+/// delta matrix stay in GPU memory
+/// between calls, so a decode step and a prefill chunk share the same state.
+///
+/// Shapes: embed 2048, head 128, 16 key heads, 32 value heads, channels 8192 (Q 2048, K 2048,
+/// V 4096), inner 4096. One token's projection is 12352 outputs (12288 qkvz + 64 beta/alpha).
+namespace blood_serve.ptxgdn
+
+priv const EMBED: u64 = 2048
+priv const D: u64 = 128
+priv const KH: u64 = 16
+priv const VH: u64 = 32
+priv const CH: u64 = 8192
+priv const INNER: u64 = 4096
+priv const QKVZ: u64 = 12288
+priv const NOUT: u64 = 12352
+priv const EMBED_BYTES: u64 = EMBED * 4
+priv const QKVZ_BYTES: u64 = QKVZ * 4
+priv const CH_BYTES: u64 = CH * 4
+priv const INNER_BYTES: u64 = INNER * 4
+priv const DHEAD: u64 = D * 4
+priv const VHD: u64 = VH * D
+priv const KH2: u64 = 2 * KH
+priv const KOFFB: u64 = 2048 * 4
+priv const VOFFC: u64 = CH - INNER // V starts after Q and K, at channel 4096
+priv const KADV: u64 = CH_BYTES
+priv const HADV: u64 = INNER_BYTES
+priv const OUT_ROW: u64 = INNER * 2
+priv const EMBED_BF: u64 = EMBED * 2
+priv const GDN_THREADS: u64 = VH * D
+priv const INV_D: str = "0f3C000000" // 1/128, exact; dividing by it equals the CPU's sum / 128
+
+/// eps for the norms, the same 1e-6 the CPU config carries.
+priv fn eps_hex() -> str { blood_serve.ptx.float(1.0e-6f32) }
+
+/// 1/sqrt(128), the readout scale, computed the way the CPU computes it.
+priv fn scale_hex() -> str { blood_serve.ptx.float(1.0f32 / D.to_f32().sqrt()) }
+
+priv fn log2e_hex() -> str { blood_serve.ptx.float(1.4426950408889634f32) }
+
+priv fn ln2_hex() -> str { blood_serve.ptx.float(0.6931471805599453f32) }
+
+/// One BF16 word at `from` split into its two halves: the low half shifted up into `%fLo`,
+/// the high half already in place into `%fHi`. `%rW` and `%rLo` are scratch.
+priv fn bf16_pair(from: str, w: u64, lo: u64, hi: u64) -> str {
+    let out = "ld.global.b32 %r$w, [$from];\n"
+    out.push("shl.b32 %r$lo, %r$w, 16;\n")
+    out.push("and.b32 %r$w, %r$w, 4294901760;\n")
+    out.push("mov.b32 %f$hi, %r$w;\n")
+    out.push("mov.b32 %f$lo, %r$lo;\n")
+    out
+}
+
+/// A counted dot of `pairs` BF16 weight pairs walking `%dW` against f32 inputs walking `%dX`,
+/// accumulated in order into `%f0`, counter `%rC`, predicate `%p2`, label `$label`.
+priv fn bf16_dot(label: str, pairs: u64, wc: u64, xc: u64, ctr: u64) -> str {
+    let body = bf16_pair("%d$wc", 40, 41, 42)
+    body.push("ld.global.f32 %f43, [%d$xc];\nld.global.f32 %f44, [%d$xc+4];\n")
+    body.push("fma.rn.f32 %f0, %f41, %f43, %f0;\nfma.rn.f32 %f0, %f42, %f44, %f0;\n")
+    body.push("add.u64 %d$wc, %d$wc, 4;\nadd.u64 %d$xc, %d$xc, 8;\n")
+    body.push("add.u32 %r$ctr, %r$ctr, 1;\nsetp.ne.u32 %p2, %r$ctr, $pairs;\n@%p2 bra $label;\n")
+    let out = "mov.f32 %f0, 0f00000000;\nmov.u32 %r$ctr, 0;\n$label:\n"
+    out.push(body)
+    out
+}
+
+/// The projection program: one thread per output row (`%r20`) per token (`%r21`). Rows 0..8192
+/// read `wqkv` into qkvz, 8192..12288 `wz` into qkvz, 12288..12320 `wbeta` into ba, and
+/// 12320..12352 `walpha` into ba+32, as `recurrent.project` does with separate projections.
+priv fn proj_program() -> str {
+    let body = blood_serve.ptx.place("${NOUT}", "%r7")
+    // Weight base and row index, by predicated re-selection (each predicate re-reads %r20).
+    body.push("mov.u64 %d20, %d1;\nmov.u32 %r25, %r20;\n")
+    body.push("setp.ge.u32 %p2, %r20, 8192;\n@%p2 mov.u64 %d20, %d2;\n@%p2 sub.u32 %r25, %r20, 8192;\n")
+    body.push("setp.ge.u32 %p2, %r20, 12288;\n@%p2 mov.u64 %d20, %d3;\n@%p2 sub.u32 %r25, %r20, 12288;\n")
+    body.push("setp.ge.u32 %p2, %r20, 12320;\n@%p2 mov.u64 %d20, %d4;\n@%p2 sub.u32 %r25, %r20, 12320;\n")
+    // Output pointer: qkvz row for this token below 12288, else into ba (beta, then alpha at +128 bytes).
+    body.push("mov.u64 %d21, %d5;\nmul.wide.u32 %d22, %r21, ${QKVZ_BYTES};\nadd.u64 %d21, %d21, %d22;\n")
+    body.push("mul.wide.u32 %d22, %r20, 4;\nadd.u64 %d21, %d21, %d22;\n")
+    body.push("setp.ge.u32 %p2, %r20, 12288;\n@%p2 bra gproj_ba;\n")
+    body.push("gproj_out:\n")
+    // x for this token, and the weight row.
+    body.push("mul.wide.u32 %d22, %r21, ${EMBED_BYTES};\nadd.u64 %d22, %d0, %d22;\n")
+    body.push("mul.wide.u32 %d23, %r25, ${EMBED_BF};\nadd.u64 %d23, %d20, %d23;\n")
+    body.push("mov.u64 %d10, %d23;\nmov.u64 %d11, %d22;\n")
+    body.push(bf16_dot("gproj_loop", EMBED / 2, 10, 11, 35))
+    body.push("st.global.f32 [%d21], %f0;\nret;\n")
+    body.push("gproj_ba:\n")
+    body.push("mov.u64 %d21, %d6;\nmul.wide.u32 %d22, %r21, 256;\nadd.u64 %d21, %d21, %d22;\n")
+    body.push("setp.ge.u32 %p2, %r20, 12320;\n@%p2 bra gproj_alpha;\n")
+    body.push("sub.u32 %r26, %r20, 12288;\nmul.wide.u32 %d22, %r26, 4;\nadd.u64 %d21, %d21, %d22;\n")
+    body.push("bra gproj_out;\n")
+    body.push("gproj_alpha:\n")
+    body.push("sub.u32 %r26, %r20, 12320;\nmul.wide.u32 %d22, %r26, 4;\nadd.u64 %d21, %d21, %d22;\n")
+    body.push("add.u64 %d21, %d21, 128;\n")
+    body.push("bra gproj_out;\n")
+    blood_serve.ptx.kernel("gdn_proj", 8, body)
+}
+
+/// The 4-tap causal convolution with SiLU, one thread per QKV channel (`%r20`), looping over the
+/// tokens in order so the history stays correct. `convolve` in `recurrent.blood`: the taps are
+/// four f32 per channel; the sum is history[i]*t0 + history[n+i]*t1 + history[2n+i]*t2 + raw*t3;
+/// SiLU is x / (1 + exp(-x)); then the history shifts and the raw joins it.
+priv fn conv_program() -> str {
+    let body = blood_serve.ptx.place("${CH}", "1")
+    body.push("mul.wide.u32 %d22, %r20, 4;\n")
+    body.push("mov.u64 %d10, %d2;\nadd.u64 %d10, %d10, %d22;\n") // history channel i
+    body.push("mul.wide.u32 %d23, %r20, 16;\n")
+    body.push("mov.u64 %d11, %d1;\nadd.u64 %d11, %d11, %d23;\n") // four taps of channel i
+    body.push("mov.u64 %d12, %d0;\nadd.u64 %d12, %d12, %d22;\n") // qkvz channel i, token 0
+    body.push("mov.u64 %d13, %d3;\nadd.u64 %d13, %d13, %d22;\n") // conv out channel i, token 0
+    body.push("gconv_t:\n")
+    body.push("ld.global.f32 %f20, [%d10];\n")
+    body.push("ld.global.f32 %f21, [%d10+32768];\n")
+    body.push("ld.global.f32 %f22, [%d10+65536];\n")
+    body.push("ld.global.f32 %f23, [%d12];\n")
+    body.push("ld.global.v4.f32 {%f30, %f31, %f32, %f33}, [%d11];\n")
+    body.push("mul.rn.f32 %f40, %f20, %f30;\nmul.rn.f32 %f41, %f21, %f31;\n")
+    body.push("mul.rn.f32 %f42, %f22, %f32;\nmul.rn.f32 %f43, %f23, %f33;\n")
+    body.push("add.rn.f32 %f40, %f40, %f41;\nadd.rn.f32 %f41, %f42, %f43;\n")
+    body.push("add.rn.f32 %f40, %f40, %f41;\n")
+    // silu: s / (1 + exp(-s))
+    body.push("neg.f32 %f41, %f40;\n")
+    body.push("mul.f32 %f41, %f41, ${log2e_hex()};\n")
+    body.push("ex2.approx.f32 %f41, %f41;\n")
+    body.push("add.f32 %f41, %f41, 0f3F800000;\n")
+    body.push("div.rn.f32 %f40, %f40, %f41;\n")
+    body.push("st.global.f32 [%d13], %f40;\n")
+    body.push("st.global.f32 [%d10], %f21;\n")
+    body.push("st.global.f32 [%d10+32768], %f22;\n")
+    body.push("st.global.f32 [%d10+65536], %f23;\n")
+    body.push("add.u64 %d12, %d12, ${QKVZ_BYTES};\n")
+    body.push("add.u64 %d13, %d13, ${CH_BYTES};\n")
+    body.push("sub.u32 %r4, %r4, 1;\n")
+    body.push("setp.ne.u32 %p2, %r4, 0;\n")
+    body.push("@%p2 bra gconv_t;\n")
+    blood_serve.ptx.kernel("gdn_conv", 5, body)
+}
+
+/// The per-head L2 norm of Q and K, one thread per head (`%r20`, 0..32), looping over tokens.
+/// `normalize` in `recurrent.blood` for `.Qwen4Exp`: the sum of squares accumulates (in f32;
+/// the CPU uses f64, a difference far below the test tolerance),
+/// the denominator is `sqrt(sum + eps)` in f32 (no division by the head size), and each value
+/// is multiplied by `1 / denominator`. It works in place on the first 4096 channels of conv;
+/// V is left alone, as on the CPU.
+priv fn norm_program() -> str {
+    let body = blood_serve.ptx.place("${KH2}", "1")
+    body.push("mul.wide.u32 %d22, %r20, ${DHEAD};\n")
+    body.push("mov.u64 %d10, %d0;\nadd.u64 %d10, %d10, %d22;\n")
+    body.push("mov.u32 %r27, %r1;\n") // tokens left
+    body.push("gnorm_t:\n")
+    body.push("mov.f32 %f22, 0f00000000;\n")
+    body.push("mov.u32 %r26, 0;\n")
+    body.push("gnorm_sq:\n")
+    body.push("ld.global.f32 %f20, [%d10];\n")
+    body.push("mul.rn.f32 %f21, %f20, %f20;\n")
+    body.push("add.rn.f32 %f22, %f22, %f21;\n")
+    body.push("add.u64 %d10, %d10, 4;\n")
+    body.push("add.u32 %r26, %r26, 1;\n")
+    body.push("setp.ne.u32 %p2, %r26, ${D};\n")
+    body.push("@%p2 bra gnorm_sq;\n")
+    body.push("sub.u64 %d10, %d10, ${DHEAD};\n")
+    body.push("mov.f32 %f20, %f22;\n")
+    body.push("add.rn.f32 %f20, %f20, ${eps_hex()};\n")
+    body.push("sqrt.rn.f32 %f21, %f20;\n")
+    body.push("mov.f32 %f22, 0f3F800000;\n")
+    body.push("div.rn.f32 %f22, %f22, %f21;\n") // scale = 1 / sqrt(sum + eps)
+    body.push("mov.u32 %r26, 0;\n")
+    body.push("gnorm_sc:\n")
+    body.push("ld.global.f32 %f20, [%d10];\n")
+    body.push("mul.rn.f32 %f20, %f20, %f22;\n")
+    body.push("st.global.f32 [%d10], %f20;\n")
+    body.push("add.u64 %d10, %d10, 4;\n")
+    body.push("add.u32 %r26, %r26, 1;\n")
+    body.push("setp.ne.u32 %p2, %r26, ${D};\n")
+    body.push("@%p2 bra gnorm_sc;\n")
+    body.push("sub.u64 %d10, %d10, ${DHEAD};\n")
+    body.push("add.u64 %d10, %d10, ${CH_BYTES};\n")
+    body.push("sub.u32 %r27, %r27, 1;\n")
+    body.push("setp.ne.u32 %p2, %r27, 0;\n")
+    body.push("@%p2 bra gnorm_t;\n")
+    blood_serve.ptx.kernel("gdn_norm", 2, body)
+}
+
+/// The state update and readout: one thread per value head row (`%r20` = head * 128 + row),
+/// looping over tokens in order. `delta` in `recurrent.blood`: the head's 128x128 matrix row
+/// is decayed by `keep = exp(a * softplus(alpha + dt))`, then `d = beta * (v[i] - row . k)`,
+/// the row takes `d * k`, and the readout is `(row . q) / sqrt(128)`. Value head `h` reads
+/// key head `h / 2` for both q and k (the interleaved repeat of transformers' Qwen4Moe).
+/// beta and alpha come from the token's `ba` row; `a` and `dt` from the kernel coefficients.
+priv fn delta_program() -> str {
+    let body = blood_serve.ptx.place("${VHD}", "1")
+    body.push("mov.u32 %r4, %r6;\n") // tokens left (n is the seventh parameter)
+    // h = idx / 128, i = idx % 128, hq = h / 2.
+    body.push("shr.u32 %r26, %r20, 7;\n")
+    body.push("and.b32 %r27, %r20, 127;\n")
+    body.push("shr.u32 %r28, %r26, 1;\n")
+    // ba row for head h (beta at +0, alpha at +128 bytes), and a, dt for head h.
+    body.push("mul.wide.u32 %d22, %r26, 4;\n")
+    body.push("mov.u64 %d10, %d0;\nadd.u64 %d10, %d10, %d22;\n")
+    body.push("mov.u64 %d11, %d4;\nadd.u64 %d11, %d11, %d22;\n")
+    body.push("mov.u64 %d12, %d5;\nadd.u64 %d12, %d12, %d22;\n")
+    // k, q, v and matrix-row pointers for token 0.
+    body.push("mul.wide.u32 %d24, %r28, ${DHEAD};\n")
+    body.push("mov.u64 %d14, %d1;\nadd.u64 %d14, %d14, %d24;\n") // k base: conv + hq*512
+    body.push("add.u64 %d14, %d14, ${KOFFB};\n") // + 2048*4
+    body.push("mov.u64 %d25, %d14;\n")
+    body.push("mov.u64 %d15, %d1;\nadd.u64 %d15, %d15, %d24;\n") // q base: conv + hq*512
+    body.push("mov.u64 %d26, %d15;\n")
+    body.push("mad.lo.u32 %r31, %r26, ${D}, %r27;\n") // v channel: 4096 + h*128 + i
+    body.push("add.u32 %r31, %r31, ${VOFFC};\n")
+    body.push("mul.wide.u32 %d24, %r31, 4;\n")
+    body.push("mov.u64 %d16, %d1;\nadd.u64 %d16, %d16, %d24;\n") // v element
+    body.push("mul.wide.u32 %d24, %r20, ${DHEAD};\n")
+    body.push("mov.u64 %d13, %d2;\nadd.u64 %d13, %d13, %d24;\n") // matrix row: mat + idx*512
+    body.push("mov.u64 %d18, %d13;\n")
+    body.push("mul.wide.u32 %d23, %r20, 4;\n")
+    body.push("mov.u64 %d17, %d3;\nadd.u64 %d17, %d17, %d23;\n") // head out: head + idx*4
+    body.push("gdelta_t:\n")
+    body.push("mov.u64 %d13, %d18;\n")
+    body.push("mov.u64 %d14, %d25;\n")
+    body.push("mov.u64 %d15, %d26;\n")
+    body.push("ld.global.f32 %f23, [%d10];\n") // beta
+    body.push("neg.f32 %f27, %f23;\n")
+    body.push("mul.f32 %f27, %f27, ${log2e_hex()};\n")
+    body.push("ex2.approx.f32 %f27, %f27;\n") // exp(-beta)
+    body.push("add.f32 %f27, %f27, 0f3F800000;\n")
+    body.push("mov.f32 %f28, 0f3F800000;\n")
+    body.push("div.rn.f32 %f28, %f28, %f27;\n")
+    body.push("mov.f32 %f23, %f28;\n") // beta = sigmoid(beta)
+    body.push("ld.global.f32 %f24, [%d10+128];\n") // alpha
+    body.push("ld.global.f32 %f25, [%d11];\n") // a
+    body.push("ld.global.f32 %f26, [%d12];\n") // dt
+    body.push("add.rn.f32 %f24, %f24, %f26;\n") // x = alpha + dt
+    body.push("neg.f32 %f27, %f24;\n")
+    body.push("max.f32 %f28, %f24, %f27;\n") // |x|
+    body.push("mov.f32 %f29, 0f00000000;\n")
+    body.push("max.f32 %f29, %f24, %f29;\n") // max(x, 0)
+    body.push("neg.f32 %f27, %f28;\n")
+    body.push("mul.f32 %f27, %f27, ${log2e_hex()};\n")
+    body.push("ex2.approx.f32 %f27, %f27;\n") // exp(-|x|)
+    body.push("add.f32 %f27, %f27, 0f3F800000;\n")
+    body.push("lg2.approx.f32 %f27, %f27;\n")
+    body.push("mul.f32 %f27, %f27, ${ln2_hex()};\n")
+    body.push("add.rn.f32 %f27, %f27, %f29;\n") // softplus
+    body.push("mul.f32 %f28, %f25, %f27;\n")
+    body.push("mul.f32 %f28, %f28, ${log2e_hex()};\n")
+    body.push("ex2.approx.f32 %f28, %f28;\n") // keep = exp(a * softplus)
+    // Decay the row and dot it with k, in order.
+    body.push("mov.f32 %f0, 0f00000000;\n")
+    body.push("mov.u32 %r32, 0;\n")
+    body.push("gdelta_dk:\n")
+    body.push("ld.global.f32 %f29, [%d13];\n")
+    body.push("mul.rn.f32 %f29, %f29, %f28;\n")
+    body.push("st.global.f32 [%d13], %f29;\n")
+    body.push("ld.global.f32 %f30, [%d14];\n")
+    body.push("fma.rn.f32 %f0, %f29, %f30, %f0;\n")
+    body.push("add.u64 %d13, %d13, 4;\n")
+    body.push("add.u64 %d14, %d14, 4;\n")
+    body.push("add.u32 %r32, %r32, 1;\n")
+    body.push("setp.ne.u32 %p2, %r32, ${D};\n")
+    body.push("@%p2 bra gdelta_dk;\n")
+    body.push("mov.u64 %d13, %d18;\n")
+    body.push("mov.u64 %d14, %d25;\n")
+    // d = beta * (v - row . k)
+    body.push("ld.global.f32 %f29, [%d16];\n")
+    body.push("sub.rn.f32 %f29, %f29, %f0;\n")
+    body.push("mul.rn.f32 %f29, %f23, %f29;\n")
+    // Update the row and read out with q.
+    body.push("mov.f32 %f31, 0f00000000;\n")
+    body.push("mov.u32 %r32, 0;\n")
+    body.push("gdelta_dq:\n")
+    body.push("ld.global.f32 %f30, [%d13];\n")
+    body.push("ld.global.f32 %f32, [%d14];\n")
+    body.push("fma.rn.f32 %f30, %f29, %f32, %f30;\n")
+    body.push("st.global.f32 [%d13], %f30;\n")
+    body.push("ld.global.f32 %f32, [%d15];\n")
+    body.push("fma.rn.f32 %f31, %f30, %f32, %f31;\n")
+    body.push("add.u64 %d13, %d13, 4;\n")
+    body.push("add.u64 %d14, %d14, 4;\n")
+    body.push("add.u64 %d15, %d15, 4;\n")
+    body.push("add.u32 %r32, %r32, 1;\n")
+    body.push("setp.ne.u32 %p2, %r32, ${D};\n")
+    body.push("@%p2 bra gdelta_dq;\n")
+    body.push("mul.rn.f32 %f31, %f31, ${scale_hex()};\n")
+    body.push("st.global.f32 [%d17], %f31;\n")
+    // Next token.
+    body.push("add.u64 %d10, %d10, 256;\n")
+    body.push("add.u64 %d25, %d25, ${KADV};\n")
+    body.push("add.u64 %d26, %d26, ${KADV};\n")
+    body.push("add.u64 %d16, %d16, ${KADV};\n")
+    body.push("add.u64 %d17, %d17, ${HADV};\n")
+    body.push("sub.u32 %r4, %r4, 1;\n")
+    body.push("setp.ne.u32 %p2, %r4, 0;\n")
+    body.push("@%p2 bra gdelta_t;\n")
+    blood_serve.ptx.kernel("gdn_delta", 7, body)
+}
+
+/// The gated norm: one thread per value head (`%r20`), looping over tokens. `gate` in
+/// `recurrent.blood`: `forward.rms_norm` of the head with the shared norm weight (sum of
+/// squares in f32, `1 / sqrt(sum / 128 + eps)`), then multiplied by `sigmoid(z)` where z is
+/// the head's slice of the projection's z rows.
+priv fn gate_program() -> str {
+    let body = blood_serve.ptx.place("${VH}", "1")
+    body.push("mul.wide.u32 %d22, %r20, ${DHEAD};\n")
+    body.push("mov.u64 %d10, %d0;\nadd.u64 %d10, %d10, %d22;\n") // head out for head h
+    body.push("mov.u64 %d13, %d3;\nadd.u64 %d13, %d13, %d22;\n") // gated for head h
+    body.push("mad.lo.u32 %r26, %r20, ${D}, ${CH};\n") // z channel: 8192 + h*128
+    body.push("mul.wide.u32 %d24, %r26, 4;\n")
+    body.push("mov.u64 %d11, %d1;\nadd.u64 %d11, %d11, %d24;\n") // qkvz z rows
+    body.push("mov.u64 %d12, %d2;\n") // norm weight
+    body.push("ggate_t:\n")
+    body.push("mov.u64 %d12, %d2;\n") // the norm weight has no token stride
+    body.push("mov.f32 %f22, 0f00000000;\n")
+    body.push("mov.u32 %r27, 0;\n")
+    body.push("ggate_sq:\n")
+    body.push("ld.global.f32 %f20, [%d10];\n")
+    body.push("mul.rn.f32 %f21, %f20, %f20;\n")
+    body.push("add.rn.f32 %f22, %f22, %f21;\n")
+    body.push("add.u64 %d10, %d10, 4;\n")
+    body.push("add.u32 %r27, %r27, 1;\n")
+    body.push("setp.ne.u32 %p2, %r27, ${D};\n")
+    body.push("@%p2 bra ggate_sq;\n")
+    body.push("sub.u64 %d10, %d10, ${DHEAD};\n")
+    body.push("mov.f32 %f20, %f22;\n")
+    body.push("mul.rn.f32 %f20, %f20, ${INV_D};\n") // sum / 128, exact: 128 is a power of two
+    body.push("add.rn.f32 %f20, %f20, ${eps_hex()};\n")
+    body.push("sqrt.rn.f32 %f21, %f20;\n")
+    body.push("mov.f32 %f22, 0f3F800000;\n")
+    body.push("div.rn.f32 %f22, %f22, %f21;\n") // scale = 1 / sqrt(sum / 128 + eps)
+    body.push("mov.u32 %r27, 0;\n")
+    body.push("ggate_sc:\n")
+    body.push("ld.global.f32 %f23, [%d10];\n") // x
+    body.push("ld.global.f32 %f24, [%d12];\n") // norm weight
+    body.push("ld.global.f32 %f25, [%d11];\n") // z
+    body.push("neg.f32 %f26, %f25;\n")
+    body.push("mul.f32 %f26, %f26, ${log2e_hex()};\n")
+    body.push("ex2.approx.f32 %f26, %f26;\n")
+    body.push("add.f32 %f26, %f26, 0f3F800000;\n")
+    body.push("mov.f32 %f27, 0f3F800000;\n")
+    body.push("div.rn.f32 %f27, %f27, %f26;\n") // sigmoid(z)
+    body.push("mul.rn.f32 %f23, %f23, %f22;\n")
+    body.push("mul.rn.f32 %f23, %f23, %f24;\n")
+    body.push("mul.rn.f32 %f23, %f23, %f27;\n")
+    body.push("st.global.f32 [%d13], %f23;\n")
+    body.push("add.u64 %d10, %d10, 4;\n")
+    body.push("add.u64 %d11, %d11, 4;\n")
+    body.push("add.u64 %d12, %d12, 4;\n")
+    body.push("add.u64 %d13, %d13, 4;\n")
+    body.push("add.u32 %r27, %r27, 1;\n")
+    body.push("setp.ne.u32 %p2, %r27, ${D};\n")
+    body.push("@%p2 bra ggate_sc;\n")
+    body.push("sub.u64 %d10, %d10, ${DHEAD};\n")
+    body.push("sub.u64 %d11, %d11, ${DHEAD};\n")
+    body.push("sub.u64 %d13, %d13, ${DHEAD};\n")
+    body.push("add.u64 %d10, %d10, ${HADV};\n")
+    body.push("add.u64 %d11, %d11, ${QKVZ_BYTES};\n")
+    body.push("add.u64 %d13, %d13, ${HADV};\n")
+    body.push("sub.u32 %r4, %r4, 1;\n")
+    body.push("setp.ne.u32 %p2, %r4, 0;\n")
+    body.push("@%p2 bra ggate_t;\n")
+    blood_serve.ptx.kernel("gdn_gate", 5, body)
+}
+
+/// The output projection: one thread per output row (`%r20`) per token (`%r21`), a BF16 dot
+/// of 4096 gated values against the row of `wout`, as `forward.apply` does on the CPU.
+priv fn out_program() -> str {
+    let body = blood_serve.ptx.place("${EMBED}", "%r3")
+    body.push("mov.u64 %d21, %d0;\n")
+    body.push("mul.wide.u32 %d22, %r21, ${INNER_BYTES};\nadd.u64 %d22, %d22, %d21;\n") // gated for token
+    body.push("mul.wide.u32 %d23, %r20, ${OUT_ROW};\nadd.u64 %d23, %d1, %d23;\n") // wout row
+    body.push("mov.u64 %d10, %d23;\nmov.u64 %d11, %d22;\n")
+    body.push(bf16_dot("gout_loop", INNER / 2, 10, 11, 35))
+    body.push("mul.wide.u32 %d22, %r21, ${EMBED_BYTES};\nadd.u64 %d22, %d22, %d2;\n")
+    body.push("mul.wide.u32 %d23, %r20, 4;\nadd.u64 %d23, %d22, %d23;\n")
+    body.push("st.global.f32 [%d23], %f0;\n")
+    blood_serve.ptx.kernel("gdn_out", 4, body)
+}
+
+/// Every program of the block, ready for `blood_serve.cuda.Cuda.open`.
+pub fn program() -> str {
+    let out = blood_serve.ptx.HEAD.clone()
+    out.push(proj_program())
+    out.push(conv_program())
+    out.push(norm_program())
+    out.push(delta_program())
+    out.push(gate_program())
+    out.push(out_program())
+    out
+}
+
+/// Reserves `bytes` on the device and remembers the address so `free` can release it.
+priv fn take(mut allocs: Vec<u64>, bytes: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let at = blood_serve.gpu.Accelerator.reserve(bytes)?
+    allocs.push(at)
+    at
+}
+
+/// Releases everything `init` reserved.
+pub fn free(d: Dev) needs { blood_serve.gpu.Accelerator } {
+    for at in d.allocs { blood_serve.gpu.Accelerator.release(at) }
+}
+
+/// The layer's tensor names, as `qwen4.bind_model` binds them.
+priv fn la(name: str, layer: u64) -> str { "model.language_model.layers.$layer.linear_attn.$name" }
+
+priv fn gpu_err(move why: str) -> blood_serve.gpu.GpuError { blood_serve.gpu.GpuError { why } }
+
+priv fn loc_of(files: blood_serve.st.Files, name: str) -> blood_serve.st.Loc fails { blood_serve.gpu.GpuError } {
+    blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail gpu_err(why) }
+}
+
+/// The raw BF16 bytes of one tensor, gathered from the mapped shard.
+priv fn raw(files: blood_serve.st.Files, name: str) -> Vec<u8> fails { blood_serve.gpu.GpuError } {
+    let l = loc_of(files, name)?
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail gpu_err(why) }
+    data[l.at..l.at + l.len].to_vec()
+}
+
+/// The tensor decoded to f32.
+priv fn decoded(files: blood_serve.st.Files, name: str, n: u64) -> Vec<f32> fails { blood_serve.gpu.GpuError } {
+    let l = loc_of(files, name)?
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail gpu_err(why) }
+    blood_serve.st.f32s(data, l.at, n)
+}
+
+/// One bound block on the GPU: the BF16 weights of layer `layer`, the f32 kernel coefficients,
+/// the recurrent state (convolution history and delta matrix) and the scratch the six programs
+/// share. The state and the weights stay here between calls; only the token input and output
+/// move between host and device.
+pub struct Dev {
+    pub wqkv: u64,
+    pub wz: u64,
+    pub wbeta: u64,
+    pub walpha: u64,
+    pub wconv: u64,
+    pub wa: u64,
+    pub wdt: u64,
+    pub wnorm: u64,
+    pub wout: u64,
+    pub hist: u64,
+    pub mat: u64,
+    pub xbuf: u64,
+    pub qkvz: u64,
+    pub conv: u64,
+    pub ba: u64,
+    pub head: u64,
+    pub gated: u64,
+    pub out: u64,
+    pub nmax: u64,
+    priv allocs: Vec<u64>,
+}
+
+/// Uploads the layer's weights and zeroes the state. `nmax` is the largest token count one call
+/// may carry; the scratch is sized for it.
+pub fn init(files: blood_serve.st.Files, layer: u64, nmax: u64) -> Dev needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let allocs: Vec<u64> = []
+    // The five BF16 matrices go up as raw bytes; the programs decode them.
+    let d = Dev {
+        wqkv: take(mut allocs, CH * EMBED * 2)?,
+        wz: take(mut allocs, INNER * EMBED * 2)?,
+        wbeta: take(mut allocs, VH * EMBED * 2)?,
+        walpha: take(mut allocs, VH * EMBED * 2)?,
+        wconv: take(mut allocs, 4 * CH * 4)?,
+        wa: take(mut allocs, VH * 4)?,
+        wdt: take(mut allocs, VH * 4)?,
+        wnorm: take(mut allocs, D * 4)?,
+        wout: take(mut allocs, EMBED * INNER * 2)?,
+        hist: take(mut allocs, 3 * CH * 4)?,
+        mat: take(mut allocs, VH * D * D * 4)?,
+        xbuf: take(mut allocs, nmax * EMBED * 4)?,
+        qkvz: take(mut allocs, nmax * QKVZ * 4)?,
+        conv: take(mut allocs, nmax * CH * 4)?,
+        ba: take(mut allocs, nmax * 2 * VH * 4)?,
+        head: take(mut allocs, nmax * INNER * 4)?,
+        gated: take(mut allocs, nmax * INNER * 4)?,
+        out: take(mut allocs, nmax * EMBED * 4)?,
+        nmax, allocs,
+    }
+    blood_serve.gpu.Accelerator.write(d.wqkv, raw(files, la("in_proj_qkv.weight", layer))?)?
+    blood_serve.gpu.Accelerator.write(d.wz, raw(files, la("in_proj_z.weight", layer))?)?
+    blood_serve.gpu.Accelerator.write(d.wbeta, raw(files, la("in_proj_b.weight", layer))?)?
+    blood_serve.gpu.Accelerator.write(d.walpha, raw(files, la("in_proj_a.weight", layer))?)?
+    blood_serve.gpu.Accelerator.write(d.wout, raw(files, la("out_proj.weight", layer))?)?
+    // The kernel coefficients decode to f32; `a` is `-exp(A_log)` as `qwen4.neg_exp` computes.
+    blood_serve.gpu.Accelerator.write_floats(d.wconv, decoded(files, la("conv1d.weight", layer), 4 * CH)?)?
+    let alog = decoded(files, la("A_log", layer), VH)?
+    let aneg = Vec.filled(VH, 0.0f32)
+    for i in 0..VH { aneg[i] = -alog[i].exp() }
+    blood_serve.gpu.Accelerator.write_floats(d.wa, aneg)?
+    blood_serve.gpu.Accelerator.write_floats(d.wdt, decoded(files, la("dt_bias", layer), VH)?)?
+    blood_serve.gpu.Accelerator.write_floats(d.wnorm, decoded(files, la("norm.weight", layer), D)?)?
+    // The state starts at zero, like a fresh `recurrent.Cache`.
+    blood_serve.gpu.Accelerator.write_floats(d.hist, Vec.filled(3 * CH, 0.0f32))?
+    blood_serve.gpu.Accelerator.write_floats(d.mat, Vec.filled(VH * D * D, 0.0f32))?
+    d
+}
+
+/// Runs the block over the `x.len() / 2048` consecutive tokens in one call and returns the
+/// `n * 2048` output projections. The convolution history and the delta matrix stay on the
+/// device, so the next call continues where this one ended, as `recurrent.Cache.eval` does.
+pub fn run(d: Dev, x: [f32]) -> Vec<f32> needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    if x.len() % EMBED != 0 || x.len() / EMBED == 0 || x.len() / EMBED > d.nmax {
+        fail gpu_err("bad token count for the block")
+    }
+    let n = x.len() / EMBED
+    blood_serve.gpu.Accelerator.write_floats(d.xbuf, x)?
+    blood_serve.gpu.Accelerator.start("gdn_proj", ((NOUT + 255) / 256, n), (256, 1),
+        [d.xbuf, d.wqkv, d.wz, d.wbeta, d.walpha, d.qkvz, d.ba, n])?
+    blood_serve.gpu.Accelerator.start("gdn_conv", (CH / 256, 1), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n])?
+    blood_serve.gpu.Accelerator.start("gdn_norm", (1, 1), (KH2, 1), [d.conv, n])?
+    blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 256, 1), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n])?
+    blood_serve.gpu.Accelerator.start("gdn_gate", (1, 1), (VH, 1), [d.head, d.qkvz, d.wnorm, d.gated, n])?
+    blood_serve.gpu.Accelerator.start("gdn_out", (EMBED / 256, n), (256, 1), [d.gated, d.wout, d.out, n])?
+    let out = Vec.filled(n * EMBED, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut out, d.out)?
+    out
+}
