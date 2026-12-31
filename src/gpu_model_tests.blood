@@ -305,3 +305,37 @@ priv fn rel_of(a: [f32], b: [f32]) -> f32 {
     num.sqrt() / den.sqrt()
 }
 
+
+/// The no-wait `run` against the profiled `run_timed`: the same layer, the same input, one
+/// wait at the end instead of one after every program. The results must be the same numbers.
+test "gpu no-wait run equals timed run on layer 3" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        let ids: [u32] = [760, 6511, 314, 9338, 369]
+        let n = ids.len()
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let x0 = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4)?
+        let cuda = blood_serve.cuda.Cuda.open(programs())?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let outs: Vec<Vec<f32>> = []
+            for timed in [false, true] {
+                let l = load(files, m, 3, 32)?
+                blood_serve.gpu.Accelerator.write_floats(l.x, x0)?
+                if timed {
+                    let _ = run_timed(mut l, files, m, ids, n)?
+                } else {
+                    let _ = run(mut l, files, m, ids, n)?
+                }
+                let out = Vec.filled(n * 8192, 0.0f32)
+                read(l.x, mut out)?
+                outs.push(out)
+                free(l)
+            }
+            std.os.print("run-vs-timed rel=${rel_of(outs[0], outs[1])}\n")?
+            assert rel_of(outs[0], outs[1]) < 1.0e-6
+        }
+        std.os.print("equal done\n")?
+    }
+}
