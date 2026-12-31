@@ -13,10 +13,12 @@ test "gpu layers match the CPU path on prompt 0" {
         // Prompt 0 of tests/reference/reference.json: "The capital of France is".
         let ids: [u32] = [760, 6511, 314, 9338, 369]
         let n = ids.len()
-        let wide = 8192
+        let wide: u64 = 8192
         let m = blood_serve.q4.bind_model(files, 40)?
         let x0 = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4)?
-        let cuda = blood_serve.cuda.Cuda.open(programs())?
+        let cuda = blood_serve.cuda.Cuda.open(programs()) catch {
+            blood_serve.gpu.GpuError { why } => { std.os.print("open: $why\n")?; fail blood_serve.gpu.GpuError { why } },
+        }
         provide { blood_serve.cuda.Nvidia(cuda) } {
             let layers: [u64] = [0, 1, 2, 3, 39]
             for phys in layers {
@@ -25,9 +27,18 @@ test "gpu layers match the CPU path on prompt 0" {
                 let xc = x0.clone()
                 blood_serve.q4.block(files, m, mut st, phys, phys, ids, mut xc, 4)?
                 // The GPU path: load this layer, run it on the same input, read back, free.
-                let l = load(files, m, phys, 32)?
+                let l = load(files, m, phys, 32) catch {
+                    blood_serve.gpu.GpuError { why } => { std.os.print("load $phys: $why\n")?; fail blood_serve.gpu.GpuError { why } },
+                    blood_serve.st.Err { why } => { std.os.print("load $phys: $why\n")?; fail blood_serve.st.Err { why } },
+                    _ => { std.os.print("load $phys: attention error\n")?; fail blood_serve.gpu.GpuError { why: "attention" } },
+                }
                 let xat = l.x
-                let res = run(mut l, files, m, ids, n)?
+                blood_serve.gpu.Accelerator.write_floats(xat, x0)?
+                let res = run(mut l, files, m, ids, n) catch {
+                    blood_serve.gpu.GpuError { why } => { std.os.print("run $phys: $why\n")?; fail blood_serve.gpu.GpuError { why } },
+                    blood_serve.st.Err { why } => { std.os.print("run $phys: $why\n")?; fail blood_serve.st.Err { why } },
+                    _ => { std.os.print("run $phys: host-side error\n")?; fail blood_serve.gpu.GpuError { why: "host-side" } },
+                }
                 let xg = Vec.filled(n * wide, 0.0f32)
                 read(xat, mut xg)?
                 free(l)
