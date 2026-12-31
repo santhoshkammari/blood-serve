@@ -184,3 +184,85 @@ test "gpu engine full pass: 64 and 192 sequences give their solo tokens" {
         }
     }
 }
+
+/// Drafts must not change a token. The second run has the draft layer's own guesses; the third has
+/// guesses with 0, 1, 2 or 3 right ones first, in turn, so every way back is taken.
+test "gpu drafts: rounds give the tokens of plain passes" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let programs: str = blood_serve.ptx_head.programs()
+        let layers: str = blood_serve.gpu_model.programs()?
+        programs.push(layers[blood_serve.ptx.HEAD.len()..])
+        let cuda = blood_serve.cuda.Cuda.open(programs)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let users = 24u64
+            let steps = 24u64
+            let eng = open_with(files, m, 40, users, 64, 128, true, true)?
+            let prompt: [u32] = [760, 6511, 314, 9338, 369]
+            let who: Vec<u32> = []
+            let seqs: Vec<u32> = []
+            let toks: Vec<u32> = []
+            for u in 0..users {
+                who.push(u.to_u32())
+                // Prompts of 2 to 5 tokens.
+                for i in 0..2 + u % 4 {
+                    seqs.push(u.to_u32())
+                    toks.push(if i == 0 && u > 3 { (1000 + u * 37).to_u32() } else { prompt[i] })
+                }
+            }
+            let plain: Vec<Vec<u32>> = []
+            let (ids, _, _) = pass_batch(mut eng, files, m, seqs, toks)?
+            for id in ids { plain.push([id]) }
+            for step in 1..steps + DRAFTS + 1 {
+                let (next, _, _) = pass_batch(mut eng, files, m, who, ids)?
+                for u in 0..users { plain[u].push(next[u]) }
+                ids = next
+            }
+            let wrong: u64 = 0
+            for forced in [false, true] {
+                for u in 0..users { reset_slot(mut eng, u)? }
+                let got: Vec<Vec<u32>> = []
+                for id in prefill(mut eng, files, m, seqs, toks)? { got.push([id]) }
+                let rounds: u64 = 0
+                let turns: u64 = 0
+                let given: u64 = 0
+                while true {
+                    let busy: Vec<u32> = []
+                    let last: Vec<u32> = []
+                    for u in 0..users {
+                        let have = got[u].len()
+                        if have >= steps { continue }
+                        busy.push(u.to_u32())
+                        last.push(got[u][have - 1])
+                        if forced { for k in 0..DRAFTS {
+                            let right = plain[u][have + k]
+                            eng.guesses[u * DRAFTS + k] = if k < (u + rounds) % 4 { right } else { right + 1 }
+                        } }
+                    }
+                    if busy.len() == 0 { break }
+                    let new = round(mut eng, files, m, busy, last)?
+                    for i in 0..busy.len() {
+                        let u: u64 = busy[i].to_u64()
+                        for t in new[i] { got[u].push(t) }
+                        given += new[i].len()
+                        turns += 1
+                        if got[u].len() >= steps { reset_slot(mut eng, u)? }
+                    }
+                    rounds += 1
+                }
+                for u in 0..users {
+                    let bad: u64 = 0
+                    for k in 0..steps { if got[u][k] != plain[u][k] { bad += 1 } }
+                    if bad > 0 { std.os.print("forced=$forced sequence $u: $bad tokens differ\n")? }
+                    wrong += bad
+                }
+                std.os.print("forced=$forced: $given tokens in $turns turns, $rounds rounds\n")?
+            }
+            close(eng)
+            std.os.print("$wrong of ${2 * users * steps} tokens differ\n")?
+            assert wrong == 0
+        }
+    }
+}

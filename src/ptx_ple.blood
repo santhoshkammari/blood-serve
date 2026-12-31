@@ -12,7 +12,9 @@ namespace blood_serve.ptxple
 priv const D: u64 = 2048
 priv const WIDTH: u64 = 8192
 priv const STREAMS: u64 = 4
-priv const HISTORY: u64 = 9
+/// The rows of a history ring. The convolution looks back 9 rows; three more let a pass end in
+/// three draft rows that turn out wrong and still leave everything the next pass reads.
+pub const HISTORY: u64 = 12
 
 /// The scratch bytes of one row of a pass: its embedding, key, value, gated and normalized
 /// values, its sequence and the place of its sequence's oldest history row.
@@ -67,9 +69,9 @@ priv fn partial_sums(to: u64, offset: u64) -> str {
 
 /// The dilated convolution and the residual add. A group is one stream (`ctaid.x`) of one
 /// sequence, whose rows it does in order, and a thread has eight channels. Reads the three old
-/// taps of the ring (`oldest`, `oldest + 3` and `oldest + 6` mod 9, as `ple.convolve` does), adds
+/// taps of the ring (the rows 9, 6 and 3 before this one, as `ple.convolve` does), adds
 /// `gated + silu(sum)` to the residual in place, and writes the row's normalized values over the
-/// oldest ones. `%d0` x, `%d1` gated, `%d2` normalized, `%d3` the taps, `%d4` the rings, `%r5`
+/// oldest ones, 12 rows back. `%d0` x, `%d1` gated, `%d2` normalized, `%d3` the taps, `%d4` the rings, `%r5`
 /// bytes from one ring to the next, `%d6` the rows' sequences, `%d7` where the oldest is, `%r8` rows.
 priv fn conv() -> str {
     let first = "mov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.x;\nmul.wide.u32 %d20, %r21, 8192;\nmul.wide.u32 %d21, %r20, 32;\nadd.u64 %d20, %d20, %d21;\n"
@@ -79,7 +81,7 @@ priv fn conv() -> str {
     let b = "mul.wide.u32 %d23, %r30, 32768;\nadd.u64 %d23, %d23, %d20;\n"
     for g in 0..3u64 {
         b.push("add.u64 %d${24 + g}, %d23, %d$g;\n${blood_serve.ptx.load_floats(40 + g * 10, 8, "%d${24 + g}", 0)}")
-        b.push("add.u32 %r34, %r33, ${g * 3};\nrem.u32 %r34, %r34, $HISTORY;\nmul.wide.u32 %d${27 + g}, %r34, 32768;\nadd.u64 %d${27 + g}, %d${27 + g}, %d21;\n")
+        b.push("add.u32 %r34, %r33, ${3 + g * 3};\nrem.u32 %r34, %r34, $HISTORY;\nmul.wide.u32 %d${27 + g}, %r34, 32768;\nadd.u64 %d${27 + g}, %d${27 + g}, %d21;\n")
         b.push(blood_serve.ptx.load_floats(10 + g * 10, 8, "%d${27 + g}", 0))
     }
     for i in 0..8u64 {
@@ -87,7 +89,8 @@ priv fn conv() -> str {
         b.push("mul.rn.f32 %f0, %f$tap, %f${10 + i};\nfma.rn.f32 %f0, %f${tap + 1}, %f${20 + i}, %f0;\nfma.rn.f32 %f0, %f${tap + 2}, %f${30 + i}, %f0;\nfma.rn.f32 %f0, %f${tap + 3}, %f${60 + i}, %f0;\n")
         b.push("${blood_serve.ptx.silu(0, 1)}add.rn.f32 %f0, %f0, %f${50 + i};\nadd.rn.f32 %f${40 + i}, %f${40 + i}, %f0;\n")
     }
-    for h in [0u64, 4] { b.push("${blood_serve.ptx.store4(40 + h, "%d24", h * 4)}${blood_serve.ptx.store4(60 + h, "%d27", h * 4)}") }
+    b.push("mul.wide.u32 %d35, %r33, 32768;\nadd.u64 %d35, %d35, %d21;\n")
+    for h in [0u64, 4] { b.push("${blood_serve.ptx.store4(40 + h, "%d24", h * 4)}${blood_serve.ptx.store4(60 + h, "%d35", h * 4)}") }
     b.push("add.u32 %r33, %r33, 1;\nrem.u32 %r33, %r33, $HISTORY;\n")
     blood_serve.ptx.kernel("ple_conv", 9, blood_serve.ptx.sequence_rows("%d6", "%r8", first, b))
 }
@@ -175,6 +178,17 @@ priv fn step(w: blood_serve.ple.Weights, mut st: blood_serve.ple.State, token: u
     let oldest = st.oldest
     st.oldest = (oldest + 1) % HISTORY
     oldest.to_u32()
+}
+
+/// The context `before` a sequence's rows of a pass, moved on by the rows `tokens` that count.
+pub fn moved(before: blood_serve.ple.State, tokens: [u32]) -> blood_serve.ple.State {
+    let st = before.clone()
+    for token in tokens {
+        st.older = st.last
+        st.last = .Some(token)
+        st.oldest = (st.oldest + 1) % HISTORY
+    }
+    st
 }
 
 /// Says that the table's rows are read here and there. Without it the kernel reads 128 KB from the

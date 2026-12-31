@@ -41,12 +41,33 @@ priv fn log2e_hex() -> str { blood_serve.ptx.float(1.4426950408889634f32) }
 
 priv fn ln2_hex() -> str { blood_serve.ptx.float(0.6931471805599453f32) }
 
+/// How a sequence's rows change its state. A pass can end in draft tokens that turn out wrong, so
+/// the state is stored after the last row that is sure, and the next pass first repeats the draft
+/// rows that were right, from the buffers the pass before left. The table at `$turns` has four
+/// words a sequence: the first row to repeat, how many, the rows of this pass that are sure (0:
+/// all of them), and a spare one. `repeat` changes the state in the registers by row `%r40` of the
+/// pass before.
+priv fn take_turn(turns: str, repeat: str) -> str {
+    let b = "mul.wide.u32 %d40, %r31, 16;\nadd.u64 %d40, %d40, $turns;\nld.global.v4.u32 {%r40, %r41, %r42, %r43}, [%d40];\nmov.u32 %r44, 0;\n"
+    b.push("setp.eq.u32 %p8, %r41, 0;\n@%p8 bra repeated;\nrepeat_row:\n${repeat}add.u32 %r40, %r40, 1;\nsub.u32 %r41, %r41, 1;\nsetp.ne.u32 %p8, %r41, 0;\n@%p8 bra repeat_row;\nrepeated:\n")
+    b
+}
+
+/// Stores the state if the row just done is the last sure one.
+priv fn sure_row(store: str) -> str {
+    "add.u32 %r44, %r44, 1;\nsetp.ne.u32 %p8, %r44, %r42;\n@%p8 bra not_last;\n${store}not_last:\n"
+}
+
+/// Stores the state after the last row, unless `sure_row` did.
+priv fn all_sure(store: str) -> str { "setp.ne.u32 %p8, %r42, 0;\n@%p8 ret;\n$store" }
+
 /// The 4-tap causal convolution with SiLU, then the L2 norm of the Q and K heads: `convolve` and
 /// `normalize` in `recurrent.blood`. One warp per head of 128 channels (`%r20`, 0..64), four
 /// channels a lane; Q and K are the first 32 heads. The sum is `history[0] * t0 + history[1] * t1`
 /// plus `history[2] * t2 + raw * t3`. The history stays in registers over the rows of a sequence
 /// and is stored after the last. `%d5` is the rows' sequence numbers and `%r6` the bytes per slot; a
-/// single-sequence pass passes a zeroed sequence array and stride 0.
+/// single-sequence pass passes a zeroed sequence array and stride 0. `%d7` is the table of
+/// `take_turn` and `%d8` the projected rows of the pass before.
 priv fn conv_program() -> str {
     // %f(40 + i * 4 + c) history i, %f(52 + c) raw, %f(60 + c * 4 + i) taps, %f(80 + c) result.
     let first = "mul.wide.u32 %d20, %r20, ${DHEAD};\nmul.wide.u32 %d21, %r21, 16;\nadd.u64 %d20, %d20, %d21;\n"
@@ -55,22 +76,27 @@ priv fn conv_program() -> str {
     for i in 0..3u64 { first.push(blood_serve.ptx.load4("f32", "%f", 40 + i * 4, "%d22", i * CH_BYTES)) }
     for c in 0..4u64 { first.push(blood_serve.ptx.load4("f32", "%f", 60 + c * 4, "%d23", c * 16)) }
     first.push("setp.ge.u32 %p5, %r20, ${KH2};\n")
+    let shift = ""
+    for c in 0..4u64 { for i in 0..3u64 { shift.push("mov.f32 %f${40 + i * 4 + c}, %f${44 + i * 4 + c};\n") } }
+    first.push(take_turn("%d7", "mul.wide.u32 %d41, %r40, ${QKVZ_BYTES};\nadd.u64 %d41, %d41, %d8;\nadd.u64 %d41, %d41, %d20;\n${blood_serve.ptx.load4("f32", "%f", 52, "%d41", 0)}$shift"))
     let row = "mul.wide.u32 %d25, %r30, ${QKVZ_BYTES};\nadd.u64 %d25, %d25, %d0;\nadd.u64 %d25, %d25, %d20;\n"
     row.push(blood_serve.ptx.load4("f32", "%f", 52, "%d25", 0))
     for c in 0..4u64 {
         row.push("mul.rn.f32 %f${80 + c}, %f${40 + c}, %f${60 + c * 4};\nfma.rn.f32 %f${80 + c}, %f${44 + c}, %f${61 + c * 4}, %f${80 + c};\n")
         row.push("mul.rn.f32 %f20, %f${48 + c}, %f${62 + c * 4};\nfma.rn.f32 %f20, %f${52 + c}, %f${63 + c * 4}, %f20;\nadd.rn.f32 %f${80 + c}, %f${80 + c}, %f20;\n")
         row.push(blood_serve.ptx.silu(80 + c, 20))
-        for i in 0..3u64 { row.push("mov.f32 %f${40 + i * 4 + c}, %f${44 + i * 4 + c};\n") }
     }
+    row.push(shift)
     row.push("@%p5 bra conv_out;\nmov.f32 %f21, 0f00000000;\n")
     for c in 0..4u64 { row.push("fma.rn.f32 %f21, %f${80 + c}, %f${80 + c}, %f21;\n") }
     row.push("${blood_serve.ptx.sum_lanes([21], 20)}add.rn.f32 %f21, %f21, ${eps_hex()};\n${blood_serve.ptx.inverse_root(21, 21)}")
     for c in 0..4u64 { row.push("mul.rn.f32 %f${80 + c}, %f${80 + c}, %f21;\n") }
     row.push("conv_out:\nmul.wide.u32 %d26, %r30, ${CH_BYTES};\nadd.u64 %d26, %d26, %d3;\nadd.u64 %d26, %d26, %d20;\n${blood_serve.ptx.store4(80, "%d26", 0)}")
-    let body = "${blood_serve.ptx.warps()}${blood_serve.ptx.sequence_rows("%d5", "%r4", first, row)}"
-    for i in 0..3u64 { body.push(blood_serve.ptx.store4(40 + i * 4, "%d22", i * CH_BYTES)) }
-    blood_serve.ptx.kernel("gdn_conv", 7, body)
+    let store = ""
+    for i in 0..3u64 { store.push(blood_serve.ptx.store4(40 + i * 4, "%d22", i * CH_BYTES)) }
+    row.push(sure_row(store))
+    let body = "${blood_serve.ptx.warps()}${blood_serve.ptx.sequence_rows("%d5", "%r4", first, row)}${all_sure(store)}"
+    blood_serve.ptx.kernel("gdn_conv", 9, body)
 }
 
 /// The state update and readout: `delta` in `recurrent.blood`. One warp per row of a value head's
@@ -79,8 +105,9 @@ priv fn conv_program() -> str {
 /// `d * k`, and the readout is `(row . q) / sqrt(128)`. Value head `h` reads key head `h / 2` for
 /// both q and k (the interleaved repeat of transformers' Qwen4Moe). beta and alpha come from the
 /// token's `ba` row; `a` and `dt` from the kernel coefficients. The matrix row stays in registers
-/// over the rows of a sequence and is stored after the last. `%d7` is the rows' sequence numbers
-/// and `%r8` the bytes per slot.
+/// over the rows of a sequence and is stored after the last. `%d7` is the rows' sequence numbers,
+/// `%r8` the bytes per slot, `%d9` the table of `take_turn`, and `%d10` and `%d11` the `ba` and the
+/// convolved rows of the pass before.
 priv fn delta_program() -> str {
     // %f0..3 the matrix row, %f4..7 k, %f8..11 q, %f12 beta, %f13 keep, %f14 a, %f15 dt.
     let first = "shr.u32 %r26, %r20, 7;\nshr.u32 %r28, %r20, 8;\nmul.wide.u32 %d21, %r21, 16;\n"
@@ -88,10 +115,21 @@ priv fn delta_program() -> str {
     first.push("${blood_serve.ptx.load4("f32", "%f", 0, "%d22", 0)}mul.wide.u32 %d24, %r26, 4;\n")
     first.push("add.u64 %d25, %d24, %d4;\nld.global.f32 %f14, [%d25];\nadd.u64 %d25, %d24, %d5;\nld.global.f32 %f15, [%d25];\n")
     first.push("mul.wide.u32 %d23, %r28, ${DHEAD};\nadd.u64 %d23, %d23, %d21;\nmul.wide.u32 %d28, %r20, 4;\n")
-    let row = "mul.wide.u32 %d25, %r30, 256;\nadd.u64 %d25, %d25, %d0;\nadd.u64 %d25, %d25, %d24;\n"
-    row.push("mul.wide.u32 %d26, %r30, ${CH_BYTES};\nadd.u64 %d26, %d26, %d1;\nadd.u64 %d27, %d26, %d28;\nadd.u64 %d26, %d26, %d23;\n")
+    first.push(take_turn("%d9", delta_row("%r40", "%d10", "%d11", false)))
+    let store = blood_serve.ptx.store4(0, "%d22", 0)
+    let row = "${delta_row("%r30", "%d0", "%d1", true)}${sure_row(store)}"
+    let body = "${blood_serve.ptx.warps()}${blood_serve.ptx.sequence_rows("%d7", "%r6", first, row)}${all_sure(store)}"
+    blood_serve.ptx.kernel("gdn_delta", 12, body)
+}
+
+/// One token row's change of the matrix row in `%f0` to `%f3`, from row `$at` of the buffers `$ba`
+/// and `$conv`, and with `readout` its output, to `%d3`.
+priv fn delta_row(at: str, ba: str, conv: str, readout: bool) -> str {
+    let row = "mul.wide.u32 %d25, $at, 256;\nadd.u64 %d25, %d25, $ba;\nadd.u64 %d25, %d25, %d24;\n"
+    row.push("mul.wide.u32 %d26, $at, ${CH_BYTES};\nadd.u64 %d26, %d26, $conv;\nadd.u64 %d27, %d26, %d28;\nadd.u64 %d26, %d26, %d23;\n")
     row.push("ld.global.f32 %f12, [%d25];\nld.global.f32 %f16, [%d25+128];\nld.global.f32 %f17, [%d27+${VOFFC * 4}];\n")
-    row.push("${blood_serve.ptx.load4("f32", "%f", 4, "%d26", KOFFB)}${blood_serve.ptx.load4("f32", "%f", 8, "%d26", 0)}")
+    row.push(blood_serve.ptx.load4("f32", "%f", 4, "%d26", KOFFB))
+    if readout { row.push(blood_serve.ptx.load4("f32", "%f", 8, "%d26", 0)) }
     row.push(blood_serve.ptx.sigmoid(12, 12))
     // softplus(x) = log(1 + exp(-|x|)) + max(x, 0)
     row.push("add.rn.f32 %f16, %f16, %f15;\nabs.f32 %f18, %f16;\nmul.rn.f32 %f18, %f18, ${blood_serve.ptx.float(-1.4426950408889634f32)};\nex2.approx.f32 %f18, %f18;\n")
@@ -99,11 +137,13 @@ priv fn delta_program() -> str {
     row.push("mul.rn.f32 %f13, %f14, %f16;\nmul.rn.f32 %f13, %f13, ${log2e_hex()};\nex2.approx.f32 %f13, %f13;\nmov.f32 %f18, 0f00000000;\n")
     for c in 0..4u64 { row.push("mul.rn.f32 %f$c, %f$c, %f13;\nfma.rn.f32 %f18, %f$c, %f${4 + c}, %f18;\n") }
     row.push("${blood_serve.ptx.sum_lanes([18], 20)}sub.rn.f32 %f18, %f17, %f18;\nmul.rn.f32 %f18, %f12, %f18;\nmov.f32 %f19, 0f00000000;\n")
-    for c in 0..4u64 { row.push("fma.rn.f32 %f$c, %f18, %f${4 + c}, %f$c;\nfma.rn.f32 %f19, %f$c, %f${8 + c}, %f19;\n") }
-    row.push("${blood_serve.ptx.sum_lanes([19], 20)}mul.rn.f32 %f19, %f19, ${scale_hex()};\n")
-    row.push("mul.wide.u32 %d27, %r30, ${INNER_BYTES};\nadd.u64 %d27, %d27, %d3;\nadd.u64 %d27, %d27, %d28;\nsetp.eq.u32 %p5, %r21, 0;\n@%p5 st.global.f32 [%d27], %f19;\n")
-    let body = "${blood_serve.ptx.warps()}${blood_serve.ptx.sequence_rows("%d7", "%r6", first, row)}${blood_serve.ptx.store4(0, "%d22", 0)}"
-    blood_serve.ptx.kernel("gdn_delta", 9, body)
+    for c in 0..4u64 { row.push("fma.rn.f32 %f$c, %f18, %f${4 + c}, %f$c;\n") }
+    if readout {
+        for c in 0..4u64 { row.push("fma.rn.f32 %f19, %f$c, %f${8 + c}, %f19;\n") }
+        row.push("${blood_serve.ptx.sum_lanes([19], 20)}mul.rn.f32 %f19, %f19, ${scale_hex()};\n")
+        row.push("mul.wide.u32 %d27, $at, ${INNER_BYTES};\nadd.u64 %d27, %d27, %d3;\nadd.u64 %d27, %d27, %d28;\nsetp.eq.u32 %p5, %r21, 0;\n@%p5 st.global.f32 [%d27], %f19;\n")
+    }
+    row
 }
 
 /// The gated norm: `gate` in `recurrent.blood`. One warp per value head (`%r20`) and row
@@ -125,13 +165,13 @@ priv fn gate_program() -> str {
 }
 
 /// Starts the convolution and the norm of Q and K over the `n` projected rows.
-pub fn convolve(d: Dev, n: u64, seqs_at: u64, stride: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    blood_serve.gpu.Accelerator.start("gdn_conv", (CH / D / 8, n), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n, seqs_at, stride])?
+pub fn convolve(d: Dev, n: u64, seqs_at: u64, stride: u64, turns: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.gpu.Accelerator.start("gdn_conv", (CH / D / 8, n), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n, seqs_at, stride, turns, d.old_qkvz])?
 }
 
 /// Starts the state update and readout over the `n` rows.
-pub fn update(d: Dev, n: u64, seqs_at: u64, stride: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 8, n), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n, seqs_at, stride])?
+pub fn update(d: Dev, n: u64, seqs_at: u64, stride: u64, turns: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 8, n), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n, seqs_at, stride, turns, d.old_ba, d.old_conv])?
 }
 
 /// Starts the gated norm over the `n` rows.
@@ -207,8 +247,14 @@ pub struct Dev {
     pub gated: u64,
     pub out: u64,
     pub nmax: u64,
-    /// Zeroed `nmax` u32: the sequence numbers a single-sequence pass feeds the kernels.
+    /// Zeroes: the sequence numbers a single-sequence pass feeds the kernels, and a `take_turn`
+    /// table without drafts for up to `nmax` sequences.
     pub seq0: u64,
+    /// `qkvz`, `conv` and `ba` of the pass before, if the block can repeat its rows; else those
+    /// of this pass.
+    pub old_qkvz: u64,
+    pub old_conv: u64,
+    pub old_ba: u64,
     priv allocs: Vec<u64>,
 }
 
@@ -218,7 +264,7 @@ pub fn init(files: blood_serve.st.Files, layer: u64, nmax: u64) -> Dev needs { b
     let allocs: Vec<u64> = []
     let hist: u64 = take(mut allocs, 3 * CH * 4)?
     let mat: u64 = take(mut allocs, VH * D * D * 4)?
-    let d = init_with(files, layer, nmax, hist, mat)?
+    let d = init_with(files, layer, nmax, hist, mat, .None, false)?
     d.allocs.push(hist)
     d.allocs.push(mat)
     // The state starts at zero, like a fresh `recurrent.Cache`.
@@ -230,15 +276,32 @@ pub fn init(files: blood_serve.st.Files, layer: u64, nmax: u64) -> Dev needs { b
 /// Like `init`, but the recurrent state is the caller's: `hist_at` and `mat_at` are slot-0
 /// bases of a `blood_serve.gpustate.SeqPool`, and `run_seqs_at` runs many sequences at once
 /// with the pool's bytes-per-slot stride. `free` releases only this block's own allocations.
-pub fn init_with_state(files: blood_serve.st.Files, layer: u64, nmax: u64, hist_at: u64, mat_at: u64) -> Dev
+/// A block that runs after `other` can use its scratch. `drafts` keeps the rows of the pass before.
+pub fn init_with_state(files: blood_serve.st.Files, layer: u64, nmax: u64, hist_at: u64, mat_at: u64, other: Option<Dev>, drafts: bool) -> Dev
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    init_with(files, layer, nmax, hist_at, mat_at)?
+    init_with(files, layer, nmax, hist_at, mat_at, other, drafts)?
 }
 
 /// The shared part of the two inits: weights up, scratch sized, state assumed already zeroed.
-priv fn init_with(files: blood_serve.st.Files, layer: u64, nmax: u64, hist: u64, mat: u64) -> Dev
+priv fn init_with(files: blood_serve.st.Files, layer: u64, nmax: u64, hist: u64, mat: u64, other: Option<Dev>, drafts: bool) -> Dev
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     let allocs: Vec<u64> = []
+    let own = drafts || other is .None
+    let shared: Dev = if other is .Some(o) { o } else {
+        Dev {
+            win: 0, wconv: 0, wa: 0, wdt: 0, wnorm: 0, wout: 0, hist, mat,
+            xbuf: take(mut allocs, nmax * EMBED * 4)?,
+            qkvz: 0, conv: 0, ba: 0,
+            head: take(mut allocs, nmax * INNER * 4)?,
+            gated: take(mut allocs, nmax * INNER * 4)?,
+            out: take(mut allocs, nmax * EMBED * 4)?,
+            seq0: take(mut allocs, nmax * 16)?,
+            old_qkvz: 0, old_conv: 0, old_ba: 0, nmax, allocs: [],
+        }
+    }
+    let qkvz = if own { take(mut allocs, nmax * QKVZ * 4)? } else { shared.qkvz }
+    let conv = if own { take(mut allocs, nmax * CH * 4)? } else { shared.conv }
+    let ba = if own { take(mut allocs, nmax * 2 * VH * 4)? } else { shared.ba }
     // The five BF16 matrices go up as raw bytes; the programs decode them.
     let d = Dev {
         win: take(mut allocs, NOUT * EMBED * 2)?,
@@ -249,14 +312,10 @@ priv fn init_with(files: blood_serve.st.Files, layer: u64, nmax: u64, hist: u64,
         wout: take(mut allocs, EMBED * INNER * 2)?,
         hist,
         mat,
-        xbuf: take(mut allocs, nmax * EMBED * 4)?,
-        qkvz: take(mut allocs, nmax * QKVZ * 4)?,
-        conv: take(mut allocs, nmax * CH * 4)?,
-        ba: take(mut allocs, nmax * 2 * VH * 4)?,
-        head: take(mut allocs, nmax * INNER * 4)?,
-        gated: take(mut allocs, nmax * INNER * 4)?,
-        out: take(mut allocs, nmax * EMBED * 4)?,
-        seq0: take(mut allocs, nmax * 4)?,
+        xbuf: shared.xbuf, qkvz, conv, ba, head: shared.head, gated: shared.gated, out: shared.out, seq0: shared.seq0,
+        old_qkvz: if drafts { take(mut allocs, nmax * QKVZ * 4)? } else { qkvz },
+        old_conv: if drafts { take(mut allocs, nmax * CH * 4)? } else { conv },
+        old_ba: if drafts { take(mut allocs, nmax * 2 * VH * 4)? } else { ba },
         nmax, allocs,
     }
     blood_serve.gpu.Accelerator.write(d.win, raw(files, la("in_proj_qkv.weight", layer))?)?
@@ -273,7 +332,7 @@ priv fn init_with(files: blood_serve.st.Files, layer: u64, nmax: u64, hist: u64,
     blood_serve.gpu.Accelerator.write_floats(d.wdt, decoded(files, la("dt_bias", layer), VH)?)?
     blood_serve.gpu.Accelerator.write_floats(d.wnorm, decoded(files, la("norm.weight", layer), D)?)?
     // The zeroed sequence numbers a single-sequence pass feeds the kernels.
-    blood_serve.gpu.Accelerator.write_floats(d.seq0, Vec.filled(nmax, 0.0f32))?
+    if other is .None { blood_serve.gpu.Accelerator.write_floats(d.seq0, Vec.filled(nmax * 4, 0.0f32))? }
     d
 }
 
@@ -312,25 +371,35 @@ pub fn project_out(d: Dev, out_at: u64, n: u64) needs { blood_serve.gpu.Accelera
 /// output goes where the caller wants it, as in `run` without the copies.
 pub fn run_at(d: Dev, x_at: u64, out_at: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     project(d, x_at, n)?
-    convolve(d, n, d.seq0, 0)?
-    update(d, n, d.seq0, 0)?
+    convolve(d, n, d.seq0, 0, d.seq0)?
+    update(d, n, d.seq0, 0, d.seq0)?
     gate(d, n)?
     project_out(d, out_at, n)?
 }
 
 /// One pass over tokens of many sequences: `seqs_at` is a GPU address of `n` u32 sequence
-/// numbers (one per token row of `x_at`), and `hist_stride` / `mat_stride` the bytes per slot
-/// of the sequence pool the state lives in. Each token reads and writes the state of its own
-/// sequence; tokens of one sequence must be next to each other and in order, which a scheduler pass guarantees.
-/// As `run_at` with a zeroed sequence array and stride 0 is the single-sequence case.
-pub fn run_seqs_at(d: Dev, x_at: u64, out_at: u64, n: u64, seqs_at: u64, hist_stride: u64, mat_stride: u64)
+/// numbers (one per token row of `x_at`), and `stride` the bytes per slot of the sequence pool the
+/// state lives in. Each token reads and writes the state of its own sequence; tokens of one
+/// sequence must be next to each other and in order, which a scheduler pass guarantees. `turns` is
+/// the table of `take_turn`. A block with drafts writes two sets of buffers in turn, and `odd`
+/// says which one; it changes with every pass.
+pub fn run_seqs_at(d: Dev, x_at: u64, out_at: u64, n: u64, seqs_at: u64, stride: u64, turns: u64, odd: bool)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     if n > d.nmax { fail gpu_err("bad token count for the block") }
-    project(d, x_at, n)?
-    convolve(d, n, seqs_at, hist_stride)?
-    update(d, n, seqs_at, mat_stride)?
-    gate(d, n)?
-    project_out(d, out_at, n)?
+    let e = d.clone()
+    if odd {
+        e.qkvz = d.old_qkvz
+        e.conv = d.old_conv
+        e.ba = d.old_ba
+        e.old_qkvz = d.qkvz
+        e.old_conv = d.conv
+        e.old_ba = d.ba
+    }
+    project(e, x_at, n)?
+    convolve(e, n, seqs_at, stride, turns)?
+    update(e, n, seqs_at, stride, turns)?
+    gate(e, n)?
+    project_out(e, out_at, n)?
 }
 
 /// Waits until everything started before is done, so a timer read after it sees the true end.
@@ -349,8 +418,8 @@ pub fn run_timed_at(d: Dev, x_at: u64, out_at: u64, n: u64, mut ts: [u64])
     let last = std.time.wall_ns().to_u64()
     for i in 0..5u64 {
         if i == 0 { project(d, x_at, n)? }
-        if i == 1 { convolve(d, n, d.seq0, 0)? }
-        if i == 2 { update(d, n, d.seq0, 0)? }
+        if i == 1 { convolve(d, n, d.seq0, 0, d.seq0)? }
+        if i == 2 { update(d, n, d.seq0, 0, d.seq0)? }
         if i == 3 { gate(d, n)? }
         if i == 4 { project_out(d, out_at, n)? }
         wait_one(out_at)?

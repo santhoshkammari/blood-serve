@@ -503,7 +503,11 @@ fn go(name: str, total: u64, args: [u64]) needs { blood_serve.gpu.Accelerator } 
 
 /// Uploads the block's tensors as their BF16 bytes, plus the rope table for `slots` positions.
 pub fn setup(files: blood_serve.st.Files, layer: u64, slots: u64) -> (Weights, u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
-    let base = "model.language_model.layers.$layer.self_attn"
+    setup_at(files, "model.language_model.layers.$layer.self_attn", slots)?
+}
+
+/// `setup` for the block whose tensors are at `base`.
+pub fn setup_at(files: blood_serve.st.Files, base: str, slots: u64) -> (Weights, u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
     let q = put(files, "$base.q_proj.weight")?
     let k = put(files, "$base.k_proj.weight")?
     let v = put(files, "$base.v_proj.weight")?
