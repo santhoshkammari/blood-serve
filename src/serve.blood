@@ -1,0 +1,20 @@
+/// Wiring for `blood-serve serve`: load the tokenizer, provide the real engine + codec, and run
+/// the fixed HTTP loop. The engine re-opens the checkpoint per pass (mappings are linear and
+/// cannot outlive a function), so nothing is held here but the port and the tokenizer. Each
+/// `Engine.next` is one decode pass on the loop thread, so `/health` is answered between tokens
+/// (worst case it waits one pass). The port must be 127.0.0.1 and in 18200-18299; port 8094 is
+/// never used.
+namespace blood_serve
+
+/// Serves until the process is killed. `workers` is the parallel matmul width (row-split, so
+/// results are bit-identical at any width); 1 is the width the v0.1 checks prove. The model dir
+/// holds the safetensors shards plus `tokenizer.json`/vocab for `Tokenizer.load_dir`.
+pub fn serve(dir: str, port: u16, workers: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { blood_serve.tokenizer.Error, std.sys.IoError } {
+    let tok = blood_serve.tokenizer.Tokenizer.load_dir(dir)?
+    provide { blood_serve.engine.CpuCodec(tok, std.sync.Mutex.new(blood_serve.tokenizer.StreamingDecoder.new())) } {
+        provide { blood_serve.engine.CpuEngine(std.sync.Mutex.new(Vec.new()), dir.clone(), workers, 40) } {
+            blood_serve.http.serve(port)?
+        }
+    }
+}

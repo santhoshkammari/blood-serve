@@ -69,6 +69,39 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         let ids = if args.len() > 2 { args[2] } else { "760,6511,314,9338,369" }
         return provide { std.tasks.PoolTasks } { seqcheck(dir, ids) }
     }
+    if args.len() > 0 && args[0] == "serve" {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let port: u64 = 18200
+        let workers: u64 = 1
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--model" && i + 1 < args.len() {
+                dir = args[i + 1]
+                i = i + 2
+                continue
+            }
+            if a == "--port" && i + 1 < args.len() {
+                port = parse_num(args[i + 1])
+                i = i + 2
+                continue
+            }
+            if a == "--workers" && i + 1 < args.len() {
+                workers = parse_num(args[i + 1])
+                i = i + 2
+                continue
+            }
+            i = i + 1
+        }
+        if port > 65535 { say("serve: port out of range\n"); return 1 }
+        return provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+            let code: u8 = try { serve(dir, port.to_u16(), workers)?; 0 } catch {
+                blood_serve.tokenizer.Error.BadModelLine | blood_serve.tokenizer.Error.BadBase64 | blood_serve.tokenizer.Error.BadRank | blood_serve.tokenizer.Error.MissingByteToken | blood_serve.tokenizer.Error.UnknownPiece | blood_serve.tokenizer.Error.IoFailure => { say("serve: tokenizer failed\n"); 1 }
+                std.sys.IoError { .. } => { say("serve: io error\n"); 1 }
+            }
+            code
+        }
+    }
     provide { std.Unsafe, blood_serve.cuda.Driver, std.os.Libc } {
         let program = "${blood_serve.ptx.HEAD}${hello_program()}"
         let cuda = blood_serve.cuda.Cuda.open(program) catch { e => { say("gpu: ${e.why}"); return 1 } }
@@ -438,6 +471,19 @@ priv fn parse_ids(s: str) -> Vec<u32> {
         i = i + 1
     }
     out
+}
+
+/// Digits of `s` as one u64 (non-digits skipped); the `serve` command's --port/--workers parser.
+priv fn parse_num(s: str) -> u64 {
+    let acc = 0u64
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c >= 48u8 && c <= 57u8 { acc = acc * 10u64 + (c - 48u8).to_u64() }
+        i = i + 1
+    }
+    acc
 }
 
 /// Dev probe: prefill `ids` in ONE pass and print the top-5 logits of the last position.
