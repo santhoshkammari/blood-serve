@@ -1,0 +1,505 @@
+/// Scheduler tests. The main test runs 200 random requests through the scheduler against a
+/// deterministic fake model and checks: every request gets exactly the tokens it would get
+/// alone, no slot leaks, no request starves, the prompt cache only restores at saved
+/// checkpoints, and chunked prefills never swamp decode rows.
+namespace blood_serve.sched
+
+const SEED: u64 = 0x9E3779B97F4A7C15u64
+const VOCAB: u64 = 256u64
+const TEST_STOP: u32 = 3u32
+
+/// Deterministic xorshift64.
+struct Rng {
+    s: u64
+}
+
+fn Rng.new(seed: u64) -> Rng {
+    Rng { s: seed | 1u64 }
+}
+
+fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s ^ (r.s << 13u64)
+    r.s = r.s ^ (r.s >> 7u64)
+    r.s = r.s ^ (r.s << 17u64)
+    r.s
+}
+
+fn Rng.below(mut r: Rng, n: u64) -> u64 {
+    r.next() % n
+}
+
+priv fn same_tokens(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+fn mix(s: u64, t: u32) -> u64 {
+    let x: u64 = s.wrapping_add(t.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64))
+    (x ^ (x >> 29u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+}
+
+fn tok_of(s: u64) -> u32 {
+    ((s ^ (s >> 32u64)) % VOCAB).to_u32()
+}
+
+/// What one request gets when it runs alone: the same fold and the same stop rule the
+/// scheduler applies, so a correct batched run must match it token for token.
+fn solo_run(prompt: [u32], max_tokens: u64, stop: u32) -> Vec<u32> {
+    let s: u64 = SEED
+    for i in 0u64..prompt.len() {
+        s = mix(s, prompt[i])
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(max_tokens)
+    if max_tokens == 0u64 {
+        return out
+    }
+    let t: u32 = tok_of(s)
+    out.push(t)
+    while t != stop && out.len() < max_tokens {
+        s = mix(s, t)
+        t = tok_of(s)
+        out.push(t)
+    }
+    out
+}
+
+/// Deterministic fake model with GDN-like checkpoint semantics: the state after a token prefix
+/// is a pure fold of that prefix, and state can only be restored at positions the scheduler
+/// declares as checkpoints (`save_at`), never at an arbitrary token.
+struct FakeModel {
+    states: Vec<u64>,
+    prompts: Vec<Vec<u32>>,
+    saved_prefix: Vec<Vec<u32>>,
+    saved_state: Vec<u64>,
+    n_restores: u64,
+    n_saves: u64,
+}
+
+fn FakeModel.new(n_slots: u64) -> FakeModel {
+    let states: Vec<u64> = Vec.filled<u64>(n_slots, SEED)
+    let prompts: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n_slots)
+    for _i in 0u64..n_slots {
+        let e: Vec<u32> = []
+        prompts.push(e)
+    }
+    FakeModel {
+        states,
+        prompts,
+        saved_prefix: [],
+        saved_state: [],
+        n_restores: 0u64,
+        n_saves: 0u64,
+    }
+}
+
+fn FakeModel.set_prompt(mut fm: FakeModel, slot: u64, prompt: [u32]) {
+    let pv: Vec<u32> = Vec.with_capacity<u32>(prompt.len())
+    for i in 0u64..prompt.len() {
+        pv.push(prompt[i])
+    }
+    fm.prompts[slot] = move pv
+}
+
+fn FakeModel.save_state(mut fm: FakeModel, prefix: [u32], s: u64) {
+    let i: u64 = 0u64
+    while i < fm.saved_prefix.len() {
+        if same_tokens(fm.saved_prefix[i].view_of(), prefix) {
+            fm.saved_state[i] = s
+            return
+        }
+        i += 1u64
+    }
+    let cv: Vec<u32> = Vec.with_capacity<u32>(prefix.len())
+    for j in 0u64..prefix.len() {
+        cv.push(prefix[j])
+    }
+    fm.saved_prefix.push(move cv)
+    fm.saved_state.push(s)
+    fm.n_saves += 1u64
+}
+
+fn FakeModel.restore_state(fm: FakeModel, prefix: [u32]) -> u64 fails { std.Malformed } {
+    for i in 0u64..fm.saved_prefix.len() {
+        if same_tokens(fm.saved_prefix[i].view_of(), prefix) {
+            return fm.saved_state[i]
+        }
+    }
+    fail std.Malformed { at: 0u64 }
+}
+
+/// Run one plan; returns exactly one result token per job, in job order.
+fn FakeModel.run(mut fm: FakeModel, plan: StepPlan) -> Vec<u32> fails { std.Malformed } {
+    let out: Vec<u32> = Vec.with_capacity<u32>(plan.jobs.len())
+    for j in 0u64..plan.jobs.len() {
+        let slot: u64 = plan.jobs[j].slot
+        let kind: JobKind = plan.jobs[j].kind
+        if kind == .Decode {
+            let feed: u32 = plan.jobs[j].feed
+            let s: u64 = mix(fm.states[slot], feed)
+            fm.states[slot] = s
+            out.push(tok_of(s))
+        } else {
+            let start: u64 = plan.jobs[j].start
+            let end: u64 = plan.jobs[j].end
+            let emit: bool = plan.jobs[j].emit
+            let restore_entry: u64 = plan.jobs[j].restore_entry
+            let restore_at: u64 = plan.jobs[j].restore_at
+            let prompt: Vec<u32> = fm.prompts[slot].clone()
+            let pv: [u32] = prompt.view_of()
+            let s: u64 = SEED
+            if restore_entry != CACHE_NONE {
+                let pre: [u32] = pv[0u64..restore_at]
+                s = fm.restore_state(pre)?
+                fm.n_restores += 1u64
+            } else if start > 0u64 {
+                s = fm.states[slot]
+            }
+            let save: [u64] = plan.jobs[j].save_at.view_of()
+            let i: u64 = start
+            while i < end {
+                s = mix(s, pv[i])
+                let posn: u64 = i + 1u64
+                let k: u64 = 0u64
+                while k < save.len() {
+                    if save[k] == posn {
+                        let pre: [u32] = pv[0u64..posn]
+                        fm.save_state(pre, s)
+                        break
+                    }
+                    k += 1u64
+                }
+                i += 1u64
+            }
+            fm.states[slot] = s
+            if emit {
+                out.push(tok_of(s))
+            } else {
+                out.push(0u32)
+            }
+        }
+    }
+    out
+}
+
+struct Tr {
+    prompt: Vec<u32>,
+    max_tokens: u64,
+    stop: u32,
+    solo: Vec<u32>,
+    req: u64,
+    slot: u64,
+    enqueued_at: u64,
+    first_chunk_at: u64,
+    done_at: u64,
+    gen: Vec<u32>,
+    cancelled: bool,
+    had_restore: bool,
+}
+
+test "200 random requests match solo runs, leak no slot, and never starve" {
+    let cfg: Config = Config {
+        max_slots: 128u64,
+        chunk_solo: 512u64,
+        chunk_busy: 64u64,
+        max_prefill_tokens: 192u64,
+        ckpt_interval: 32u64,
+        max_cache_entries: 24u64,
+        min_cache_len: 48u64,
+    }
+    let sched: Scheduler = Scheduler.new(cfg)
+    let fm: FakeModel = FakeModel.new(128u64)
+    let rng: Rng = Rng.new(0x5EEDu64)
+
+    // Half the requests share a 96-token system prefix, which crosses checkpoints at 32, 64
+    // and 96, so later requests can skip 96 tokens. Bodies and limits are random; the stop
+    // token is rare, so most requests finish on length.
+    let sys: Vec<u32> = Vec.with_capacity<u32>(96u64)
+    for _i in 0u64..96u64 {
+        sys.push((rng.next() % 200u64 + 10u64).to_u32())
+    }
+    let sys_view: [u32] = sys.view_of()
+
+    let trs: Vec<Tr> = Vec.with_capacity<Tr>(200u64)
+    for i in 0u64..200u64 {
+        let prompt: Vec<u32> = Vec.with_capacity<u32>(170u64)
+        if i % 2u64 == 0u64 {
+            for k in 0u64..96u64 {
+                prompt.push(sys_view[k])
+            }
+        }
+        let body: u64 = 10u64 + rng.below(61u64)
+        for _k in 0u64..body {
+            prompt.push((rng.next() % 200u64 + 10u64).to_u32())
+        }
+        let max_tokens: u64 = 1u64 + rng.below(40u64)
+        let p_view: [u32] = prompt.view_of()
+        let solo: Vec<u32> = solo_run(p_view, max_tokens, TEST_STOP)
+        trs.push(Tr {
+            prompt,
+            max_tokens,
+            stop: TEST_STOP,
+            solo,
+            req: 0u64,
+            slot: 0u64,
+            enqueued_at: 0u64,
+            first_chunk_at: std.u64.MAX,
+            done_at: 0u64,
+            gen: [],
+            cancelled: false,
+            had_restore: false,
+        })
+    }
+
+    let next_admit: u64 = 0u64
+    let active: Vec<u64> = Vec.with_capacity<u64>(200u64)
+    let results: Vec<u32> = []
+    let step_no: u64 = 0u64
+    let max_steps: u64 = 20000u64
+    let n_cancelled: u64 = 0u64
+    let n_full: u64 = 0u64
+    let bad_mix_steps: u64 = 0u64
+    let n_restore_jobs: u64 = 0u64
+    let n_jobs_total: u64 = 0u64
+    let max_first_wait: u64 = 0u64
+    let max_total_wait: u64 = 0u64
+
+    loop {
+        assert step_no < max_steps
+        // Admit as many waiting requests as slots allow, in order.
+        while next_admit < 200u64 {
+            let pv: [u32] = trs[next_admit].prompt.view_of()
+            let admitted: Option<(u64, u64)> = sched.try_enqueue(pv, trs[next_admit].max_tokens, trs[next_admit].stop)
+            if admitted.is_none() {
+                n_full += 1u64
+                break
+            }
+            let (sl, rq): (u64, u64) = admitted.unwrap_or((0u64, 0u64))
+            trs[next_admit].slot = sl
+            trs[next_admit].req = rq
+            trs[next_admit].enqueued_at = step_no
+            fm.set_prompt(sl, pv)
+            active.push(next_admit)
+            next_admit += 1u64
+        }
+        assert sched.count_active() <= MAX_USERS
+
+        // Cancel three in-flight requests once, mid-run, to exercise cancel and slot reuse.
+        if step_no == 40u64 && n_cancelled < 3u64 && active.len() > 15u64 {
+            for c in 0u64..3u64 {
+                let ti: u64 = active[3u64 + c * 4u64]
+                if sched.cancel(trs[ti].req) {
+                    trs[ti].cancelled = true
+                    n_cancelled += 1u64
+                }
+            }
+        }
+
+        let plan: StepPlan = sched.step(results)?
+        // Check the plan: first chunk recorded, mixes bounded, restores only at checkpoints.
+        for j in 0u64..plan.jobs.len() {
+            if plan.jobs[j].kind == .Prefill {
+                let ti: u64 = plan.jobs[j].req - 1u64
+                if trs[ti].first_chunk_at == std.u64.MAX {
+                    trs[ti].first_chunk_at = step_no
+                }
+                if plan.n_decode > 0u64 && plan.jobs[j].end - plan.jobs[j].start > 64u64 {
+                    bad_mix_steps += 1u64
+                }
+                if plan.jobs[j].restore_entry != CACHE_NONE {
+                    n_restore_jobs += 1u64
+                    trs[ti].had_restore = true
+                    let ra: u64 = plan.jobs[j].restore_at
+                    assert ra > 0u64
+                    assert ra % sched.config.ckpt_interval == 0u64
+                    assert ra < trs[ti].prompt.len()
+                }
+            }
+        }
+        n_jobs_total += plan.jobs.len()
+        let res: Vec<u32> = fm.run(plan)?
+        results = res
+        step_no += 1u64
+
+        // Harvest finished and cancelled requests, then free their slots.
+        let kept: Vec<u64> = Vec.with_capacity<u64>(active.len())
+        for i in 0u64..active.len() {
+            let ti: u64 = active[i]
+            let st: SlotState = sched.slots[trs[ti].slot].state
+            if st == .Done || st == .Cancelled {
+                trs[ti].done_at = step_no
+                trs[ti].gen = sched.slots[trs[ti].slot].gen.clone()
+                assert sched.reclaim(trs[ti].slot)
+            } else {
+                kept.push(ti)
+            }
+        }
+        active = kept
+        if next_admit == 200u64 && active.len() == 0u64 {
+            break
+        }
+    }
+
+    // 1. Every request that was not cancelled got exactly the tokens it would get alone.
+    assert n_cancelled == 3u64
+    let n_cmp: u64 = 0u64
+    for i in 0u64..200u64 {
+        assert trs[i].done_at > 0u64
+        assert trs[i].first_chunk_at < std.u64.MAX
+        if trs[i].cancelled {
+            continue
+        }
+        assert same_tokens(trs[i].gen.view_of(), trs[i].solo.view_of())
+        assert trs[i].gen.len() == trs[i].solo.len()
+        n_cmp += 1u64
+    }
+    assert n_cmp == 197u64
+
+    // 2. No slot leaks: everything is Empty again and nothing is live.
+    for i in 0u64..128u64 {
+        assert sched.slots[i].state == .Empty
+    }
+    assert sched.count_active() == 0u64
+    assert n_full > 0u64 // slots really filled up, so reuse was exercised
+
+    // 3. No starvation: bounded wait to first chunk and to completion for every request.
+    for i in 0u64..200u64 {
+        let w: u64 = trs[i].first_chunk_at - trs[i].enqueued_at
+        if w > max_first_wait {
+            max_first_wait = w
+        }
+        assert w <= 2u64 * MAX_USERS
+        if !trs[i].cancelled {
+            let tw: u64 = trs[i].done_at - trs[i].enqueued_at
+            if tw > max_total_wait {
+                max_total_wait = tw
+            }
+            assert tw <= 4000u64
+        }
+    }
+
+    // 4. The prompt cache was exercised, and chunked prefills never swamped decode rows.
+    assert n_restore_jobs > 0u64
+    assert fm.n_restores > 0u64
+    assert sched.n_cache_hits > 0u64
+    assert bad_mix_steps == 0u64
+
+    let _ = dbg("steps ${step_no} jobs ${n_jobs_total} restores ${n_restore_jobs} saves ${fm.n_saves} cache_hits ${sched.n_cache_hits} max_first_wait ${max_first_wait} max_total_wait ${max_total_wait} compared ${n_cmp} cancelled ${n_cancelled}")
+}
+
+test "cache match restores only at saved checkpoints; cancel, reclaim and edges behave" {
+    // Checkpoint grid for a 100-token prompt at interval 32.
+    let ck: Vec<u64> = cache_checkpoints(100u64, 32u64)
+    assert ck.len() == 3u64
+    assert ck[0] == 32u64
+    assert ck[1] == 64u64
+    assert ck[2] == 96u64
+
+    // A 64-token cached prompt with checkpoints at 32 and 64.
+    let cache: PrefixCache = PrefixCache.new(4u64)
+    let toks: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    for i in 0u64..64u64 {
+        toks.push((10u64 + i).to_u32())
+    }
+    let tv: [u32] = toks.view_of()
+    cache_insert(mut cache, tv, 32u64)
+    assert cache.entries.len() == 1u64
+    assert cache.entries[0].ckpts.len() == 2u64
+
+    // Shares the first 50 tokens: the match must fall back to checkpoint 32, not 50.
+    let q1: Vec<u32> = Vec.with_capacity<u32>(80u64)
+    for i in 0u64..50u64 {
+        q1.push((10u64 + i).to_u32())
+    }
+    for i in 0u64..30u64 {
+        q1.push((200u64 + i).to_u32())
+    }
+    let (me1, ma1): (u64, u64) = cache_match(cache, q1.view_of())
+    assert me1 == 0u64
+    assert ma1 == 32u64
+
+    // An identical prompt shares all 64 tokens, but one token must stay for the first logits.
+    let (me2, ma2): (u64, u64) = cache_match(cache, tv)
+    assert me2 == 0u64
+    assert ma2 == 32u64
+
+    // Shares only 10 tokens: no checkpoint below 10, so no match.
+    let q2: Vec<u32> = Vec.with_capacity<u32>(20u64)
+    for i in 0u64..10u64 {
+        q2.push((10u64 + i).to_u32())
+    }
+    for i in 0u64..10u64 {
+        q2.push((90u64 + i).to_u32())
+    }
+    let (me3, ma3): (u64, u64) = cache_match(cache, q2.view_of())
+    assert me3 == CACHE_NONE
+    assert ma3 == 0u64
+
+    // Scheduler edges on a 2-slot scheduler.
+    let sched: Scheduler = Scheduler.new(Config {
+        max_slots: 2u64,
+        chunk_solo: 64u64,
+        chunk_busy: 8u64,
+        max_prefill_tokens: 64u64,
+        ckpt_interval: 8u64,
+        max_cache_entries: 4u64,
+        min_cache_len: 4u64,
+    })
+    let pa: Vec<u32> = Vec.with_capacity<u32>(3u64)
+    pa.push(1u32)
+    pa.push(2u32)
+    pa.push(3u32)
+    let pb: Vec<u32> = Vec.with_capacity<u32>(3u64)
+    pb.push(4u32)
+    pb.push(5u32)
+    pb.push(6u32)
+    let pc: Vec<u32> = Vec.with_capacity<u32>(3u64)
+    pc.push(7u32)
+    pc.push(8u32)
+    pc.push(9u32)
+
+    // Empty prompts and a full batch are refused.
+    assert sched.try_enqueue([], 4u64, NO_STOP).is_none()
+    assert sched.try_enqueue(pa.view_of(), 0u64, NO_STOP).is_some() // request 1, slot 0
+    assert sched.try_enqueue(pb.view_of(), 4u64, NO_STOP).is_some() // request 2, slot 1
+    assert sched.try_enqueue(pc.view_of(), 4u64, NO_STOP).is_none()
+
+    // One step prefills both; request 1 (max_tokens 0) ends with no tokens, request 2 decodes.
+    let plan0: StepPlan = sched.step([])?
+    assert plan0.jobs.len() == 2u64
+    assert plan0.jobs[0].kind == .Prefill
+    assert plan0.jobs[0].emit
+    assert plan0.jobs[0].end == 3u64
+    let plan1: StepPlan = sched.step([9u32, 9u32])?
+    assert sched.slots[0].state == .Done
+    assert sched.slots[0].finish == .Length
+    assert sched.slots[0].gen.len() == 0u64
+    assert sched.slots[1].state == .Decode
+    assert sched.slots[1].gen.len() == 1u64
+    assert plan1.jobs.len() == 1u64
+    assert plan1.jobs[0].kind == .Decode
+    assert plan1.jobs[0].feed == 9u32
+
+    // Cancel is once-only and ignores unknown ids; a result for a cancelled slot is dropped.
+    assert sched.cancel(2u64)
+    assert !sched.cancel(2u64)
+    assert !sched.cancel(999u64)
+    let plan2: StepPlan = sched.step([9u32])?
+    assert plan2.jobs.len() == 0u64
+    assert sched.slots[1].state == .Cancelled
+
+    // Reclaim frees both slots; then a wrong result length is a bad step.
+    assert sched.reclaim(0u64)
+    assert sched.reclaim(1u64)
+    assert !sched.reclaim(0u64)
+    assert sched.slots[0].state == .Empty
+    assert sched.slots[1].state == .Empty
+    assert (try sched.step([5u32])) is .Err(.BadStep)
+}

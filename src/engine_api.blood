@@ -1,0 +1,110 @@
+/// The engine interface: the server submits prompt token ids, receives generated token ids
+/// one at a time, and can cancel a running generation. The real GPU engine and the test fake
+/// are both layers of the `Engine` service; the HTTP code only talks to the service.
+/// Text <-> token ids is the separate `Codec` service; the real tokenizer plugs in there.
+namespace blood_serve.engine
+
+/// Why an engine call failed.
+@derive(Copy, std.Show)
+pub enum EngineError {
+    /// The request could not become a valid generation (empty prompt, bad limit).
+    BadInput,
+    /// The generation was cancelled (client gone or a stop sequence matched).
+    Cancelled,
+    /// The engine itself failed.
+    Internal,
+}
+
+/// One generation request, in token ids.
+pub struct GenRequest {
+    pub prompt_ids: Vec<u32>,
+    /// Hard cap on emitted tokens (OpenAI `max_tokens`).
+    pub max_tokens: u64,
+    /// Sampling temperature; 0 is greedy. The fake engine ignores it.
+    pub temperature: f64,
+}
+
+/// One step of a running generation, as seen by the server.
+@derive(Copy)
+pub enum GenStep {
+    /// One more token.
+    Token { id: u32 },
+    /// The engine ended its own sequence: OpenAI finish_reason "stop".
+    Eos,
+    /// `max_tokens` was reached: OpenAI finish_reason "length".
+    Length,
+}
+
+/// A running generation. The fields are the engine's own state; the server only passes the
+/// session back to `next` and `cancel` and never reads or writes them.
+pub struct Session {
+    /// Tokens left to emit (the fake engine's queue; a real engine reuses this as scratch).
+    pub pending: Vec<u32>,
+    /// The `max_tokens` this session was started with.
+    pub limit: u64,
+    /// Tokens emitted so far.
+    pub emitted: u64,
+}
+
+/// Submit token ids, receive token ids one by one, cancel.
+pub service Engine {
+    /// The model id shown by `/v1/models`.
+    fn model_id() -> str
+    /// Submit prompt token ids; returns the session to pull tokens from.
+    fn start(req: GenRequest) -> Session fails { EngineError }
+    /// Receive the next token id. One call per token; `Length` when `max_tokens` is hit.
+    fn next(mut session: Session) -> GenStep fails { EngineError }
+    /// Give up on a session (client gone or a stop sequence matched).
+    fn cancel(session: Session)
+}
+
+/// Text <-> token ids. The server encodes the prompt text and decodes each generated token.
+pub service Codec {
+    fn encode(text: str) -> Vec<u32> fails { EngineError }
+    fn decode(id: u32) -> str
+}
+
+/// Test fake: always emits "Hello" (ids 72 101 108 108 111), at most `max_tokens` of them.
+pub fn fake_tokens() -> Vec<u32> {
+    [72u32, 101u32, 108u32, 108u32, 111u32].to_vec()
+}
+
+pub layer FakeEngine: Engine {
+    fn model_id() -> str { "qwen4-35b-a3b-fake" }
+
+    fn start(req: GenRequest) -> Session fails { EngineError } {
+        if req.prompt_ids.len() == 0 { fail .BadInput }
+        if req.max_tokens == 0 { fail .BadInput }
+        Session { pending: fake_tokens(), limit: req.max_tokens, emitted: 0 }
+    }
+
+    fn next(mut session: Session) -> GenStep fails { EngineError } {
+        if session.emitted >= session.limit { return .Length }
+        if session.emitted >= session.pending.len() { return .Eos }
+        let id = session.pending[session.emitted]
+        session.emitted = session.emitted + 1
+        .Token { id }
+    }
+
+    fn cancel(session: Session) {}
+}
+
+/// Test-only codec: every ASCII byte of the text is one token id, and back again. Bytes
+/// outside printable ASCII are dropped by encode and decode to "" so nothing breaks.
+pub layer FakeCodec: Codec {
+    fn encode(text: str) -> Vec<u32> fails { EngineError } {
+        let out: Vec<u32> = Vec.new()
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b >= 32 && b < 127 { out.push(b.to_u32()) }
+        }
+        out
+    }
+
+    fn decode(id: u32) -> str {
+        if id == 0 || id >= 127 { return "" }
+        let b = std.bytes.Bytes.with_capacity(1)
+        b.push_byte(id.to_u8())
+        b.into_str_lossy()
+    }
+}

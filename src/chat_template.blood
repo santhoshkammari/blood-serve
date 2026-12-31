@@ -1,0 +1,448 @@
+/// Exact Qwen4 chat template encoder (anti-injection) and streaming reasoning/tool response parser.
+/// Adapted from `pkg/tokenizer/chat_template.blood` of github.com/jayleaton/qwen4-blood-spark
+/// (Apache-2.0, commit acbdb6cc). Follows the checkpoint's `tokenizer-compat/chat_template.jinja`.
+namespace blood_serve.tokenizer
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    System,
+    Developer,
+    User,
+    Assistant,
+    Tool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ReasoningEffort {
+    Off,
+    Low,
+    High,
+    XHigh,
+}
+
+pub fn ReasoningEffort.as_str(e: ReasoningEffort) -> str {
+    match e {
+        .Off => "off",
+        .Low => "low",
+        .High => "high",
+        .XHigh => "xhigh",
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TemplateError {
+    ConflictingThinkingSettings,
+    EmptyToolName,
+}
+
+pub struct ToolCall {
+    pub id: str = "",
+    pub name: str,
+    pub arguments: Vec<(str, str)> = [],
+}
+
+pub struct ToolSpec {
+    pub raw_json: str,
+}
+
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: str = "",
+    pub reasoning: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+    pub tool_call_id: str = "",
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ChatOptions {
+    pub enable_thinking: Option<bool> = .None,
+    pub reasoning_effort: Option<ReasoningEffort> = .None,
+    pub preserve_thinking: bool = true,
+    pub add_generation_prompt: bool = true,
+}
+
+/// Resolves effective reasoning effort per Qwen4 chat_template.jinja rules.
+pub fn resolve_effort(options: ChatOptions) -> ReasoningEffort fails { TemplateError } {
+    match options.enable_thinking {
+        .None => options.reasoning_effort ?? .High,
+        .Some(true) => {
+            if options.reasoning_effort is .Some(.Off) {
+                fail .ConflictingThinkingSettings
+            }
+            options.reasoning_effort ?? .High
+        }
+        .Some(false) => {
+            if options.reasoning_effort is .Some(e) {
+                if e != .Off { fail .ConflictingThinkingSettings }
+            }
+            .Off
+        }
+    }
+}
+
+priv fn push_tools_block(mut out: std.bytes.Bytes, tools: [ToolSpec]) {
+    out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+    for i in 0u64..tools.len() {
+        out.push_str(tools[i].raw_json)
+        out.push_byte(10u8)
+    }
+    out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>")
+}
+
+priv fn push_tool_calls_text(mut out: std.bytes.Bytes, calls: [ToolCall]) {
+    for i in 0u64..calls.len() {
+        let tc: view ToolCall = calls[i]
+        out.push_str("<tool_call>\n<function=")
+        out.push_str(tc.name)
+        out.push_str(">\n")
+        for j in 0u64..tc.arguments.len() {
+            let (k, v): (str, str) = tc.arguments[j].clone()
+            out.push_str("<parameter=")
+            out.push_str(k)
+            out.push_str(">\n")
+            out.push_str(v)
+            out.push_str("\n</parameter>\n")
+        }
+        out.push_str("</function>\n</tool_call>")
+    }
+}
+
+/// Reorders consecutive tool-response runs to match the preceding assistant's `tool_calls[].id` order
+/// when every explicit `tool_call_id` resolves (exact Qwen4 chat_template.jinja semantics).
+priv fn reorder_message_indices(messages: [ChatMessage]) -> Vec<u64> {
+    let n: u64 = messages.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let call_ids: Vec<str> = []
+    let pending_idx: Vec<u64> = []
+    let pending_pos: Vec<u64> = []
+    let unresolved: bool = false
+
+    for i in 0u64..(n + 1u64) {
+        let is_tool: bool = if i < n { messages[i].role == .Tool } else { false }
+        if !is_tool {
+            if pending_idx.len() > 0u64 {
+                if !unresolved {
+                    // Insertion sort pending_idx by pending_pos (stable)
+                    for a in 1u64..pending_idx.len() {
+                        let key_idx: u64 = pending_idx[a]
+                        let key_pos: u64 = pending_pos[a]
+                        loop (b: u64 = a) {
+                            if b == 0u64 || pending_pos[b - 1u64] <= key_pos {
+                                pending_idx[b] = key_idx
+                                pending_pos[b] = key_pos
+                                break
+                            }
+                            pending_idx[b] = pending_idx[b - 1u64]
+                            pending_pos[b] = pending_pos[b - 1u64]
+                            continue(b - 1u64)
+                        }
+                    }
+                }
+                for p in 0u64..pending_idx.len() {
+                    order.push(pending_idx[p])
+                }
+                pending_idx.clear()
+                pending_pos.clear()
+                unresolved = false
+            }
+            if i < n {
+                if messages[i].role == .Assistant {
+                    call_ids.clear()
+                    let tcs: [ToolCall] = messages[i].tool_calls.view_of()
+                    for k in 0u64..tcs.len() {
+                        if !tcs[k].id.is_empty() {
+                            call_ids.push(tcs[k].id.clone())
+                        }
+                    }
+                }
+                order.push(i)
+            }
+        } else {
+            let cid: view str = messages[i].tool_call_id
+            let found_pos: Option<u64> = .None
+            if !cid.is_empty() {
+                for k in 0u64..call_ids.len() {
+                    if call_ids[k] == cid {
+                        found_pos = .Some(k)
+                        break
+                    }
+                }
+            }
+            if found_pos is .Some(pos) {
+                pending_idx.push(i)
+                pending_pos.push(pos)
+            } else {
+                unresolved = true
+                pending_idx.push(i)
+                pending_pos.push(0u64)
+            }
+        }
+    }
+    order
+}
+
+/// Renders the Qwen4 chat prompt to string (useful for inspection and compatibility).
+pub fn render_chat_text(messages: [ChatMessage], tools: [ToolSpec], options: ChatOptions) -> str fails { TemplateError } {
+    let effort: ReasoningEffort = resolve_effort(options)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("<|im_start|>system\nReasoning effort is set to ")
+    out.push_str(effort.as_str())
+    out.push_str(".")
+    if tools.len() > 0u64 {
+        push_tools_block(mut out, tools)
+    }
+    out.push_str("<|im_end|>\n")
+
+    let order: Vec<u64> = reorder_message_indices(messages)
+    let last_user_ord: i64 = -1
+    if !options.preserve_thinking {
+        for idx in 0u64..order.len() {
+            if messages[order[idx]].role == .User {
+                last_user_ord = idx.to_i64()
+            }
+        }
+    }
+
+    for ord in 0u64..order.len() {
+        let msg: view ChatMessage = messages[order[ord]]
+        match msg.role {
+            .System | .Developer => {
+                out.push_str("<|im_start|>system\n")
+                out.push_str(msg.content)
+                out.push_str("<|im_end|>\n")
+            }
+            .User => {
+                out.push_str("<|im_start|>user\n")
+                out.push_str(msg.content)
+                out.push_str("<|im_end|>\n")
+            }
+            .Assistant => {
+                let keep_reason: bool = options.preserve_thinking || ord.to_i64() >= last_user_ord
+                let reason: str = if keep_reason { msg.reasoning.trim() } else { "" }
+                let body: str = msg.content.trim()
+                out.push_str("<|im_start|>assistant\n<think>")
+                if effort == .Off && reason.is_empty() {
+                    out.push_str("</think>")
+                } else {
+                    out.push_str(reason)
+                    out.push_str("</think>")
+                }
+                out.push_str(body)
+                if msg.tool_calls.len() > 0u64 {
+                    push_tool_calls_text(mut out, msg.tool_calls.view_of())
+                }
+                out.push_str("<|im_end|>\n")
+            }
+            .Tool => {
+                out.push_str("<|im_start|>tool\n")
+                out.push_str(msg.content)
+                out.push_str("\n<|im_end|>\n")
+            }
+        }
+    }
+
+    if options.add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n<think>")
+        if effort == .Off {
+            out.push_str("</think>")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn special_slot(tok: Tokenizer, canonical_id: u32) -> u32 {
+    tok.first_special + (canonical_id - ENDOFTEXT_ID)
+}
+
+/// Anti-injection token encoder: emits Qwen4 control tokens directly as token IDs and encodes
+/// all user/system/assistant/tool payload text with `allow_special = false`.
+pub fn encode_chat(
+    tok: Tokenizer,
+    messages: [ChatMessage],
+    tools: [ToolSpec],
+    options: ChatOptions,
+) -> Vec<u32> fails { TemplateError, Error } {
+    let effort: ReasoningEffort = resolve_effort(options)?
+    let ids: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let im_start: u32 = special_slot(tok, IM_START_ID)
+    let im_end: u32 = special_slot(tok, IM_END_ID)
+    let think_open: u32 = special_slot(tok, THINK_OPEN_ID)
+    let think_close: u32 = special_slot(tok, THINK_CLOSE_ID)
+    let tc_open: u32 = special_slot(tok, TOOL_CALL_OPEN_ID)
+    let tc_close: u32 = special_slot(tok, TOOL_CALL_CLOSE_ID)
+
+    // System effort header (+ tools if present)
+    ids.push(im_start)
+    let sys_hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    sys_hdr.push_str("system\nReasoning effort is set to ")
+    sys_hdr.push_str(effort.as_str())
+    sys_hdr.push_str(".")
+    if tools.len() > 0u64 {
+        push_tools_block(mut sys_hdr, tools)
+    }
+    tok.encode_into(sys_hdr.to_str() ?? "", false, mut ids)?
+    ids.push(im_end)
+    tok.encode_into("\n", false, mut ids)?
+
+    let order: Vec<u64> = reorder_message_indices(messages)
+    let last_user_ord: i64 = -1
+    if !options.preserve_thinking {
+        for idx in 0u64..order.len() {
+            if messages[order[idx]].role == .User {
+                last_user_ord = idx.to_i64()
+            }
+        }
+    }
+
+    for ord in 0u64..order.len() {
+        let msg: view ChatMessage = messages[order[ord]]
+        match msg.role {
+            .System | .Developer => {
+                ids.push(im_start)
+                tok.encode_into("system\n", false, mut ids)?
+                tok.encode_into(msg.content, false, mut ids)?
+                ids.push(im_end)
+                tok.encode_into("\n", false, mut ids)?
+            }
+            .User => {
+                ids.push(im_start)
+                tok.encode_into("user\n", false, mut ids)?
+                tok.encode_into(msg.content, false, mut ids)?
+                ids.push(im_end)
+                tok.encode_into("\n", false, mut ids)?
+            }
+            .Assistant => {
+                let keep_reason: bool = options.preserve_thinking || ord.to_i64() >= last_user_ord
+                let reason: str = if keep_reason { msg.reasoning.trim() } else { "" }
+                let body: str = msg.content.trim()
+                ids.push(im_start)
+                tok.encode_into("assistant\n", false, mut ids)?
+                ids.push(think_open)
+                if !(effort == .Off && reason.is_empty()) {
+                    tok.encode_into(reason, false, mut ids)?
+                }
+                ids.push(think_close)
+                tok.encode_into(body, false, mut ids)?
+                let tcs: [ToolCall] = msg.tool_calls.view_of()
+                for k in 0u64..tcs.len() {
+                    let tc: view ToolCall = tcs[k]
+                    ids.push(tc_open)
+                    let call_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                    call_body.push_str("\n<function=")
+                    call_body.push_str(tc.name)
+                    call_body.push_str(">\n")
+                    for j in 0u64..tc.arguments.len() {
+                        let (ak, av): (str, str) = tc.arguments[j].clone()
+                        call_body.push_str("<parameter=")
+                        call_body.push_str(ak)
+                        call_body.push_str(">\n")
+                        call_body.push_str(av)
+                        call_body.push_str("\n</parameter>\n")
+                    }
+                    call_body.push_str("</function>\n")
+                    tok.encode_into(call_body.to_str() ?? "", false, mut ids)?
+                    ids.push(tc_close)
+                }
+                ids.push(im_end)
+                tok.encode_into("\n", false, mut ids)?
+            }
+            .Tool => {
+                ids.push(im_start)
+                tok.encode_into("tool\n", false, mut ids)?
+                tok.encode_into(msg.content, false, mut ids)?
+                tok.encode_into("\n", false, mut ids)?
+                ids.push(im_end)
+                tok.encode_into("\n", false, mut ids)?
+            }
+        }
+    }
+
+    if options.add_generation_prompt {
+        ids.push(im_start)
+        tok.encode_into("assistant\n", false, mut ids)?
+        ids.push(think_open)
+        if effort == .Off {
+            ids.push(think_close)
+        }
+    }
+    ids
+}
+
+/// Incremental response channel splitter for Qwen4 `<think>...</think>` reasoning vs answer deltas.
+@derive(Copy, std.Eq, std.Show)
+pub enum DeltaChannel {
+    Reasoning,
+    Content,
+    None,
+}
+
+pub struct ChannelDelta {
+    pub channel: DeltaChannel,
+    pub text: str,
+}
+
+pub struct ResponseSplitter {
+    pub in_thinking: bool,
+    pub decoder: StreamingDecoder,
+    pub think_open_id: u32,
+    pub think_close_id: u32,
+    pub end_id: u32,
+}
+
+pub fn ResponseSplitter.new(tok: Tokenizer, start_in_thinking: bool) -> ResponseSplitter {
+    ResponseSplitter {
+        in_thinking: start_in_thinking,
+        decoder: StreamingDecoder.new(),
+        think_open_id: special_slot(tok, THINK_OPEN_ID),
+        think_close_id: special_slot(tok, THINK_CLOSE_ID),
+        end_id: special_slot(tok, IM_END_ID),
+    }
+}
+
+pub fn ResponseSplitter.push_token(mut s: ResponseSplitter, tok: Tokenizer, id: u32) -> ChannelDelta {
+    if id == s.think_open_id {
+        let flushed: str = s.decoder.flush()
+        s.in_thinking = true
+        if flushed.is_empty() {
+            return ChannelDelta { channel: .None, text: "" }
+        }
+        return ChannelDelta { channel: .Content, text: flushed }
+    }
+    if id == s.think_close_id {
+        let flushed: str = s.decoder.flush()
+        s.in_thinking = false
+        if flushed.is_empty() {
+            return ChannelDelta { channel: .None, text: "" }
+        }
+        return ChannelDelta { channel: .Reasoning, text: flushed }
+    }
+    if id == s.end_id || id == tok.first_special {
+        let flushed: str = s.decoder.flush()
+        if flushed.is_empty() {
+            return ChannelDelta { channel: .None, text: "" }
+        }
+        return ChannelDelta {
+            channel: if s.in_thinking { .Reasoning } else { .Content },
+            text: flushed,
+        }
+    }
+    let piece: str = s.decoder.push(tok, id, true)
+    if piece.is_empty() {
+        return ChannelDelta { channel: .None, text: "" }
+    }
+    ChannelDelta {
+        channel: if s.in_thinking { .Reasoning } else { .Content },
+        text: piece,
+    }
+}
+
+pub fn ResponseSplitter.flush(mut s: ResponseSplitter) -> ChannelDelta {
+    let flushed: str = s.decoder.flush()
+    if flushed.is_empty() {
+        return ChannelDelta { channel: .None, text: "" }
+    }
+    ChannelDelta {
+        channel: if s.in_thinking { .Reasoning } else { .Content },
+        text: flushed,
+    }
+}

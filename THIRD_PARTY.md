@@ -1,8 +1,8 @@
 # Third-party code
 
-This repository is pure Blood. It copies small parts of MIT-licensed Blood programs and reads
-other MIT sources for reference. No code from `github.com/mixlayer/bloody-tokens` is copied;
-only its `QWEN4.md` was read.
+This repository is pure Blood. It copies small parts of MIT- and Apache-2.0-licensed Blood programs
+and reads other open sources for reference. No code from `github.com/mixlayer/bloody-tokens` is
+copied; only its `QWEN4.md` was read.
 
 ## Copied code
 
@@ -99,9 +99,36 @@ attribution header; blood-serve edits are marked `blood-serve`):
 - The linear `std.ReadMap` lifetime pattern in `src/safetensors.blood` (a `linear struct` holding a
   `Vec.new_linear`, `errdefer` close, `push_linear`) follows `engine/eng-safetensors/model.blood`
   and `engine/eng-model/model.blood`.
+- `src/http.blood` and `src/openai.blood` — adapted from `jayleaton/qwen4-blood-spark` (Apache-2.0),
+  `pkg/server` (`http_server.blood`, `handler.blood`, `types.blood`) at commit
+  `acbdb6cc25e3746411cbaaaa258e28932fcc079f` (clone in `/disk2/santhosh/external-repos/`). Taken:
+  the single-readiness-queue event loop shape (token scheme, accept/flush/hang-up helpers, also
+  modelled on the toolchain's `kqueue_server` example) and the OpenAI JSON/SSE builder layout.
+  Rewritten for Blood 0.0.28: streaming state machine, stop sequences, usage, 4xx handling.
+
+From `github.com/jayleaton/qwen4-blood-spark` (Apache-2.0, commit acbdb6cc25e3746411cbaaaa258e28932fcc079f),
+the Qwen4 tokenizer, copied into `src/` under namespace `blood_serve.tokenizer`:
+
+- `src/tokenizer.blood` — merged from `pkg/tokenizer/specials.blood`, `pkg/tokenizer/pretokenize.blood`
+  and `pkg/tokenizer/tiktoken.blood` (special token ids, the Qwen4 pre-tokenizer, and the tiktoken
+  BPE encode/decode with the streaming UTF-8 decoder).
+- `src/chat_template.blood` — from `pkg/tokenizer/chat_template.blood` (chat template render,
+  anti-injection `encode_chat`, streaming response splitter).
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use these files except
+in compliance with the License. You may obtain a copy of the License at
+http://www.apache.org/licenses/LICENSE-2.0. Unless required by applicable law or agreed to in
+writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific
+language governing permissions and limitations under the License.
 
 ## Read for reference, not copied
 
+- `github.com/jayleaton/qwen4-blood-spark` (Apache-2.0, commit
+  acbdb6cc25e3746411cbaaaa258e28932fcc079f) — `pkg/spec/scheduler.blood`, for the slot
+  lifecycle, chunked-prefill and prefix-cache shapes in `src/scheduler.blood`. No code copied
+  verbatim; the file rewrites the logic in pure Blood (128 slots, round-robin admission,
+  checkpoint-only cache restores) and drops the speculation and GPU services.
 - `github.com/jjang-ai/bloodengine` (MIT) — `native/cuda/spark/spark_qwen4.cuh`, for how a Qwen4
   forward pass is structured on NVIDIA GPUs.
 - `github.com/mixlayer/bloody-tokens` — `QWEN4.md` only. No licence was clear enough to copy code.

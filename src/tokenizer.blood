@@ -1,0 +1,789 @@
+/// Qwen4 tokenizer: tiktoken BPE encode/decode, Qwen4 pre-tokenizer, specials, and a
+/// streaming UTF-8 decoder. Adapted from `pkg/tokenizer` of
+/// github.com/jayleaton/qwen4-blood-spark (Apache-2.0, commit acbdb6cc):
+/// `specials.blood`, `pretokenize.blood` and `tiktoken.blood` merged into this file.
+/// The vocab is the checkpoint's own `tiktoken.model` (`<base64> <rank>` per line):
+/// 248,044 base tokens + 276 special/reserved slots = 248,320.
+namespace blood_serve.tokenizer
+
+// ---------------------------------------------------------------------------
+// Special token ids (from specials.blood)
+// ---------------------------------------------------------------------------
+
+pub const VOCAB_SIZE: u64 = 248320u64
+pub const BASE_VOCAB_SIZE: u64 = 248044u64
+pub const NUM_RESERVED_SPECIAL: u64 = 276u64
+
+pub const ENDOFTEXT_ID: u32 = 248044u32
+pub const IM_START_ID: u32 = 248045u32
+pub const IM_END_ID: u32 = 248046u32
+pub const OBJECT_REF_START_ID: u32 = 248047u32
+pub const OBJECT_REF_END_ID: u32 = 248048u32
+pub const BOX_START_ID: u32 = 248049u32
+pub const BOX_END_ID: u32 = 248050u32
+pub const QUAD_START_ID: u32 = 248051u32
+pub const QUAD_END_ID: u32 = 248052u32
+pub const VISION_START_ID: u32 = 248053u32
+pub const VISION_END_ID: u32 = 248054u32
+pub const VISION_PAD_ID: u32 = 248055u32
+pub const IMAGE_PAD_ID: u32 = 248056u32
+pub const VIDEO_PAD_ID: u32 = 248057u32
+pub const TOOL_CALL_OPEN_ID: u32 = 248058u32
+pub const TOOL_CALL_CLOSE_ID: u32 = 248059u32
+pub const FIM_PREFIX_ID: u32 = 248060u32
+pub const FIM_MIDDLE_ID: u32 = 248061u32
+pub const FIM_SUFFIX_ID: u32 = 248062u32
+pub const FIM_PAD_ID: u32 = 248063u32
+pub const REPO_NAME_ID: u32 = 248064u32
+pub const FILE_SEP_ID: u32 = 248065u32
+pub const TOOL_RESPONSE_OPEN_ID: u32 = 248066u32
+pub const TOOL_RESPONSE_CLOSE_ID: u32 = 248067u32
+pub const THINK_OPEN_ID: u32 = 248068u32
+pub const THINK_CLOSE_ID: u32 = 248069u32
+pub const AUDIO_START_ID: u32 = 248070u32
+pub const AUDIO_END_ID: u32 = 248071u32
+pub const TTS_PAD_ID: u32 = 248072u32
+pub const TTS_TEXT_BOS_ID: u32 = 248073u32
+pub const TTS_TEXT_EOD_ID: u32 = 248074u32
+pub const TTS_TEXT_BOS_SINGLE_ID: u32 = 248075u32
+pub const AUDIO_PAD_ID: u32 = 248076u32
+pub const DFLASH_MASK_ID: u32 = 248077u32
+
+pub fn is_stop_token(id: u32) -> bool {
+    id == ENDOFTEXT_ID || id == IM_END_ID
+}
+
+pub fn is_special_id(id: u32) -> bool {
+    id.to_u64() >= BASE_VOCAB_SIZE && id.to_u64() < VOCAB_SIZE
+}
+
+pub fn special_token_text(id: u32) -> Option<str> {
+    match id {
+        248044u32 => .Some("<|endoftext|>"),
+        248045u32 => .Some("<|im_start|>"),
+        248046u32 => .Some("<|im_end|>"),
+        248047u32 => .Some("<|object_ref_start|>"),
+        248048u32 => .Some("<|object_ref_end|>"),
+        248049u32 => .Some("<|box_start|>"),
+        248050u32 => .Some("<|box_end|>"),
+        248051u32 => .Some("<|quad_start|>"),
+        248052u32 => .Some("<|quad_end|>"),
+        248053u32 => .Some("<|vision_start|>"),
+        248054u32 => .Some("<|vision_end|>"),
+        248055u32 => .Some("<|vision_pad|>"),
+        248056u32 => .Some("<|image_pad|>"),
+        248057u32 => .Some("<|video_pad|>"),
+        248058u32 => .Some("<tool_call>"),
+        248059u32 => .Some("</tool_call>"),
+        248060u32 => .Some("<|fim_prefix|>"),
+        248061u32 => .Some("<|fim_middle|>"),
+        248062u32 => .Some("<|fim_suffix|>"),
+        248063u32 => .Some("<|fim_pad|>"),
+        248064u32 => .Some("<|repo_name|>"),
+        248065u32 => .Some("<|file_sep|>"),
+        248066u32 => .Some("<tool_response>"),
+        248067u32 => .Some("</tool_response>"),
+        248068u32 => .Some("<think>"),
+        248069u32 => .Some("</think>"),
+        248070u32 => .Some("<|audio_start|>"),
+        248071u32 => .Some("<|audio_end|>"),
+        248072u32 => .Some("<tts_pad>"),
+        248073u32 => .Some("<tts_text_bos>"),
+        248074u32 => .Some("<tts_text_eod>"),
+        248075u32 => .Some("<tts_text_bos_single>"),
+        248076u32 => .Some("<|audio_pad|>"),
+        248077u32 => .Some("<|MASK|>"),
+        _ => {
+            if id.to_u64() >= 248078u64 && id.to_u64() < VOCAB_SIZE {
+                .Some("<|reserved_token_${id}|>")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn lookup_named_special(s: str) -> Option<u32> {
+    if s == "<|endoftext|>" { return .Some(ENDOFTEXT_ID) }
+    if s == "<|im_start|>" { return .Some(IM_START_ID) }
+    if s == "<|im_end|>" { return .Some(IM_END_ID) }
+    if s == "<|object_ref_start|>" { return .Some(OBJECT_REF_START_ID) }
+    if s == "<|object_ref_end|>" { return .Some(OBJECT_REF_END_ID) }
+    if s == "<|box_start|>" { return .Some(BOX_START_ID) }
+    if s == "<|box_end|>" { return .Some(BOX_END_ID) }
+    if s == "<|quad_start|>" { return .Some(QUAD_START_ID) }
+    if s == "<|quad_end|>" { return .Some(QUAD_END_ID) }
+    if s == "<|vision_start|>" { return .Some(VISION_START_ID) }
+    if s == "<|vision_end|>" { return .Some(VISION_END_ID) }
+    if s == "<|vision_pad|>" { return .Some(VISION_PAD_ID) }
+    if s == "<|image_pad|>" { return .Some(IMAGE_PAD_ID) }
+    if s == "<|video_pad|>" { return .Some(VIDEO_PAD_ID) }
+    if s == "<tool_call>" { return .Some(TOOL_CALL_OPEN_ID) }
+    if s == "</tool_call>" { return .Some(TOOL_CALL_CLOSE_ID) }
+    if s == "<|fim_prefix|>" { return .Some(FIM_PREFIX_ID) }
+    if s == "<|fim_middle|>" { return .Some(FIM_MIDDLE_ID) }
+    if s == "<|fim_suffix|>" { return .Some(FIM_SUFFIX_ID) }
+    if s == "<|fim_pad|>" { return .Some(FIM_PAD_ID) }
+    if s == "<|repo_name|>" { return .Some(REPO_NAME_ID) }
+    if s == "<|file_sep|>" { return .Some(FILE_SEP_ID) }
+    if s == "<tool_response>" { return .Some(TOOL_RESPONSE_OPEN_ID) }
+    if s == "</tool_response>" { return .Some(TOOL_RESPONSE_CLOSE_ID) }
+    if s == "<think>" { return .Some(THINK_OPEN_ID) }
+    if s == "</think>" { return .Some(THINK_CLOSE_ID) }
+    if s == "<|audio_start|>" { return .Some(AUDIO_START_ID) }
+    if s == "<|audio_end|>" { return .Some(AUDIO_END_ID) }
+    if s == "<tts_pad>" { return .Some(TTS_PAD_ID) }
+    if s == "<tts_text_bos>" { return .Some(TTS_TEXT_BOS_ID) }
+    if s == "<tts_text_eod>" { return .Some(TTS_TEXT_EOD_ID) }
+    if s == "<tts_text_bos_single>" { return .Some(TTS_TEXT_BOS_SINGLE_ID) }
+    if s == "<|audio_pad|>" { return .Some(AUDIO_PAD_ID) }
+    if s == "<|MASK|>" { return .Some(DFLASH_MASK_ID) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Pre-tokenizer (from pretokenize.blood), matching the checkpoint's
+// `pretokenize_regex`:
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv struct DecodedCp {
+    priv cp: u32,
+    priv len: u64,
+}
+
+priv fn decode_utf8_at(src: [u8], at: u64) -> DecodedCp {
+    let n: u64 = src.len()
+    let b0: u8 = src[at]
+    if b0 < 0x80u8 {
+        return DecodedCp { cp: b0.to_u32(), len: 1u64 }
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && at + 1u64 < n {
+        let b1: u8 = src[at + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x1Fu8).to_u32()) << 6u32) | ((b1 & 0x3Fu8).to_u32())
+            if cp >= 0x80u32 {
+                return DecodedCp { cp, len: 2u64 }
+            }
+        }
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && at + 2u64 < n {
+        let b1: u8 = src[at + 1u64]
+        let b2: u8 = src[at + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x0Fu8).to_u32()) << 12u32) | (((b1 & 0x3Fu8).to_u32()) << 6u32) | ((b2 & 0x3Fu8).to_u32())
+            if cp >= 0x800u32 {
+                return DecodedCp { cp, len: 3u64 }
+            }
+        }
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && at + 3u64 < n {
+        let b1: u8 = src[at + 1u64]
+        let b2: u8 = src[at + 2u64]
+        let b3: u8 = src[at + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x07u8).to_u32()) << 18u32) | (((b1 & 0x3Fu8).to_u32()) << 12u32) | (((b2 & 0x3Fu8).to_u32()) << 6u32) | ((b3 & 0x3Fu8).to_u32())
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return DecodedCp { cp, len: 4u64 }
+            }
+        }
+    }
+    DecodedCp { cp: 0xFFFDu32, len: 1u64 }
+}
+
+priv fn is_ascii_alpha(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+}
+
+priv fn is_letter(cp: u32) -> bool {
+    if cp < 0x80u32 { return is_ascii_alpha(cp) }
+    if cp >= 0x00C0u32 && cp <= 0x02AFu32 && cp != 0x00D7u32 && cp != 0x00F7u32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x052Fu32 { return true }
+    if cp >= 0x0590u32 && cp <= 0x06FFu32 { return true }
+    if cp >= 0x0900u32 && cp <= 0x109Fu32 { return true }
+    if cp >= 0x1100u32 && cp <= 0x137Fu32 { return true }
+    if cp >= 0x1E00u32 && cp <= 0x1FFFu32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x30FFu32 { return true }
+    if cp >= 0x3400u32 && cp <= 0x4DBFu32 { return true }
+    if cp >= 0x4E00u32 && cp <= 0x9FFFu32 { return true }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }
+    if cp >= 0xF900u32 && cp <= 0xFAFFu32 { return true }
+    if cp >= 0x20000u32 && cp <= 0x2FA1Fu32 { return true }
+    false
+}
+
+priv fn is_mark(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32) ||
+        (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) ||
+        (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) ||
+        (cp >= 0x20D0u32 && cp <= 0x20FFu32) ||
+        (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+}
+
+priv fn is_number(cp: u32) -> bool {
+    if cp >= 0x30u32 && cp <= 0x39u32 { return true }
+    if cp >= 0x0660u32 && cp <= 0x0669u32 { return true }
+    if cp >= 0x06F0u32 && cp <= 0x06F9u32 { return true }
+    if cp >= 0xFF10u32 && cp <= 0xFF19u32 { return true }
+    false
+}
+
+priv fn is_space(cp: u32) -> bool {
+    cp == 0x20u32 ||
+        (cp >= 0x09u32 && cp <= 0x0Du32) ||
+        cp == 0x85u32 ||
+        cp == 0xA0u32 ||
+        cp == 0x1680u32 ||
+        (cp >= 0x2000u32 && cp <= 0x200Au32) ||
+        cp == 0x2028u32 ||
+        cp == 0x2029u32 ||
+        cp == 0x202Fu32 ||
+        cp == 0x205Fu32 ||
+        cp == 0x3000u32
+}
+
+priv fn is_newline(cp: u32) -> bool {
+    cp == 0x0Au32 || cp == 0x0Du32
+}
+
+priv fn is_letter_or_mark(cp: u32) -> bool {
+    is_letter(cp) || is_mark(cp)
+}
+
+priv fn is_punct(cp: u32) -> bool {
+    !is_space(cp) && !is_letter(cp) && !is_mark(cp) && !is_number(cp)
+}
+
+priv fn is_word_lead(cp: u32) -> bool {
+    !is_newline(cp) && !is_letter(cp) && !is_number(cp)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+/// Matches (?i:'s|'t|'re|'ve|'m|'ll|'d) at `at`. Returns end offset if matched, else `at`.
+priv fn match_contraction(src: [u8], at: u64) -> u64 {
+    let n: u64 = src.len()
+    if at + 1u64 >= n || src[at] != 0x27u8 { return at }
+    let c1: u8 = ascii_lower(src[at + 1u64])
+    if c1 == 0x73u8 || c1 == 0x74u8 || c1 == 0x6Du8 || c1 == 0x64u8 {
+        return at + 2u64
+    }
+    if at + 2u64 < n {
+        let c2: u8 = ascii_lower(src[at + 2u64])
+        if (c1 == 0x72u8 && c2 == 0x65u8) ||
+            (c1 == 0x76u8 && c2 == 0x65u8) ||
+            (c1 == 0x6Cu8 && c2 == 0x6Cu8) {
+            return at + 3u64
+        }
+    }
+    at
+}
+
+priv fn run_letters_marks(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        let d: DecodedCp = decode_utf8_at(src, i)
+        if !is_letter_or_mark(d.cp) { break i }
+        continue(i + d.len)
+    }
+}
+
+priv fn run_punct(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        let d: DecodedCp = decode_utf8_at(src, i)
+        if !is_punct(d.cp) { break i }
+        continue(i + d.len)
+    }
+}
+
+priv fn run_newlines(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        let b: u8 = src[i]
+        if b != 0x0Au8 && b != 0x0Du8 { break i }
+        continue(i + 1u64)
+    }
+}
+
+priv fn run_spaces(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        let d: DecodedCp = decode_utf8_at(src, i)
+        if !is_space(d.cp) { break i }
+        continue(i + d.len)
+    }
+}
+
+/// Returns the exclusive end byte index of the next Qwen4 pre-token piece starting at `at`.
+/// Zero heap allocations.
+pub fn next_piece_end(src: [u8], at: u64) -> u64 {
+    let n: u64 = src.len()
+    if at >= n { return n }
+
+    // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    let c_end: u64 = match_contraction(src, at)
+    if c_end > at { return c_end }
+
+    let d0: DecodedCp = decode_utf8_at(src, at)
+
+    // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    if is_letter_or_mark(d0.cp) {
+        return run_letters_marks(src, at + d0.len)
+    }
+    if is_word_lead(d0.cp) && at + d0.len < n {
+        let d1: DecodedCp = decode_utf8_at(src, at + d0.len)
+        if is_letter_or_mark(d1.cp) {
+            return run_letters_marks(src, at + d0.len + d1.len)
+        }
+    }
+
+    // 3. \p{N} (single digit)
+    if is_number(d0.cp) {
+        return at + d0.len
+    }
+
+    // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+    if d0.cp == 0x20u32 && at + 1u64 < n {
+        let d1: DecodedCp = decode_utf8_at(src, at + 1u64)
+        if is_punct(d1.cp) {
+            let pe: u64 = run_punct(src, at + 1u64 + d1.len)
+            return run_newlines(src, pe)
+        }
+    }
+    if is_punct(d0.cp) {
+        let pe: u64 = run_punct(src, at + d0.len)
+        return run_newlines(src, pe)
+    }
+
+    // 5. \s*[\r\n]+ | \s+(?!\S) | \s+
+    if is_space(d0.cp) {
+        let ws_end: u64 = run_spaces(src, at)
+        let last_nl_end: u64 = 0u64
+        let has_nl: bool = false
+        loop (j: u64 = at) {
+            if j >= ws_end { break }
+            let dj: DecodedCp = decode_utf8_at(src, j)
+            if is_newline(dj.cp) {
+                last_nl_end = j + dj.len
+                has_nl = true
+            }
+            continue(j + dj.len)
+        }
+        if has_nl {
+            return last_nl_end
+        }
+        if ws_end == n {
+            return ws_end
+        }
+        // \s+(?!\S): keep all spaces except the final one before a non-space
+        let prev: u64 = at
+        loop (j: u64 = at) {
+            if j >= ws_end { break }
+            let dj: DecodedCp = decode_utf8_at(src, j)
+            if j + dj.len >= ws_end { break }
+            prev = j + dj.len
+            continue(j + dj.len)
+        }
+        if prev > at { return prev }
+        return ws_end
+    }
+
+    at + d0.len
+}
+
+// ---------------------------------------------------------------------------
+// tiktoken BPE encoder / decoder (from tiktoken.blood)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    BadModelLine,
+    BadBase64,
+    BadRank,
+    MissingByteToken,
+    UnknownPiece,
+    IoFailure,
+}
+
+priv fn b64_val(c: u8) -> i32 {
+    if c >= 0x41u8 && c <= 0x5Au8 { return (c - 0x41u8).to_i32() }
+    if c >= 0x61u8 && c <= 0x7Au8 { return (c - 0x61u8 + 26u8).to_i32() }
+    if c >= 0x30u8 && c <= 0x39u8 { return (c - 0x30u8 + 52u8).to_i32() }
+    if c == 0x2Bu8 { return 62 }
+    if c == 0x2Fu8 { return 63 }
+    -1
+}
+
+/// Decodes standard RFC 4648 base64 bytes into a freshly allocated Vec<u8>.
+pub fn decode_base64(src: [u8]) -> Vec<u8> fails { Error } {
+    let n: u64 = src.len()
+    if n == 0u64 { return [] }
+    if n % 4u64 != 0u64 { fail .BadBase64 }
+    let out: Vec<u8> = Vec.with_capacity<u8>((n / 4u64) * 3u64)
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let a: i32 = b64_val(src[i])
+        let b: i32 = b64_val(src[i + 1u64])
+        if a < 0 || b < 0 { fail .BadBase64 }
+        let c_raw: u8 = src[i + 2u64]
+        let d_raw: u8 = src[i + 3u64]
+        let triple0: u32 = ((a.to_u32()) << 18u32) | ((b.to_u32()) << 12u32)
+        out.push(((triple0 >> 16u32) & 0xFFu32).to_u8())
+        if c_raw == 0x3Du8 {
+            if d_raw != 0x3Du8 || i + 4u64 != n { fail .BadBase64 }
+            break
+        }
+        let c: i32 = b64_val(c_raw)
+        if c < 0 { fail .BadBase64 }
+        let triple1: u32 = triple0 | ((c.to_u32()) << 6u32)
+        out.push(((triple1 >> 8u32) & 0xFFu32).to_u8())
+        if d_raw == 0x3Du8 {
+            if i + 4u64 != n { fail .BadBase64 }
+            break
+        }
+        let d: i32 = b64_val(d_raw)
+        if d < 0 { fail .BadBase64 }
+        let triple2: u32 = triple1 | (d.to_u32())
+        out.push((triple2 & 0xFFu32).to_u8())
+        continue(i + 4u64)
+    }
+    out
+}
+
+/// Canonical hex key for arbitrary byte slices (supports raw non-UTF-8 BPE byte tokens in Map<str, u32>).
+priv fn bytes_key(bs: [u8]) -> str {
+    let hex: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len() * 2u64)
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        buf.push_byte(hex[((b >> 4u8) & 0x0Fu8).to_u64()])
+        buf.push_byte(hex[(b & 0x0Fu8).to_u64()])
+    }
+    buf.to_str() ?? ""
+}
+
+pub struct Tokenizer {
+    pub ranks: Map<str, u32>,
+    pub tokens: Vec<Vec<u8>>,
+    pub specials: Map<str, u32>,
+    pub special_names: Vec<str>,
+    pub first_special: u32,
+}
+
+/// Builds a Qwen4 tiktoken Tokenizer from the contents of `tiktoken.model` (`<b64> <rank>` per line).
+pub fn Tokenizer.from_tiktoken_text(model_text: str, require_full_bytes: bool) -> Tokenizer fails { Error } {
+    let ranks: Map<str, u32> = Map.new<str, u32>()
+    let tokens: Vec<Vec<u8>> = []
+    let raw_vec: Vec<u8> = std.bytes.of_str(model_text)
+    let raw: [u8] = raw_vec.view_of()
+    let n: u64 = raw.len()
+    loop (pos: u64 = 0u64) {
+        if pos >= n { break }
+        let line_end: u64 = loop (k: u64 = pos) {
+            if k >= n || raw[k] == 10u8 { break k }
+            continue(k + 1u64)
+        }
+        let trimmed_end: u64 = if line_end > pos && raw[line_end - 1u64] == 13u8 { line_end - 1u64 } else { line_end }
+        if trimmed_end > pos {
+            let sp: u64 = loop (k: u64 = pos) {
+                if k >= trimmed_end { break trimmed_end }
+                if raw[k] == 32u8 { break k }
+                continue(k + 1u64)
+            }
+            if sp == trimmed_end || sp == pos { fail .BadModelLine }
+            let decoded: Vec<u8> = decode_base64(raw[pos..sp])?
+            let rank_str: view str = model_text[(sp + 1u64)..trimmed_end]
+            let rank_u64: u64 = std.num.parse_u64(rank_str) catch {
+                _ => fail .BadRank,
+            }
+            if rank_u64 != tokens.len() { fail .BadRank }
+            let key: str = bytes_key(decoded.view_of())
+            if ranks.contains(key) { fail .BadModelLine }
+            ranks.insert(move key, rank_u64.to_u32())
+            tokens.push(move decoded)
+        }
+        continue(if line_end < n { line_end + 1u64 } else { n })
+    }
+    if require_full_bytes {
+        let single: [u8; 1] = [0u8; 1]
+        for b in 0u64..256u64 {
+            single[0] = b.to_u8()
+            if !ranks.contains(bytes_key(single)) {
+                fail .MissingByteToken
+            }
+        }
+    }
+    let first_special: u32 = if tokens.len() == BASE_VOCAB_SIZE { ENDOFTEXT_ID } else { tokens.len().to_u32() }
+    let specials: Map<str, u32> = Map.new<str, u32>()
+    let special_names: Vec<str> = []
+    for k in 0u64..NUM_RESERVED_SPECIAL {
+        let qwen_id: u32 = ENDOFTEXT_ID + k.to_u32()
+        let slot_id: u32 = first_special + k.to_u32()
+        let name: str = special_token_text(qwen_id) ?? "<|reserved_token_${slot_id}|>"
+        specials.insert(name.clone(), slot_id)
+        special_names.push(move name)
+    }
+    Tokenizer {
+        ranks,
+        tokens,
+        specials,
+        special_names,
+        first_special,
+    }
+}
+
+/// Loads `tiktoken.model` from a checkpoint directory using Blood's `std.sys.Fs` service.
+pub fn Tokenizer.load_dir(dir: str) -> Tokenizer needs { std.sys.Fs } fails { Error } {
+    let path: str = std.path.join(dir, "tiktoken.model")
+    let text: str = std.sys.Fs.read_text(path) catch {
+        _ => fail .IoFailure,
+    }
+    Tokenizer.from_tiktoken_text(text, true)?
+}
+
+/// Byte-pair merge of a single pre-tokenized piece (exact tiktoken leftmost-lowest-rank merge).
+pub fn Tokenizer.bpe_piece(tok: Tokenizer, piece: [u8], mut out: Vec<u32>) -> () fails { Error } {
+    if piece.len() == 0u64 { return }
+    let full_key: str = bytes_key(piece)
+    if tok.ranks.lookup(full_key) is .Some(r) {
+        out.push(r)
+        return
+    }
+    let none_rank: u32 = std.u32.MAX
+    let starts: Vec<u64> = Vec.with_capacity<u64>(piece.len() + 1u64)
+    for i in 0u64..(piece.len() + 1u64) {
+        starts.push(i)
+    }
+    let pair_ranks: Vec<u32> = Vec.with_capacity<u32>(piece.len())
+    for i in 0u64..piece.len() {
+        if i + 2u64 < starts.len() {
+            let k: str = bytes_key(piece[starts[i]..starts[i + 2u64]])
+            pair_ranks.push(tok.ranks.lookup(k) ?? none_rank)
+        } else {
+            pair_ranks.push(none_rank)
+        }
+    }
+    loop {
+        if starts.len() <= 2u64 { break }
+        let limit: u64 = starts.len() - 2u64
+        let best_rank: u32 = none_rank
+        let best_idx: u64 = 0u64
+        for i in 0u64..limit {
+            let r: u32 = pair_ranks[i]
+            if r < best_rank {
+                best_rank = r
+                best_idx = i
+            }
+        }
+        if best_rank == none_rank { break }
+        // Merge best_idx and best_idx + 1 by deleting starts[best_idx + 1] and pair_ranks[best_idx + 1]
+        let n_starts: u64 = starts.len()
+        for j in (best_idx + 1u64)..(n_starts - 1u64) {
+            starts[j] = starts[j + 1u64]
+        }
+        let _ = starts.pop() ?? 0u64
+        let n_ranks: u64 = pair_ranks.len()
+        for j in (best_idx + 1u64)..(n_ranks - 1u64) {
+            pair_ranks[j] = pair_ranks[j + 1u64]
+        }
+        let _ = pair_ranks.pop() ?? 0u32
+        // Refresh affected neighbor pairs
+        if best_idx + 2u64 < starts.len() {
+            let k: str = bytes_key(piece[starts[best_idx]..starts[best_idx + 2u64]])
+            pair_ranks[best_idx] = tok.ranks.lookup(k) ?? none_rank
+        } else {
+            pair_ranks[best_idx] = none_rank
+        }
+        if best_idx > 0u64 {
+            let prev: u64 = best_idx - 1u64
+            if prev + 2u64 < starts.len() {
+                let k: str = bytes_key(piece[starts[prev]..starts[prev + 2u64]])
+                pair_ranks[prev] = tok.ranks.lookup(k) ?? none_rank
+            } else {
+                pair_ranks[prev] = none_rank
+            }
+        }
+    }
+    for i in 0u64..(starts.len() - 1u64) {
+        let k: str = bytes_key(piece[starts[i]..starts[i + 1u64]])
+        let .Some(id) = tok.ranks.lookup(k) else { fail .UnknownPiece }
+        out.push(id)
+    }
+}
+
+priv fn match_special_at(tok: Tokenizer, text: str, at: u64) -> Option<(u32, u64)> {
+    if at >= text.len() || text.byte(at) != 0x3Cu8 { return .None }
+    let tail: view str = text[at..text.len()]
+    let best_id: u32 = 0u32
+    let best_len: u64 = 0u64
+    let n: u64 = tok.special_names.len()
+    for i in 0u64..n {
+        let name: view str = tok.special_names[i]
+        if name.len() > best_len && tail.starts_with(name) {
+            best_len = name.len()
+            best_id = tok.first_special + i.to_u32()
+        }
+    }
+    if best_len > 0u64 { .Some((best_id, best_len)) } else { .None }
+}
+
+priv fn encode_ordinary_slice(tok: Tokenizer, raw: [u8], mut out: Vec<u32>) -> () fails { Error } {
+    let n: u64 = raw.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let end: u64 = next_piece_end(raw, i)
+        let next_i: u64 = if end > i { end } else { i + 1u64 }
+        tok.bpe_piece(raw[i..next_i], mut out)?
+        continue(next_i)
+    }
+}
+
+/// Encodes `text` into token IDs. When `allow_special` is false, special token literals are treated as ordinary text (anti-injection).
+pub fn Tokenizer.encode_into(tok: Tokenizer, text: str, allow_special: bool, mut out: Vec<u32>) -> () fails { Error } {
+    let raw_vec: Vec<u8> = std.bytes.of_str(text)
+    let raw: [u8] = raw_vec.view_of()
+    if !allow_special {
+        encode_ordinary_slice(tok, raw, mut out)?
+        return
+    }
+    let n: u64 = raw.len()
+    let seg_start: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            if seg_start < n {
+                encode_ordinary_slice(tok, raw[seg_start..n], mut out)?
+            }
+            break
+        }
+        if raw[i] == 0x3Cu8 {
+            if match_special_at(tok, text, i) is .Some((sid, slen)) {
+                if seg_start < i {
+                    encode_ordinary_slice(tok, raw[seg_start..i], mut out)?
+                }
+                out.push(sid)
+                seg_start = i + slen
+                continue(i + slen)
+            }
+        }
+        continue(i + 1u64)
+    }
+}
+
+pub fn Tokenizer.encode(tok: Tokenizer, text: str, allow_special: bool) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = Vec.with_capacity<u32>(text.len() / 2u64 + 4u64)
+    tok.encode_into(text, allow_special, mut out)?
+    out
+}
+
+pub fn Tokenizer.token_bytes_into(tok: Tokenizer, id: u32, mut buf: std.bytes.Bytes) {
+    let idx: u64 = id.to_u64()
+    if idx < tok.tokens.len() {
+        buf.push_bytes(tok.tokens[idx].view_of())
+        return
+    }
+    if id >= tok.first_special {
+        let sp_idx: u64 = (id - tok.first_special).to_u64()
+        if sp_idx < tok.special_names.len() {
+            buf.push_str(tok.special_names[sp_idx])
+        }
+    }
+}
+
+/// Decodes a sequence of token IDs to UTF-8 text (substituting U+FFFD for invalid byte runs).
+pub fn Tokenizer.decode(tok: Tokenizer, ids: [u32], skip_special: bool) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ids.len() * 4u64)
+    for i in 0u64..ids.len() {
+        let id: u32 = ids[i]
+        if skip_special && id >= tok.first_special { continue }
+        tok.token_bytes_into(id, mut buf)
+    }
+    decode_utf8_lossy(buf.view_of())
+}
+
+/// Lossy UTF-8 decoder: preserves valid UTF-8 runs and emits U+FFFD for invalid bytes.
+pub fn decode_utf8_lossy(raw: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let n: u64 = raw.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let b0: u8 = raw[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            continue(i + 1u64)
+        }
+        let d: DecodedCp = decode_utf8_at(raw, i)
+        if d.cp == 0xFFFDu32 && d.len == 1u64 {
+            out.push_byte(0xEFu8)
+            out.push_byte(0xBFu8)
+            out.push_byte(0xBDu8)
+            continue(i + 1u64)
+        }
+        out.push_bytes(raw[i..(i + d.len)])
+        continue(i + d.len)
+    }
+    out.to_str() ?? ""
+}
+
+/// Incremental streaming UTF-8 decoder: buffers incomplete trailing multi-byte UTF-8 bytes across tokens.
+pub struct StreamingDecoder {
+    pub pending: std.bytes.Bytes,
+}
+
+pub fn StreamingDecoder.new() -> StreamingDecoder {
+    StreamingDecoder { pending: std.bytes.Bytes.with_capacity(16u64) }
+}
+
+priv fn utf8_valid_prefix_len(raw: [u8]) -> u64 {
+    let n: u64 = raw.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break i }
+        let b0: u8 = raw[i]
+        if b0 < 0x80u8 { continue(i + 1u64) }
+        let need: u64 = if (b0 & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 {
+            4u64
+        } else {
+            1u64
+        }
+        if i + need > n {
+            // Incomplete sequence at tail: hold until next token
+            break i
+        }
+        continue(i + need)
+    }
+}
+
+/// Pushes one token ID and returns any newly complete UTF-8 text slice.
+pub fn StreamingDecoder.push(mut d: StreamingDecoder, tok: Tokenizer, id: u32, skip_special: bool) -> str {
+    if skip_special && id >= tok.first_special { return "" }
+    tok.token_bytes_into(id, mut d.pending)
+    let raw: [u8] = d.pending.view_of()
+    let ready: u64 = utf8_valid_prefix_len(raw)
+    if ready == 0u64 { return "" }
+    let emitted: str = decode_utf8_lossy(raw[0u64..ready])
+    let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() - ready)
+    if ready < raw.len() {
+        rest.push_bytes(raw[ready..raw.len()])
+    }
+    d.pending = move rest
+    emitted
+}
+
+/// Flushes any remaining buffered bytes at stream end.
+pub fn StreamingDecoder.flush(mut d: StreamingDecoder) -> str {
+    if d.pending.len() == 0u64 { return "" }
+    let emitted: str = decode_utf8_lossy(d.pending.view_of())
+    d.pending.clear()
+    emitted
+}

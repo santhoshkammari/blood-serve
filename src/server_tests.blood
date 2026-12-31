@@ -1,0 +1,265 @@
+/// Server tests: the wire parsers and SSE builders, the fake engine, and the whole event loop
+/// driven in process — bind an ephemeral port, talk raw TCP, drive until every connection is
+/// gone. Run natively (`blood test -k <name>`); the VM lane refuses the network services.
+namespace blood_serve.http
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/// A POST with a JSON body, framed like a client sends it.
+fn http_post(path: str, body: str) -> str {
+    "POST ${path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// A GET, framed like a client sends it.
+fn http_get(path: str) -> str {
+    "GET ${path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+}
+
+/// Connects to the test server and sends `request`; the raw descriptor outlives the linear
+/// `Fd` so the client can be read after the server loop ran.
+fn client_open(port: u16, request: str) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port)
+    let f = std.sys.Net.connect(addr, .None)?
+    let tx = std.bytes.Bytes.with_capacity(request.len())
+    tx.push_str(request)
+    let _ = std.sys.Net.send_from(f, tx, 0) ?? 0
+    std.os.into_raw(move f)
+}
+
+/// Reads a client socket to end of file and closes it. Call after `drive_until_idle`: the
+/// server has already answered and hung up, so this only drains what is buffered.
+fn client_read(raw: i32) -> str needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let rx = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        let n: u64 = try { std.sys.Net.recv_upto(f, mut rx, 4096)? } catch { err => 0 }
+        if n == 0 { break }
+    }
+    let text = rx.into_str_lossy()
+    std.sys.Net.close_quiet(move f)
+    text
+}
+
+/// Runs the real server loop (accept, read, generate, write) over `poll` until every
+/// connection is gone, then closes the listener. The clients connect and send before this
+/// runs; their requests sit in the socket buffers until the loop picks them up.
+fn drive_until_idle(mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } {
+    let s = Server { conns: Map.new(), next_id: 0 }
+    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        return
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let rounds: u64 = 0
+    loop {
+        if rounds > 0 && s.conns.len() == 0 {
+            break
+        }
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(_) => break,
+            .None => rounds = rounds + 1,
+        }
+    }
+    close_fd(listener)
+}
+
+/// Binds an ephemeral port, opens the poll queue and watches the listener.
+fn test_server() -> (i32, u16, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let bound = bind(0) ?
+    let .Some(raw) = bound else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "bind")
+    }
+    let lf = std.os.from_raw(raw)
+    let port_o: Option<u16> = try { .Some(std.sys.Net.local_port(lf)?) } catch { std.sys.IoError { .. } => .None }
+    let _ = std.os.into_raw(move lf)
+    let .Some(port) = port_o else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "port")
+    }
+    let poll = std.sys.Poll.open() ?
+    let _ = watch_token(mut poll, raw, LISTENER, std.sys.Interest.of(.Readable))
+    (raw, port, poll)
+}
+
+/// Parses a chat body, none when it is unusable.
+fn chat_ok(body: str) -> Option<blood_serve.openai.ChatRequest> {
+    try {
+        .Some(blood_serve.openai.parse_chat(body) ?)
+    } catch {
+        std.json.Bad { .. } => .None,
+        blood_serve.openai.ParseError.Malformed | blood_serve.openai.ParseError.Missing => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire parsing and builders (pure)
+// ---------------------------------------------------------------------------
+
+test "wire parsers read the OpenAI fields and refuse broken bodies" {
+    let r = blood_serve.openai.parse_chat("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"max_tokens\":7,\"temperature\":0,\"stop\":[\"X\"],\"stream_options\":{\"include_usage\":true}}") ?
+    assert r.model == "m"
+    assert r.messages.len() == 1
+    assert r.messages[0].role == "user"
+    assert r.messages[0].content == "hi"
+    assert r.stream
+    assert r.max_tokens == 7
+    assert r.temperature == 0.0f64
+    assert r.stop.len() == 1
+    assert r.stop[0] == "X"
+    assert r.include_usage
+
+    let c = blood_serve.openai.parse_completion("{\"model\":\"m\",\"prompt\":\"hi\",\"max_tokens\":3}") ?
+    match c.prompt { .Some(t) => assert t == "hi", .None => assert false }
+    match c.prompt_ids { .None => {}, .Some(_) => assert false }
+
+    match chat_ok("{not json") { .None => {}, .Some(_) => assert false }
+    match chat_ok("{}") { .None => {}, .Some(_) => assert false }
+
+    let d = blood_serve.openai.sse_chat_delta("chatcmpl-1", "m", "He\"l")
+    assert std.text.contains(d, "data: {")
+    assert std.text.contains(d, "\"delta\":{\"content\":\"He\\\"l\"}")
+    assert std.text.contains(d, "\"finish_reason\":null")
+    assert blood_serve.openai.sse_done() == "data: [DONE]\n\n"
+    let j = blood_serve.openai.chat_response_json("chatcmpl-1", "m", "He", "stop", blood_serve.openai.usage_new(2, 5))
+    assert std.text.contains(j, "\"content\":\"He\"")
+    assert std.text.contains(j, "\"finish_reason\":\"stop\"")
+    assert std.text.contains(j, "\"completion_tokens\":5")
+    assert std.text.contains(j, "\"prompt_tokens\":2")
+    assert std.text.contains(j, "\"total_tokens\":7")
+}
+
+test "fake engine emits Hello, is capped by max_tokens, refuses an empty prompt" {
+    provide { blood_serve.engine.FakeEngine, blood_serve.engine.FakeCodec } {
+        let sess = blood_serve.engine.Engine.start(blood_serve.engine.GenRequest { prompt_ids: [72u32].to_vec(), max_tokens: 99, temperature: 0.0 }) ?
+        let text = ""
+        loop {
+            match blood_serve.engine.Engine.next(mut sess) ? {
+                blood_serve.engine.GenStep.Token { id } => text = "${text}${blood_serve.engine.Codec.decode(id)}",
+                blood_serve.engine.GenStep.Eos => break,
+                blood_serve.engine.GenStep.Length => break,
+            }
+        }
+        assert text == "Hello"
+
+        let small = blood_serve.engine.Engine.start(blood_serve.engine.GenRequest { prompt_ids: [72u32].to_vec(), max_tokens: 2, temperature: 0.0 }) ?
+        let a = blood_serve.engine.Engine.next(mut small) ?
+        let b = blood_serve.engine.Engine.next(mut small) ?
+        let cstep = blood_serve.engine.Engine.next(mut small) ?
+        assert a is blood_serve.engine.GenStep.Token
+        assert b is blood_serve.engine.GenStep.Token
+        assert cstep is blood_serve.engine.GenStep.Length
+
+        let empty: Option<blood_serve.engine.Session> = try {
+            .Some(blood_serve.engine.Engine.start(blood_serve.engine.GenRequest { prompt_ids: Vec.new(), max_tokens: 5, temperature: 0.0 })?)
+        } catch {
+            blood_serve.engine.EngineError.BadInput | blood_serve.engine.EngineError.Cancelled | blood_serve.engine.EngineError.Internal => .None,
+        }
+        match empty { .None => {}, .Some(_) => assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// End to end over real sockets
+// ---------------------------------------------------------------------------
+
+test "health, models, chat and completion answer in both modes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, blood_serve.engine.FakeEngine, blood_serve.engine.FakeCodec } {
+        let bound = test_server() ?
+        let (raw, port, poll) = bound
+        let h = client_open(port, http_get("/health")) ?
+        let m = client_open(port, http_get("/v1/models")) ?
+        let chat = client_open(port, http_post("/v1/chat/completions", "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")) ?
+        let comp = client_open(port, http_post("/v1/completions", "{\"model\":\"m\",\"prompt\":\"hi\",\"max_tokens\":2}")) ?
+        let chats = client_open(port, http_post("/v1/chat/completions", "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}")) ?
+        let comps = client_open(port, http_post("/v1/completions", "{\"model\":\"m\",\"prompt\":\"hi\",\"max_tokens\":2,\"stream\":true,\"stream_options\":{\"include_usage\":true}}")) ?
+        drive_until_idle(mut poll, raw)
+
+        let ht = client_read(h)
+        assert std.text.contains(ht, "200 OK")
+        assert std.text.contains(ht, "qwen4-35b-a3b-fake")
+        let mt = client_read(m)
+        assert std.text.contains(mt, "200 OK")
+        assert std.text.contains(mt, "qwen4-35b-a3b-fake")
+        let ct = client_read(chat)
+        assert std.text.contains(ct, "200 OK")
+        assert std.text.contains(ct, "\"content\":\"Hello\"")
+        assert std.text.contains(ct, "\"finish_reason\":\"stop\"")
+        assert std.text.contains(ct, "\"completion_tokens\":5")
+        assert std.text.contains(ct, "\"prompt_tokens\":2")
+        let pt = client_read(comp)
+        assert std.text.contains(pt, "200 OK")
+        assert std.text.contains(pt, "\"text\":\"He\"")
+        assert std.text.contains(pt, "\"finish_reason\":\"length\"")
+        assert std.text.contains(pt, "\"completion_tokens\":2")
+        let cs = client_read(chats)
+        assert std.text.contains(cs, "text/event-stream")
+        assert std.text.contains(cs, "chatcmpl-")
+        assert std.text.contains(cs, "\"delta\":{\"content\":\"H\"}")
+        assert std.text.contains(cs, "\"finish_reason\":\"stop\"")
+        assert std.text.contains(cs, "data: [DONE]")
+        let ps = client_read(comps)
+        assert std.text.contains(ps, "text/event-stream")
+        assert std.text.contains(ps, "\"text\":\"H\"")
+        assert std.text.contains(ps, "\"completion_tokens\":2")
+        assert std.text.contains(ps, "data: [DONE]")
+
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+}
+
+test "64 simultaneous streams all finish" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, blood_serve.engine.FakeEngine, blood_serve.engine.FakeCodec } {
+        let bound = test_server() ?
+        let (raw, port, poll) = bound
+        let body = http_post("/v1/chat/completions", "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}")
+        let clients: Vec<i32> = Vec.new()
+        for i in 0..64 {
+            let fd = client_open(port, body) ?
+            clients.push(fd)
+        }
+        drive_until_idle(mut poll, raw)
+        let done: u64 = 0
+        for i in 0..clients.len() {
+            let text = client_read(clients[i])
+            if std.text.contains(text, "data: [DONE]") && std.text.contains(text, "chatcmpl-") {
+                done = done + 1
+            }
+        }
+        assert done == 64
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+}
+
+test "broken, unknown and oversized requests get 4xx and the server stays up" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, blood_serve.engine.FakeEngine, blood_serve.engine.FakeCodec } {
+        let bound = test_server() ?
+        let (raw, port, poll) = bound
+        let bad = client_open(port, http_post("/v1/chat/completions", "{not json")) ?
+        let unknown = client_open(port, http_get("/nope")) ?
+        let huge = client_open(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n") ?
+        let empty = client_open(port, http_post("/v1/chat/completions", "{\"model\":\"m\",\"messages\":[]}")) ?
+        let ok = client_open(port, http_get("/health")) ?
+        drive_until_idle(mut poll, raw)
+        assert std.text.contains(client_read(bad), "400 Bad Request")
+        assert std.text.contains(client_read(unknown), "404 Not Found")
+        assert std.text.contains(client_read(huge), "413 Payload Too Large")
+        assert std.text.contains(client_read(empty), "400 Bad Request")
+        assert std.text.contains(client_read(ok), "200 OK")
+        std.sys.Poll.close(mut poll) ?? ()
+    }
+}

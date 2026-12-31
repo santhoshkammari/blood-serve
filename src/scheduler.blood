@@ -1,0 +1,522 @@
+/// Continuous-batching scheduler: pure logic, no GPU, no effects.
+///
+/// Holds up to MAX_USERS request slots. Each step takes the tokens the executor produced for
+/// the previous plan (one u32 per job, in plan order) and builds the next plan: one decode row
+/// per running request, plus prefill chunks for waiting requests, admitted round-robin so no
+/// request starves. Chunked prefill: while decode rows run, chunks stay small (`chunk_busy`) so
+/// incoming prefills never starve decoding; alone, a chunk is `chunk_solo`.
+///
+/// Prompt cache: completed prompts are cached and matched by longest shared prefix. The Gated
+/// DeltaNet recurrent state can only be restored at saved checkpoints (every `ckpt_interval`
+/// prompt tokens), never at an arbitrary token, so a match is always cut back to the last
+/// checkpoint at or below the shared prefix, and always below the prompt length, so at least
+/// one token is prefilled and the model produces the first token.
+///
+/// Slot lifecycle: Empty -> Queued (enqueue) -> Prefill -> Decode -> Done, or Cancelled from a
+/// live state. A Done or Cancelled slot goes back to Empty with `reclaim` once the caller has
+/// read its output; slots are then reused by later requests.
+///
+/// The slots/states/chunked-prefill/prefix-cache shape follows jayleaton/qwen4-blood-spark
+/// `pkg/spec/scheduler.blood` (Apache-2.0, read at commit acbdb6cc25e3746411cbaaaa258e28932fcc079f),
+/// stripped of speculation and GPU services; round-robin admission and checkpoint-limited cache
+/// restores are this file's own.
+namespace blood_serve.sched
+
+/// Hard cap on concurrent users (slots).
+pub const MAX_USERS: u64 = 128u64
+
+/// Sentinel: no cache entry to restore from.
+pub const CACHE_NONE: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// Sentinel: the request has no stop token.
+pub const NO_STOP: u32 = 0xFFFFFFFFu32
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SlotState {
+    Empty,
+    Queued,
+    Prefill,
+    Decode,
+    Done,
+    Cancelled,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FinishReason {
+    None,
+    Stop,
+    Length,
+    Cancelled,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JobKind {
+    Prefill,
+    Decode,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SchedError {
+    BadStep,
+}
+
+pub struct Config {
+    /// Concurrent slots, capped at MAX_USERS (default 128).
+    pub max_slots: u64 = MAX_USERS,
+    /// Prefill tokens per waiting request per step when no decode rows run.
+    pub chunk_solo: u64 = 4096u64,
+    /// Prefill tokens per waiting request per step while decode rows run.
+    pub chunk_busy: u64 = 256u64,
+    /// Total prefill tokens per step, any number of requests.
+    pub max_prefill_tokens: u64 = 4096u64,
+    /// Save GDN state every this many prompt tokens; a cache match can only start here.
+    pub ckpt_interval: u64 = 64u64,
+    /// Prompt cache size; the oldest entry is evicted when full.
+    pub max_cache_entries: u64 = 64u64,
+    /// Prompts shorter than this are not cached.
+    pub min_cache_len: u64 = 128u64,
+}
+
+pub struct Slot {
+    pub state: SlotState,
+    pub req: u64,
+    pub finish: FinishReason,
+    pub prompt: Vec<u32>,
+    pub gen: Vec<u32>,
+    /// Prompt tokens already reflected in the model state: cache-skipped plus fed chunks.
+    pub prefill_pos: u64,
+    pub max_tokens: u64,
+    pub stop: u32,
+}
+
+priv fn Slot.empty() -> Slot {
+    Slot {
+        state: .Empty,
+        req: 0u64,
+        finish: .None,
+        prompt: [],
+        gen: [],
+        prefill_pos: 0u64,
+        max_tokens: 0u64,
+        stop: NO_STOP,
+    }
+}
+
+pub struct CacheEntry {
+    pub tokens: Vec<u32>,
+    /// Checkpoint positions, ascending, all <= tokens.len(). The model state is saved at each.
+    pub ckpts: Vec<u64>,
+}
+
+pub struct PrefixCache {
+    pub entries: Vec<CacheEntry>,
+    pub max_entries: u64,
+}
+
+pub fn PrefixCache.new(max_entries: u64) -> PrefixCache {
+    PrefixCache {
+        entries: [],
+        max_entries,
+    }
+}
+
+/// Checkpoint positions k*interval <= len, ascending.
+pub fn cache_checkpoints(len: u64, interval: u64) -> Vec<u64> {
+    let ck: Vec<u64> = Vec.with_capacity<u64>(len / interval + 2u64)
+    if interval < 1u64 {
+        return ck
+    }
+    let k: u64 = interval
+    while k <= len {
+        ck.push(k)
+        k += interval
+    }
+    ck
+}
+
+/// Longest shared prefix with any cached entry, cut back to the largest saved checkpoint at or
+/// below it, and always below `prompt.len()` so at least one token is prefilled. Returns
+/// (entry index or CACHE_NONE, checkpoint pos); pos 0 means no skip.
+pub fn cache_match(cache: PrefixCache, prompt: [u32]) -> (u64, u64) {
+    let best: u64 = 0u64
+    let best_e: u64 = CACHE_NONE
+    let plen: u64 = prompt.len()
+    if plen == 0u64 {
+        return (CACHE_NONE, 0u64)
+    }
+    let limit_max: u64 = plen - 1u64
+    for e in 0u64..cache.entries.len() {
+        let cached: [u32] = cache.entries[e].tokens.view_of()
+        let lim: u64 = if cached.len() < plen { cached.len() } else { plen }
+        let lcp: u64 = 0u64
+        while lcp < lim && cached[lcp] == prompt[lcp] {
+            lcp += 1u64
+        }
+        let limit: u64 = if lcp < limit_max { lcp } else { limit_max }
+        let ck: [u64] = cache.entries[e].ckpts.view_of()
+        let c: u64 = 0u64
+        for i in 0u64..ck.len() {
+            if ck[i] <= limit {
+                c = ck[i]
+            }
+        }
+        if c > best {
+            best = c
+            best_e = e
+        }
+    }
+    let re: u64 = if best > 0u64 { best_e } else { CACHE_NONE }
+    (re, best)
+}
+
+/// Cache a fully prefilled prompt; evicts the oldest entry when full.
+pub fn cache_insert(mut cache: PrefixCache, prompt: [u32], ckpt_interval: u64) {
+    if ckpt_interval < 1u64 {
+        return
+    }
+    let ck: Vec<u64> = cache_checkpoints(prompt.len(), ckpt_interval)
+    let copy: Vec<u32> = Vec.with_capacity<u32>(prompt.len())
+    for i in 0u64..prompt.len() {
+        copy.push(prompt[i])
+    }
+    if cache.max_entries > 0u64 && cache.entries.len() >= cache.max_entries {
+        let n: u64 = cache.entries.len()
+        for i in 0u64..(n - 1u64) {
+            cache.entries[i] = cache.entries[i + 1u64].clone()
+        }
+        let _ = cache.entries.pop() ?? CacheEntry { tokens: [], ckpts: [] }
+    }
+    cache.entries.push(CacheEntry { tokens: move copy, ckpts: move ck })
+}
+
+pub struct Job {
+    pub slot: u64,
+    pub req: u64,
+    pub kind: JobKind,
+    /// Prefill: first prompt token of this chunk. Decode: unused.
+    pub start: u64,
+    /// Prefill: one past the last token of this chunk. Decode: unused.
+    pub end: u64,
+    /// Decode: the token to feed, the request's last generated token.
+    pub feed: u32,
+    /// The executor's result token is recorded as generated for this job.
+    pub emit: bool,
+    /// Cache entry to restore GDN state from before this chunk (CACHE_NONE: no restore).
+    pub restore_entry: u64,
+    /// Checkpoint position to restore; valid when restore_entry != CACHE_NONE.
+    pub restore_at: u64,
+    /// Checkpoint positions in (start, end] where the executor must save state during the chunk.
+    pub save_at: Vec<u64>,
+}
+
+pub struct StepPlan {
+    pub jobs: Vec<Job>,
+    pub n_decode: u64,
+    pub n_prefill_tokens: u64,
+    /// Scheduler step counter when this plan was built.
+    pub step_no: u64,
+}
+
+pub struct Scheduler {
+    pub config: Config,
+    pub slots: Vec<Slot>,
+    pub cache: PrefixCache,
+    /// Round-robin start for prefill admission.
+    pub rr: u64,
+    pub next_req: u64,
+    pub step_no: u64,
+    /// Jobs of the plan last returned, to match results back.
+    pub last_jobs: Vec<Job>,
+    /// Requests that skipped at least one prompt token via the cache.
+    pub n_cache_hits: u64,
+}
+
+pub fn Scheduler.new(config: Config) -> Scheduler {
+    let cap: u64 = config.max_slots
+    if cap > MAX_USERS {
+        cap = MAX_USERS
+    }
+    if cap < 1u64 {
+        cap = 1u64
+    }
+    let cfg: Config = config
+    cfg.max_slots = cap
+    if cfg.chunk_solo < 1u64 {
+        cfg.chunk_solo = 1u64
+    }
+    if cfg.chunk_busy < 1u64 {
+        cfg.chunk_busy = 1u64
+    }
+    if cfg.max_prefill_tokens < 1u64 {
+        cfg.max_prefill_tokens = 1u64
+    }
+    if cfg.ckpt_interval < 1u64 {
+        cfg.ckpt_interval = 1u64
+    }
+    let slots: Vec<Slot> = Vec.with_capacity<Slot>(cap)
+    for _i in 0u64..cap {
+        slots.push(Slot.empty())
+    }
+    Scheduler {
+        config: cfg,
+        slots,
+        cache: PrefixCache.new(cfg.max_cache_entries),
+        rr: 0u64,
+        next_req: 1u64,
+        step_no: 0u64,
+        last_jobs: [],
+        n_cache_hits: 0u64,
+    }
+}
+
+/// Requests in Queued, Prefill or Decode state.
+pub fn Scheduler.count_active(sched: Scheduler) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..sched.slots.len() {
+        let st: SlotState = sched.slots[i].state
+        if st == .Queued || st == .Prefill || st == .Decode {
+            c += 1u64
+        }
+    }
+    c
+}
+
+/// Admit a request into the first free slot. Returns None when the prompt is empty or all
+/// slots are busy; the caller retries when a slot frees. Returns (slot, req_id).
+pub fn Scheduler.try_enqueue(mut sched: Scheduler, prompt: [u32], max_tokens: u64, stop: u32) -> Option<(u64, u64)> {
+    if prompt.len() == 0u64 {
+        return .None
+    }
+    let free: u64 = sched.slots.len()
+    for i in 0u64..sched.slots.len() {
+        if sched.slots[i].state == .Empty {
+            free = i
+            break
+        }
+    }
+    if free >= sched.slots.len() {
+        return .None
+    }
+    let req: u64 = sched.next_req
+    sched.next_req += 1u64
+    sched.slots[free].state = .Queued
+    sched.slots[free].req = req
+    sched.slots[free].finish = .None
+    sched.slots[free].prefill_pos = 0u64
+    sched.slots[free].max_tokens = max_tokens
+    sched.slots[free].stop = stop
+    sched.slots[free].gen = []
+    let pv: Vec<u32> = Vec.with_capacity<u32>(prompt.len())
+    for i in 0u64..prompt.len() {
+        pv.push(prompt[i])
+    }
+    sched.slots[free].prompt = move pv
+    .Some((free, req))
+}
+
+/// Cancel a live request; the slot frees for reuse after `reclaim`. Returns false when the
+/// request is not live (unknown id, already done, or already cancelled).
+pub fn Scheduler.cancel(mut sched: Scheduler, req: u64) -> bool {
+    for i in 0u64..sched.slots.len() {
+        if sched.slots[i].req == req {
+            let st: SlotState = sched.slots[i].state
+            if st == .Queued || st == .Prefill || st == .Decode {
+                sched.slots[i].state = .Cancelled
+                sched.slots[i].finish = .Cancelled
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Free a Done or Cancelled slot once the caller has read its output. Returns false for a
+/// slot that is not Empty-able (out of range, or still live).
+pub fn Scheduler.reclaim(mut sched: Scheduler, slot: u64) -> bool {
+    if slot >= sched.slots.len() {
+        return false
+    }
+    let st: SlotState = sched.slots[slot].state
+    if st != .Done && st != .Cancelled {
+        return false
+    }
+    sched.slots[slot].state = .Empty
+    sched.slots[slot].req = 0u64
+    sched.slots[slot].finish = .None
+    sched.slots[slot].prefill_pos = 0u64
+    sched.slots[slot].max_tokens = 0u64
+    sched.slots[slot].stop = NO_STOP
+    sched.slots[slot].prompt = []
+    sched.slots[slot].gen = []
+    true
+}
+
+/// Record one generated token: stop check first, then length check.
+priv fn emit_token(mut sched: Scheduler, idx: u64, tok: u32) {
+    sched.slots[idx].gen.push(tok)
+    if tok == sched.slots[idx].stop {
+        sched.slots[idx].state = .Done
+        sched.slots[idx].finish = .Stop
+    } else if sched.slots[idx].gen.len() >= sched.slots[idx].max_tokens {
+        sched.slots[idx].state = .Done
+        sched.slots[idx].finish = .Length
+    } else {
+        sched.slots[idx].state = .Decode
+    }
+}
+
+/// One scheduler tick.
+///
+/// `prev` holds the executor's result tokens for the previous plan: one u32 per job, in plan
+/// order. Results for slots that were cancelled or reused since the plan was built are ignored.
+/// Fails with .BadStep when `prev` does not match the previous plan's job count. Returns the
+/// plan for the next step: one job per decode row (always emitting) and per prefill chunk
+/// (emitting only when the chunk completes the prompt, which yields the first token).
+pub fn Scheduler.step(mut sched: Scheduler, prev: [u32]) -> StepPlan fails { SchedError } {
+    // 1. Apply the previous step's results.
+    if prev.len() != sched.last_jobs.len() {
+        fail .BadStep
+    }
+    for j in 0u64..prev.len() {
+        let idx: u64 = sched.last_jobs[j].slot
+        if idx >= sched.slots.len() {
+            continue
+        }
+        if sched.slots[idx].req != sched.last_jobs[j].req {
+            continue // cancelled or reused since the plan was built
+        }
+        let st: SlotState = sched.slots[idx].state
+        if st == .Cancelled || st == .Empty {
+            continue
+        }
+        let kind: JobKind = sched.last_jobs[j].kind
+        if kind == .Decode {
+            emit_token(mut sched, idx, prev[j])
+        } else {
+            let end: u64 = sched.last_jobs[j].end
+            let emit: bool = sched.last_jobs[j].emit
+            sched.slots[idx].prefill_pos = end
+            if emit {
+                if sched.slots[idx].max_tokens == 0u64 {
+                    sched.slots[idx].state = .Done
+                    sched.slots[idx].finish = .Length
+                } else {
+                    emit_token(mut sched, idx, prev[j])
+                }
+                if sched.slots[idx].prefill_pos >= sched.slots[idx].prompt.len()
+                    && sched.slots[idx].prompt.len() >= sched.config.min_cache_len
+                {
+                    let pv: [u32] = sched.slots[idx].prompt.view_of()
+                    cache_insert(mut sched.cache, pv, sched.config.ckpt_interval)
+                }
+            }
+        }
+    }
+
+    // 2. Decode rows: one per running request, in slot order.
+    let jobs: Vec<Job> = Vec.with_capacity<Job>(sched.slots.len() + 8u64)
+    let n_decode: u64 = 0u64
+    for i in 0u64..sched.slots.len() {
+        if sched.slots[i].state == .Decode {
+            let g: [u32] = sched.slots[i].gen.view_of()
+            let feed: u32 = g[g.len() - 1u64]
+            jobs.push(Job {
+                slot: i,
+                req: sched.slots[i].req,
+                kind: .Decode,
+                start: 0u64,
+                end: 0u64,
+                feed,
+                emit: true,
+                restore_entry: CACHE_NONE,
+                restore_at: 0u64,
+                save_at: [],
+            })
+            n_decode += 1u64
+        }
+    }
+
+    // 3. Prefill chunks: round-robin over waiting requests, bounded per step and per request.
+    let busy: bool = n_decode > 0u64
+    let chunk: u64 = if busy { sched.config.chunk_busy } else { sched.config.chunk_solo }
+    let budget: u64 = sched.config.max_prefill_tokens
+    let prefill_toks: u64 = 0u64
+    let n: u64 = sched.slots.len()
+    let served_last: u64 = n
+    for k in 0u64..n {
+        if budget == 0u64 {
+            break
+        }
+        let i: u64 = (sched.rr + k) % n
+        let st: SlotState = sched.slots[i].state
+        if st != .Queued && st != .Prefill {
+            continue
+        }
+        let total: u64 = sched.slots[i].prompt.len()
+        let pos: u64 = sched.slots[i].prefill_pos
+        if pos >= total {
+            continue
+        }
+        // First chunk: consult the prompt cache. The match is already a saved checkpoint below
+        // the shared prefix, so skipping those tokens is exact.
+        let restore_entry: u64 = CACHE_NONE
+        let restore_at: u64 = 0u64
+        if pos == 0u64 {
+            let pv: [u32] = sched.slots[i].prompt.view_of()
+            let m: (u64, u64) = cache_match(sched.cache, pv)
+            restore_entry = m.0
+            restore_at = m.1
+            if restore_at > 0u64 {
+                pos = restore_at
+                sched.n_cache_hits += 1u64
+            }
+        }
+        let rem: u64 = total - pos
+        let cap1: u64 = if chunk < rem { chunk } else { rem }
+        let take: u64 = if budget < cap1 { budget } else { cap1 }
+        if take == 0u64 {
+            continue
+        }
+        let start: u64 = pos
+        let end: u64 = pos + take
+        // Checkpoint positions in (start, end] the executor must save during this chunk.
+        let iv: u64 = sched.config.ckpt_interval
+        let save_at: Vec<u64> = Vec.with_capacity<u64>(2u64)
+        let c: u64 = (start / iv + 1u64) * iv
+        while c <= end {
+            save_at.push(c)
+            c += iv
+        }
+        sched.slots[i].state = .Prefill
+        sched.slots[i].prefill_pos = end
+        jobs.push(Job {
+            slot: i,
+            req: sched.slots[i].req,
+            kind: .Prefill,
+            start,
+            end,
+            feed: 0u32,
+            emit: end >= total,
+            restore_entry,
+            restore_at,
+            save_at,
+        })
+        budget -= take
+        prefill_toks += take
+        served_last = i
+    }
+    if served_last < n {
+        sched.rr = (served_last + 1u64) % n
+    }
+
+    // 4. Finalize.
+    sched.last_jobs = jobs.clone()
+    sched.step_no += 1u64
+    StepPlan {
+        jobs,
+        n_decode,
+        n_prefill_tokens: prefill_toks,
+        step_no: sched.step_no,
+    }
+}
