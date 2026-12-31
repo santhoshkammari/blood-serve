@@ -281,3 +281,49 @@ pub fn run(mut dev: Dev, files: blood_serve.st.Files, w: blood_serve.ple.Weights
     let t2 = std.time.wall_ns().to_u64()
     Run { total_ns: t2 - t0, lookup_ns: t1 - t0, device_ns: t2 - t1 }
 }
+
+/// One PLE step over a batch: row `r` of `tokens` belongs to sequence `seqs[r]`, whose
+/// two-token context is `sts[seq]` and whose history ring is the `HISTORY * WIDTH` floats at
+/// `ring_at + seq * ring_stride`, its next row written by `olds[seq]`. As `run`, down to the
+/// five programs per token in stream order; the host lookup moves `sts[seq]` out (and
+/// `olds[seq]` advances), the rows of different sequences touch disjoint rings, so they may
+/// interleave, but rows of one sequence must appear in token order. `sts` and `olds` carry
+/// the moved context and the advanced ring positions back out.
+pub fn run_seqs(mut dev: Dev, files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: blood_serve.ple.Table,
+    mut sts: Vec<blood_serve.ple.State>, ring_at: u64, ring_stride: u64, mut olds: Vec<u64>,
+    seqs: [u32], tokens: [u32], xat: u64) -> Run
+    needs { blood_serve.gpu.Accelerator, std.sys.Clock }
+    fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err } {
+    let n = tokens.len()
+    let t0 = std.time.wall_ns().to_u64()
+    if n == 0 { return Run { total_ns: 0, lookup_ns: 0, device_ns: 0 } }
+    let rows = Vec.filled(16, 0u64)
+    let emb = Vec.filled(n * D, 0.0f32)
+    for r in 0..n {
+        let s = seqs[r]
+        blood_serve.ple.indices(w, mut sts[s], tokens[r], mut rows)
+        blood_serve.ple.gather(files, t, rows, mut emb.slice_mut(r * D, (r + 1) * D))?
+    }
+    let t1 = std.time.wall_ns().to_u64()
+    let eat = blood_serve.gpu.Accelerator.reserve(n * D * 4)?
+    blood_serve.gpu.Accelerator.write_floats(eat, emb)?
+    for r in 0..n {
+        let s = seqs[r]
+        let embt = eat + r * D * 4
+        let xt = xat + r * WIDTH * 4
+        let ring = ring_at + s.to_u64() * ring_stride
+        blood_serve.gpu.Accelerator.start("ple_proj", (32, 1), (256, 1), [embt, dev.key, dev.value, dev.keybuf, dev.valbuf])?
+        blood_serve.gpu.Accelerator.start("ple_part", (1, 1), (32, 1), [dev.keybuf, xt, dev.nkey, dev.nquery, dev.partials])?
+        blood_serve.gpu.Accelerator.start("ple_gate", (1, 1), (32, 1), [dev.valbuf, dev.partials, dev.gated, dev.partials2])?
+        blood_serve.gpu.Accelerator.start("ple_norm", (STREAMS, 1), (1, 1), [dev.gated, dev.nconv, dev.normalized, dev.partials2])?
+        blood_serve.gpu.Accelerator.start("ple_conv", (32, 1), (256, 1), [xt, dev.gated, dev.normalized, dev.conv1d, ring, olds[s]])?
+        olds[s] = (olds[s] + 1) % HISTORY
+        sts[s].oldest = olds[s]
+    }
+    blood_serve.gpu.Accelerator.release(eat)
+    // The wait that ends the timing, as in `run`.
+    let one = Vec.filled(1, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut one, xat)?
+    let t2 = std.time.wall_ns().to_u64()
+    Run { total_ns: t2 - t0, lookup_ns: t1 - t0, device_ns: t2 - t1 }
+}
