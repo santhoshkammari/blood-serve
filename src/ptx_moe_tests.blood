@@ -51,6 +51,7 @@ priv fn gpu_matches_cpu() needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, 
             den += out_cpu[t * D + j] * out_cpu[t * D + j]
         }
         let rel = num.sqrt() / den.sqrt()
+        assert rel < 0.001 // also fails on NaN
         if rel > worst { worst = rel }
         if maxd > worst_abs { worst_abs = maxd }
     }
