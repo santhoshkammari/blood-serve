@@ -26,28 +26,6 @@ priv fn inv_d_hex() -> str { blood_serve.ptx.float(1.0f32 / D.to_f32()) }
 priv fn log2e_hex() -> str { blood_serve.ptx.float(1.4426950408889634f32) }
 priv const ONE: str = "0f3F800000"
 
-/// One BF16 word split into its two halves, as `gpu_model.bf16_pair` does.
-priv fn bf16_pair(from: str, w: u64, lo: u64, hi: u64) -> str {
-    let out = "ld.global.b32 %r$w, [$from];\n"
-    out.push("shl.b32 %r$lo, %r$w, 16;\n")
-    out.push("and.b32 %r$w, %r$w, 4294901760;\n")
-    out.push("mov.b32 %f$hi, %r$w;\n")
-    out.push("mov.b32 %f$lo, %r$lo;\n")
-    out
-}
-
-/// A counted BF16-against-F32 dot into `%f0`, as `gpu_model.bf16_dot` does.
-priv fn bf16_dot(label: str, pairs: u64, wc: u64, xc: u64, ctr: u64) -> str {
-    let body = bf16_pair("%d$wc", 40, 41, 42)
-    body.push("ld.global.f32 %f43, [%d$xc];\nld.global.f32 %f44, [%d$xc+4];\n")
-    body.push("fma.rn.f32 %f0, %f41, %f43, %f0;\nfma.rn.f32 %f0, %f42, %f44, %f0;\n")
-    body.push("add.u64 %d$wc, %d$wc, 4;\nadd.u64 %d$xc, %d$xc, 8;\n")
-    body.push("add.u32 %r$ctr, %r$ctr, 1;\nsetp.ne.u32 %p2, %r$ctr, $pairs;\n@%p2 bra $label;\n")
-    let out = "mov.f32 %f0, 0f00000000;\nmov.u32 %r$ctr, 0;\n$label:\n"
-    out.push(body)
-    out
-}
-
 /// `sigmoid(%f<a>` in `%f<b>`: `1 / (1 + exp(-a))`, as `gpu_model.sigmoid` does.
 priv fn sigmoid(a: u64, b: u64) -> str {
     "neg.f32 %f$b, %f$a;\nmul.f32 %f$b, %f$b, ${log2e_hex()};\nex2.approx.f32 %f$b, %f$b;\nadd.f32 %f$b, %f$b, $ONE;\nmov.f32 %f36, $ONE;\ndiv.rn.f32 %f$b, %f36, %f$b;\n"
@@ -114,34 +92,6 @@ priv fn apply_program() -> str {
     blood_serve.ptx.kernel("gh_apply", 5, body)
 }
 
-/// The head mixer's down side: one thread per (token, rank row of the 256), `%d0` U, `%d1` down
-/// rows `[256, 8192]` BF16, `%d2` sbuf out, `%r3` tokens. `silu(dot / 4)`, as `q4moe.mix` does
-/// for a head mixer, which has no injection rows and no injection logits.
-priv fn down_program() -> str {
-    let body = blood_serve.ptx.place("${RANK}", "%r3")
-    body.push("mov.u64 %d30, %d1;\nmul.wide.u32 %d31, %r20, 16384;\nadd.u64 %d30, %d30, %d31;\n")
-    body.push("mul.wide.u32 %d32, %r21, 32768;\nadd.u64 %d32, %d32, %d0;\n")
-    body.push(bf16_dot("ghd_l", WIDE / 2, 30, 32, 35))
-    body.push("mul.rn.f32 %f0, %f0, ${quarter_hex()};\n")
-    body.push("neg.f32 %f30, %f0;\nmul.f32 %f30, %f30, ${log2e_hex()};\nex2.approx.f32 %f30, %f30;\nadd.f32 %f30, %f30, $ONE;\n")
-    body.push("div.rn.f32 %f0, %f0, %f30;\n")
-    body.push("mul.wide.u32 %d31, %r21, 1024;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d31, %d31, %d33;\nadd.u64 %d31, %d31, %d2;\n")
-    body.push("st.global.f32 [%d31], %f0;\n")
-    blood_serve.ptx.kernel("gh_down", 4, body)
-}
-
-/// The head mixer's up side: one thread per (token, gate channel), `%d0` sbuf, `%d1` up rows
-/// `[8192, 256]` BF16, `%d2` gate out, `%r3` tokens. As `gpu_model.up_program`.
-priv fn up_program() -> str {
-    let body = blood_serve.ptx.place("${WIDE}", "%r3")
-    body.push("mul.wide.u32 %d30, %r20, 512;\nadd.u64 %d30, %d30, %d1;\n")
-    body.push("mul.wide.u32 %d31, %r21, 1024;\nadd.u64 %d31, %d31, %d0;\n")
-    body.push(bf16_dot("ghu_l", RANK / 2, 30, 31, 35))
-    body.push("mul.wide.u32 %d32, %r21, 32768;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d32, %d32, %d33;\nadd.u64 %d32, %d32, %d2;\n")
-    body.push("st.global.f32 [%d32], %f0;\n")
-    blood_serve.ptx.kernel("gh_up", 4, body)
-}
-
 /// The head mixer's mean over streams: one thread per (token, channel), `%d0` U, `%d1` gate,
 /// `%d2` h out, `%r3` tokens. `h = sum_k U[k] * sigmoid(gate[k]) / 4`, as `q4moe.mix`.
 priv fn out_program() -> str {
@@ -157,18 +107,6 @@ priv fn out_program() -> str {
     body.push("mul.wide.u32 %d33, %r21, 8192;\nmul.wide.u32 %d34, %r20, 4;\nadd.u64 %d33, %d33, %d34;\nadd.u64 %d33, %d33, %d2;\n")
     body.push("st.global.f32 [%d33], %f30;\n")
     blood_serve.ptx.kernel("gh_out", 4, body)
-}
-
-/// `lm_head`: one thread per (token, vocab row), `%d0` h, `%d1` lm rows `[248320, 2048]` BF16,
-/// `%d2` logits out, `%r3` tokens. `logits = dot(h, lm row)`, as `mats.BF16.rows` does on the CPU.
-priv fn logits_program() -> str {
-    let body = blood_serve.ptx.place("${VOCAB}", "%r3")
-    body.push("mul.wide.u32 %d30, %r20, 4096;\nadd.u64 %d30, %d30, %d1;\n")
-    body.push("mul.wide.u32 %d31, %r21, 8192;\nadd.u64 %d31, %d31, %d0;\n")
-    body.push(bf16_dot("ghl_l", D / 2, 30, 31, 35))
-    body.push("mul.wide.u32 %d32, %r21, 993280;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d32, %d32, %d33;\nadd.u64 %d32, %d32, %d2;\n")
-    body.push("st.global.f32 [%d32], %f0;\n")
-    blood_serve.ptx.kernel("gh_logits", 4, body)
 }
 
 /// The largest logit, first part: one thread per (token, 970-value slice of the 248320 logits),
@@ -219,10 +157,10 @@ pub fn programs() -> str {
     out.push(gather_program())
     out.push(part_program())
     out.push(apply_program())
-    out.push(down_program())
-    out.push(up_program())
+    out.push(blood_serve.ptx_split.programs("gh_down", WIDE, true))
+    out.push(blood_serve.ptx_split.programs("gh_up", RANK, false))
     out.push(out_program())
-    out.push(logits_program())
+    out.push(blood_serve.ptx_split.programs("gh_logits", D, false))
     out.push(max1_program())
     out.push(max2_program())
     out
@@ -339,10 +277,10 @@ pub fn head(hd: Head, n: u64) needs { blood_serve.gpu.Accelerator } fails { bloo
     let nn = n
     blood_serve.gpu.Accelerator.start("gh_part", (1, nn), (256, 1), [hd.x, hd.partials, nn])?
     blood_serve.gpu.Accelerator.start("gh_apply", (1, nn), (256, 1), [hd.x, hd.norm, hd.partials, hd.U, nn])?
-    blood_serve.gpu.Accelerator.start("gh_down", (1, nn), (256, 1), [hd.U, hd.down, hd.sbuf, nn])?
-    blood_serve.gpu.Accelerator.start("gh_up", (32, nn), (256, 1), [hd.sbuf, hd.up, hd.gate, nn])?
+    blood_serve.ptx_split.start("gh_down", hd.U, WIDE * 4, hd.down, RANK, nn, blood_serve.ptx_split.to(hd.sbuf, RANK * 4))?
+    blood_serve.ptx_split.start("gh_up", hd.sbuf, RANK * 4, hd.up, WIDE, nn, blood_serve.ptx_split.to(hd.gate, WIDE * 4))?
     blood_serve.gpu.Accelerator.start("gh_out", (8, nn), (256, 1), [hd.U, hd.gate, hd.h, nn])?
-    blood_serve.gpu.Accelerator.start("gh_logits", (970, nn), (256, 1), [hd.h, hd.lm, hd.logits, nn])?
+    blood_serve.ptx_split.start("gh_logits", hd.h, D * 4, hd.lm, VOCAB, nn, blood_serve.ptx_split.to(hd.logits, VOCAB * 4))?
     blood_serve.gpu.Accelerator.start("gh_max1", (1, nn), (256, 1), [hd.logits, hd.maxp, nn])?
     blood_serve.gpu.Accelerator.start("gh_max2", (1, nn), (256, 1), [hd.maxp, hd.ids, nn])?
 }

@@ -16,34 +16,13 @@ priv const STREAMS: u64 = 4
 priv const WIDE: u64 = 8192
 priv const RANK: u64 = 256
 priv const DOWN_ROWS: u64 = RANK + STREAMS // 256 rank rows then 4 injection rows
+priv const DOWN_ROOM: u64 = RANK + 8 // rows are read eight at a time
 
 priv fn eps_hex() -> str { blood_serve.ptx.float(1.0e-6f32) }
 priv fn quarter_hex() -> str { blood_serve.ptx.float(0.25f32) }
 priv fn inv_d_hex() -> str { blood_serve.ptx.float(1.0f32 / D.to_f32()) }
 priv fn log2e_hex() -> str { blood_serve.ptx.float(1.4426950408889634f32) }
 priv const ONE: str = "0f3F800000"
-
-/// One BF16 word split into its two halves, as `blood_serve.ptxgdn.bf16_pair` does.
-priv fn bf16_pair(from: str, w: u64, lo: u64, hi: u64) -> str {
-    let out = "ld.global.b32 %r$w, [$from];\n"
-    out.push("shl.b32 %r$lo, %r$w, 16;\n")
-    out.push("and.b32 %r$w, %r$w, 4294901760;\n")
-    out.push("mov.b32 %f$hi, %r$w;\n")
-    out.push("mov.b32 %f$lo, %r$lo;\n")
-    out
-}
-
-/// A counted BF16-against-F32 dot into `%f0`, as `blood_serve.ptxgdn.bf16_dot` does.
-priv fn bf16_dot(label: str, pairs: u64, wc: u64, xc: u64, ctr: u64) -> str {
-    let body = bf16_pair("%d$wc", 40, 41, 42)
-    body.push("ld.global.f32 %f43, [%d$xc];\nld.global.f32 %f44, [%d$xc+4];\n")
-    body.push("fma.rn.f32 %f0, %f41, %f43, %f0;\nfma.rn.f32 %f0, %f42, %f44, %f0;\n")
-    body.push("add.u64 %d$wc, %d$wc, 4;\nadd.u64 %d$xc, %d$xc, 8;\n")
-    body.push("add.u32 %r$ctr, %r$ctr, 1;\nsetp.ne.u32 %p2, %r$ctr, $pairs;\n@%p2 bra $label;\n")
-    let out = "mov.f32 %f0, 0f00000000;\nmov.u32 %r$ctr, 0;\n$label:\n"
-    out.push(body)
-    out
-}
 
 /// `sigmoid(%f<a>` in `%f<b>`: `1 / (1 + exp(-a))`.
 priv fn sigmoid(a: u64, b: u64) -> str {
@@ -94,42 +73,6 @@ priv fn apply_program() -> str {
     blood_serve.ptx.kernel("gmp_apply", 5, body)
 }
 
-/// The mixer's down side: one thread per (token, row of the 260 concatenated rows), `%d0` U,
-/// `%d1` down rows `[256, 8192]` BF16, `%d2` inject rows `[4, 8192]` BF16, `%d3` sbuf out,
-/// `%d4` logits out, `%r5` tokens. Rows 0..255 give `silu(dot / 4)`, rows 256..259 give
-/// `dot / 4` as the injection logits, as `q4moe.mix` does.
-priv fn down_program() -> str {
-    let body = blood_serve.ptx.place("${DOWN_ROWS}", "%r5")
-    body.push("mov.u64 %d30, %d1;\nmov.u32 %r26, %r20;\n")
-    body.push("setp.ge.u32 %p2, %r20, 256;\n@%p2 mov.u64 %d30, %d2;\n@%p2 sub.u32 %r26, %r20, 256;\n")
-    body.push("mul.wide.u32 %d31, %r26, 16384;\nadd.u64 %d30, %d30, %d31;\n")
-    body.push("mul.wide.u32 %d32, %r21, 32768;\nadd.u64 %d32, %d32, %d0;\n") // U row for the token
-    body.push(bf16_dot("gmd_l", WIDE / 2, 30, 32, 35))
-    body.push("setp.ge.u32 %p2, %r20, 256;\n@%p2 bra gmd_logit;\n")
-    body.push("mul.rn.f32 %f0, %f0, ${quarter_hex()};\n") // silu(dot / 4)
-    body.push("neg.f32 %f30, %f0;\nmul.f32 %f30, %f30, ${log2e_hex()};\nex2.approx.f32 %f30, %f30;\nadd.f32 %f30, %f30, $ONE;\n")
-    body.push("div.rn.f32 %f0, %f0, %f30;\n")
-    body.push("mul.wide.u32 %d31, %r21, 1024;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d31, %d31, %d33;\nadd.u64 %d31, %d31, %d3;\n")
-    body.push("st.global.f32 [%d31], %f0;\nret;\n")
-    body.push("gmd_logit:\n")
-    body.push("sub.u32 %r26, %r20, 256;\nmul.rn.f32 %f0, %f0, ${quarter_hex()};\n")
-    body.push("mul.wide.u32 %d31, %r21, 16;\nmul.wide.u32 %d33, %r26, 4;\nadd.u64 %d31, %d31, %d33;\nadd.u64 %d31, %d31, %d4;\n")
-    body.push("st.global.f32 [%d31], %f0;\n")
-    blood_serve.ptx.kernel("gmd_down", 6, body)
-}
-
-/// The mixer's up side: one thread per (token, gate channel), `%d0` sbuf, `%d1` up rows
-/// `[8192, 256]` BF16, `%d2` gate out, `%r3` tokens.
-priv fn up_program() -> str {
-    let body = blood_serve.ptx.place("${WIDE}", "%r3")
-    body.push("mul.wide.u32 %d30, %r20, 512;\nadd.u64 %d30, %d30, %d1;\n")
-    body.push("mul.wide.u32 %d31, %r21, 1024;\nadd.u64 %d31, %d31, %d0;\n")
-    body.push(bf16_dot("gmu_l", RANK / 2, 30, 31, 35))
-    body.push("mul.wide.u32 %d32, %r21, 32768;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d32, %d32, %d33;\nadd.u64 %d32, %d32, %d2;\n")
-    body.push("st.global.f32 [%d32], %f0;\n")
-    blood_serve.ptx.kernel("gmu_up", 4, body)
-}
-
 /// The mixer's mean over streams: one thread per (token, channel), `%d0` U, `%d1` gate,
 /// `%d2` mixed out, `%r3` tokens. `mixed = sum_k U[k] * sigmoid(gate[k]) / 4`, as `q4moe.mix`.
 priv fn out_program() -> str {
@@ -176,8 +119,8 @@ pub fn programs() -> str fails { blood_serve.gpu.GpuError } {
     out.push(blood_serve.ptxple.program()[blood_serve.ptx.HEAD.len()..])
     out.push(part_program())
     out.push(apply_program())
-    out.push(down_program())
-    out.push(up_program())
+    out.push(blood_serve.ptx_split.programs("gmd_down", WIDE, true))
+    out.push(blood_serve.ptx_split.programs("gmu_up", RANK, false))
     out.push(out_program())
     out.push(inject_program())
     out
@@ -214,11 +157,10 @@ priv fn take(mut allocs: Vec<u64>, bytes: u64) -> u64 needs { blood_serve.gpu.Ac
     at
 }
 
-/// One hyper-connection mixer's device weights: the two down tensors (rank rows, then the four
-/// injection rows) as separate reservations, the up rows and the gain norm.
+/// One hyper-connection mixer's device weights: the down rows (the rank rows, then the
+/// four injection rows right behind them), the up rows and the gain norm.
 pub struct MixerDev {
-    pub down_a: u64,
-    pub down_b: u64,
+    pub down: u64,
     pub up: u64,
     pub norm: u64,
 }
@@ -343,23 +285,21 @@ pub fn load_opt(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64,
     let moe = blood_serve.ptx_moe.upload(experts)?
     let bufs = blood_serve.ptx_moe.buffers(nmax, nmax * blood_serve.ptx_moe.TOP)?
     let attn_mix = MixerDev {
-        down_a: take(mut allocs, RANK * WIDE * 2)?,
-        down_b: take(mut allocs, STREAMS * WIDE * 2)?,
+        down: take(mut allocs, DOWN_ROOM * WIDE * 2)?,
         up: take(mut allocs, WIDE * RANK * 2)?,
         norm: take(mut allocs, WIDE * 4)?,
     }
     let ffn_mix = MixerDev {
-        down_a: take(mut allocs, RANK * WIDE * 2)?,
-        down_b: take(mut allocs, STREAMS * WIDE * 2)?,
+        down: take(mut allocs, DOWN_ROOM * WIDE * 2)?,
         up: take(mut allocs, WIDE * RANK * 2)?,
         norm: take(mut allocs, WIDE * 4)?,
     }
-    blood_serve.gpu.Accelerator.write(attn_mix.down_a, raw(files, "$lp.input_mix_weight_down.weight")?)?
-    blood_serve.gpu.Accelerator.write(attn_mix.down_b, raw(files, "$lp.block_inject_weight.weight")?)?
+    blood_serve.gpu.Accelerator.write(attn_mix.down, raw(files, "$lp.input_mix_weight_down.weight")?)?
+    blood_serve.gpu.Accelerator.write(attn_mix.down + RANK * WIDE * 2, raw(files, "$lp.block_inject_weight.weight")?)?
     blood_serve.gpu.Accelerator.write(attn_mix.up, raw(files, "$lp.input_mix_weight_up.weight")?)?
     blood_serve.gpu.Accelerator.write_floats(attn_mix.norm, gain(files, "$lp.hc_norm.weight", WIDE)?)?
-    blood_serve.gpu.Accelerator.write(ffn_mix.down_a, raw(files, "$mp.input_mix_weight_down.weight")?)?
-    blood_serve.gpu.Accelerator.write(ffn_mix.down_b, raw(files, "$mp.block_inject_weight.weight")?)?
+    blood_serve.gpu.Accelerator.write(ffn_mix.down, raw(files, "$mp.input_mix_weight_down.weight")?)?
+    blood_serve.gpu.Accelerator.write(ffn_mix.down + RANK * WIDE * 2, raw(files, "$mp.block_inject_weight.weight")?)?
     blood_serve.gpu.Accelerator.write(ffn_mix.up, raw(files, "$mp.input_mix_weight_up.weight")?)?
     blood_serve.gpu.Accelerator.write_floats(ffn_mix.norm, gain(files, "$mp.hc_norm.weight", WIDE)?)?
     let l = Layer {
@@ -411,6 +351,21 @@ pub struct Run {
     pub parts: Vec<(str, u64)>,
 }
 
+/// The mixer's down side: U against the 260 down rows. The rank rows give `silu(dot / 4)` in
+/// `sbuf`, the four injection rows `dot / 4` in `logits`, as `q4moe.mix` does.
+pub fn mix_down(l: Layer, w: MixerDev, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let o = blood_serve.ptx_split.to(l.sbuf, RANK * 4)
+    o.split = RANK
+    o.out2 = l.logits
+    o.out2_stride = STREAMS * 4
+    blood_serve.ptx_split.start("gmd_down", l.U, WIDE * 4, w.down, DOWN_ROWS, n, o)?
+}
+
+/// The mixer's up side: `sbuf` against the 8192 up rows, giving the gate.
+pub fn mix_up(l: Layer, w: MixerDev, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.ptx_split.start("gmu_up", l.sbuf, RANK * 4, w.up, WIDE, n, blood_serve.ptx_split.to(l.gate, WIDE * 4))?
+}
+
 /// One hyper-connection mixer: the five programs from `x` to `mixed` and `logits`, each timed
 /// into `parts`. The two mixers of a layer differ only in their weights.
 priv fn mix(l: Layer, w: MixerDev, n: u64, mut parts: Vec<(str, u64)>)
@@ -424,11 +379,11 @@ priv fn mix(l: Layer, w: MixerDev, n: u64, mut parts: Vec<(str, u64)>)
     wait_one(l.x)?
     let t2 = std.time.wall_ns().to_u64()
     parts.push(("gmp_apply", t2 - t1))
-    blood_serve.gpu.Accelerator.start("gmd_down", (2, n), (256, 1), [l.U, w.down_a, w.down_b, l.sbuf, l.logits, n])?
+    mix_down(l, w, n)?
     wait_one(l.x)?
     let t3 = std.time.wall_ns().to_u64()
     parts.push(("gmd_down", t3 - t2))
-    blood_serve.gpu.Accelerator.start("gmu_up", (32, n), (256, 1), [l.sbuf, w.up, l.gate, n])?
+    mix_up(l, w, n)?
     wait_one(l.x)?
     let t4 = std.time.wall_ns().to_u64()
     parts.push(("gmu_up", t4 - t3))
@@ -443,8 +398,8 @@ priv fn mix(l: Layer, w: MixerDev, n: u64, mut parts: Vec<(str, u64)>)
 priv fn mix_go(l: Layer, w: MixerDev, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     blood_serve.gpu.Accelerator.start("gmp_part", (1, n), (256, 1), [l.x, l.partials, n])?
     blood_serve.gpu.Accelerator.start("gmp_apply", (1, n), (256, 1), [l.x, w.norm, l.partials, l.U, n])?
-    blood_serve.gpu.Accelerator.start("gmd_down", (2, n), (256, 1), [l.U, w.down_a, w.down_b, l.sbuf, l.logits, n])?
-    blood_serve.gpu.Accelerator.start("gmu_up", (32, n), (256, 1), [l.sbuf, w.up, l.gate, n])?
+    mix_down(l, w, n)?
+    mix_up(l, w, n)?
     blood_serve.gpu.Accelerator.start("gmo_out", (8, n), (256, 1), [l.U, l.gate, l.mixed, n])?
 }
 

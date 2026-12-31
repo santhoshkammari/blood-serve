@@ -489,7 +489,8 @@ fn gate_program() -> str {
 
 /// Every program of the attention block, as one PTX text.
 pub fn program() -> str {
-    "${dot_program()}${post_program()}${pool_program()}${iscore_program()}${sel_program()}${scores_program()}${out_program()}${keepf_program()}${gate_program()}"
+    let products = "${blood_serve.ptx_split.programs("attn_in", EMBED, false)}${blood_serve.ptx_split.programs("attn_back", HEADS * HEAD, false)}"
+    "$products${dot_program()}${post_program()}${pool_program()}${iscore_program()}${sel_program()}${scores_program()}${out_program()}${keepf_program()}${gate_program()}"
 }
 
 /// The rope table: 64 floats a position, pair `j` at `[pos * 64 + j * 2]` and `+ 1`, the cos and
@@ -601,6 +602,50 @@ pub fn scratch_free(s: Scratch) needs { blood_serve.gpu.Accelerator } {
     for a in [s.qfull, s.ktmp, s.iqraw, s.qn, s.iqbuf, s.att, s.probs, s.pmax, s.iscore, s.selbuf, s.kept, s.counts] { blood_serve.gpu.Accelerator.release(a) }
 }
 
+fn product(name: str, x: u64, x_stride: u64, w: u64, rows: u64, n: u64, o: blood_serve.ptx_split.To)
+    needs { blood_serve.gpu.Accelerator } fails { Error } {
+    blood_serve.ptx_split.start(name, x, x_stride, w, rows, n, o) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+}
+
+/// The block's six matrix products, one function each so that a test can time them. `project_v` and
+/// `project_raw` write the caches, at `len + t` or, with `mode` 1, at the token's own slot and position.
+pub fn project_q(w: Weights, s: Scratch, x: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
+    product("attn_in", x, EMBED * 4, w.q, QROWS, n, blood_serve.ptx_split.to(s.qfull, QROWS * 4))?
+}
+
+pub fn project_k(w: Weights, s: Scratch, x: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
+    product("attn_in", x, EMBED * 4, w.k, KROWS, n, blood_serve.ptx_split.to(s.ktmp, KROWS * 4))?
+}
+
+pub fn project_v(w: Weights, v_at: u64, slot_stride: u64, seqs: u64, poss: u64, len: u64, x: u64, n: u64, mode: u64)
+    needs { blood_serve.gpu.Accelerator } fails { Error } {
+    product("attn_in", x, EMBED * 4, w.v, KROWS, n, cached(v_at, KROWS * 4, slot_stride, seqs, poss, len, mode))?
+}
+
+pub fn project_iq(w: Weights, s: Scratch, x: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
+    product("attn_in", x, EMBED * 4, w.iqk, IDX_HEADS * IDX_HEAD, n, blood_serve.ptx_split.to(s.iqraw, IQKROWS * 4))?
+}
+
+pub fn project_raw(w: Weights, raw_at: u64, slot_stride: u64, seqs: u64, poss: u64, len: u64, x: u64, n: u64, mode: u64)
+    needs { blood_serve.gpu.Accelerator } fails { Error } {
+    let rows = w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2
+    product("attn_in", x, EMBED * 4, rows, IDX_HEAD, n, cached(raw_at, IDX_HEAD * 4, slot_stride, seqs, poss, len, mode))?
+}
+
+pub fn project_o(w: Weights, s: Scratch, out: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
+    product("attn_back", s.att, HEADS * HEAD * 4, w.o, EMBED, n, blood_serve.ptx_split.to(out, EMBED * 4))?
+}
+
+fn cached(at: u64, stride: u64, slot_stride: u64, seqs: u64, poss: u64, len: u64, mode: u64) -> blood_serve.ptx_split.To {
+    let o = blood_serve.ptx_split.to(at, stride)
+    o.off = len
+    o.seqs = seqs
+    o.poss = poss
+    o.slot_stride = slot_stride
+    o.mode = mode
+    o
+}
+
 /// Starts every program of the attention block over the scratch `s`, one pass of `tokens` rows
 /// at `x_at` writing `tokens * EMBED` floats to `out_at`. The keys, values and indexer rows
 /// live at `k_at`, `v_at`, `raw_at`, `pooled_at`. One sequence's own cache passes its
@@ -612,11 +657,11 @@ pub fn scratch_free(s: Scratch) needs { blood_serve.gpu.Accelerator } {
 pub fn launch(w: Weights, rope: u64, s: Scratch, k_at: u64, v_at: u64, raw_at: u64, pooled_at: u64,
     slot_stride: u64, slots: u64, seqs_at: u64, poss_at: u64, len: u64, maxp: u64,
     x_at: u64, out_at: u64, tokens: u64, mode: u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
-    go("attn_dot", tokens * QROWS, [x_at, w.q, s.qfull, tokens * QROWS, tokens, EMBED, EMBED, QROWS, 0, 0, 0, 0, 0])?
-    go("attn_dot", tokens * KROWS, [x_at, w.k, s.ktmp, tokens * KROWS, tokens, EMBED, EMBED, KROWS, 0, 0, 0, 0, 0])?
-    go("attn_dot", tokens * KROWS, [x_at, w.v, v_at, tokens * KROWS, tokens, EMBED, EMBED, KROWS, len, seqs_at, poss_at, slot_stride, mode])?
-    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [x_at, w.iqk, s.iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED, IQKROWS, 0, 0, 0, 0, 0])?
-    go("attn_dot", tokens * IDX_HEAD, [x_at, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, raw_at, tokens * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEAD, len, seqs_at, poss_at, slot_stride, mode])?
+    project_q(w, s, x_at, tokens)?
+    project_k(w, s, x_at, tokens)?
+    project_v(w, v_at, slot_stride, seqs_at, poss_at, len, x_at, tokens, mode)?
+    project_iq(w, s, x_at, tokens)?
+    project_raw(w, raw_at, slot_stride, seqs_at, poss_at, len, x_at, tokens, mode)?
     go("attn_post", tokens * 22, [s.qfull, s.ktmp, s.iqraw, s.qn, s.iqbuf, k_at, w.q_norm, w.k_norm, w.iq_norm, rope, len, tokens * 22, seqs_at, poss_at, slot_stride, mode])?
     go("attn_pool", tokens, [raw_at, pooled_at, w.ik_norm, rope, len, tokens, seqs_at, poss_at, slot_stride, slot_stride, mode])?
     go("attn_iscore", tokens * maxp, [s.iqbuf, pooled_at, s.iscore, maxp, tokens, len, seqs_at, poss_at, slot_stride, mode])?
@@ -624,7 +669,7 @@ pub fn launch(w: Weights, rope: u64, s: Scratch, k_at: u64, v_at: u64, raw_at: u
     go("attn_scores", tokens * HEADS, [s.qn, k_at, s.probs, s.pmax, len, tokens * HEADS, slots, seqs_at, poss_at, slot_stride, mode, s.kept, s.counts])?
     go("attn_out", tokens * HEADS * 4, [s.probs, s.pmax, v_at, s.att, len, tokens * HEADS * 4, slots, seqs_at, poss_at, slot_stride, mode, s.kept, s.counts])?
     go("attn_gate", tokens * HEADS * HEAD, [s.att, s.qfull, tokens * HEADS * HEAD])?
-    go("attn_dot", tokens * EMBED, [s.att, w.o, out_at, tokens * EMBED, tokens, HEADS * HEAD, HEADS * HEAD, EMBED, 0, 0, 0, 0, 0])?
+    project_o(w, s, out_at, tokens)?
 }
 
 /// One attention block over `tokens` rows of `x` starting at cache length `len`: the keys and

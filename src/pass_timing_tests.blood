@@ -31,6 +31,21 @@ priv fn mark_launch(timer: blood_serve.cuda.Timer, ev_a: u64, ev_b: u64, name: s
     tv[1] = (t1 - t0) + (t3 - t2)
 }
 
+/// The two halves of `mark_launch`, for a program that its block starts itself.
+priv fn mark_before(timer: blood_serve.cuda.Timer, ev: u64, mut tv: [u64]) needs { std.sys.Clock, blood_serve.cuda.Driver } fails { blood_serve.gpu.GpuError } {
+    let t0 = std.time.wall_ns().to_u64()
+    blood_serve.cuda.timer_mark(timer, ev)?
+    tv[0] = std.time.wall_ns().to_u64()
+    tv[1] = tv[0] - t0
+}
+
+priv fn mark_after(timer: blood_serve.cuda.Timer, ev: u64, mut tv: [u64]) needs { std.sys.Clock, blood_serve.cuda.Driver } fails { blood_serve.gpu.GpuError } {
+    let t0 = std.time.wall_ns().to_u64()
+    blood_serve.cuda.timer_mark(timer, ev)?
+    tv[0] = t0 - tv[0]
+    tv[1] += std.time.wall_ns().to_u64() - t0
+}
+
 /// The GDN's six program names, the attention block's thirteen, and the mixers' and MoE's,
 /// in launch order, for the report.
 /// The model's fixed sizes the launches below need, as `ptxgdn`'s private ones.
@@ -84,11 +99,15 @@ priv fn run_marked(l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mode
     hp[ei] = tv[0]
     mp[ei] = tv[1]
     ei += 1
-    mark_launch(timer, evs[ei], evs[ei + 1], "gmd_down", (2, n), (256, 1), [l.U, l.attn_mix.down_a, l.attn_mix.down_b, l.sbuf, l.logits, n], mut tv)?
+    mark_before(timer, evs[ei], mut tv)?
+    mix_down(l, l.attn_mix, n)?
+    mark_after(timer, evs[ei + 1], mut tv)?
     hp[ei] = tv[0]
     mp[ei] = tv[1]
     ei += 1
-    mark_launch(timer, evs[ei], evs[ei + 1], "gmu_up", (32, n), (256, 1), [l.sbuf, l.attn_mix.up, l.gate, n], mut tv)?
+    mark_before(timer, evs[ei], mut tv)?
+    mix_up(l, l.attn_mix, n)?
+    mark_after(timer, evs[ei + 1], mut tv)?
     hp[ei] = tv[0]
     mp[ei] = tv[1]
     ei += 1
@@ -98,7 +117,9 @@ priv fn run_marked(l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mode
     ei += 1
     // The branch: the GDN's six programs on a recurrent layer.
     if l.gdn is .Some(d) {
-        mark_launch(timer, evs[ei], evs[ei + 1], "gdn_proj", ((GDN_NOUT + 255) / 256, n), (256, 1), [l.mixed, d.wqkv, d.wz, d.wbeta, d.walpha, d.qkvz, d.ba, n], mut tv)?
+        mark_before(timer, evs[ei], mut tv)?
+        blood_serve.ptxgdn.project(d, l.mixed, n)?
+        mark_after(timer, evs[ei + 1], mut tv)?
         hp[ei] = tv[0]
         mp[ei] = tv[1]
         ei += 1
@@ -118,7 +139,9 @@ priv fn run_marked(l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mode
         hp[ei] = tv[0]
         mp[ei] = tv[1]
         ei += 1
-        mark_launch(timer, evs[ei], evs[ei + 1], "gdn_out", (GDN_EMBED / 256, n), (256, 1), [d.gated, d.wout, l.branch, n], mut tv)?
+        mark_before(timer, evs[ei], mut tv)?
+        blood_serve.ptxgdn.project_out(d, l.branch, n)?
+        mark_after(timer, evs[ei + 1], mut tv)?
         hp[ei] = tv[0]
         mp[ei] = tv[1]
         ei += 1
@@ -137,23 +160,33 @@ priv fn run_marked(l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mode
                 let A_POOL = blood_serve.ptx_attn.POOL
                 let maxp = (len + n + A_POOL - 1) / A_POOL
                 let slots = cch.slots
-                mark_launch(timer, evs[ei], evs[ei + 1], "attn_dot", ((n * A_QROWS + 255) / 256, 1), (256, 1), [l.mixed, w.q, s.qfull, n * A_QROWS, n, A_EMBED, A_EMBED, A_QROWS, 0, 0, 0, 0, 0], mut tv)?
+                mark_before(timer, evs[ei], mut tv)?
+                blood_serve.ptx_attn.project_q(w, s, l.mixed, n) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+                mark_after(timer, evs[ei + 1], mut tv)?
                 hp[ei] = tv[0]
                 mp[ei] = tv[1]
                 ei += 1
-                mark_launch(timer, evs[ei], evs[ei + 1], "attn_dot", ((n * A_KROWS + 255) / 256, 1), (256, 1), [l.mixed, w.k, s.ktmp, n * A_KROWS, n, A_EMBED, A_EMBED, A_KROWS, 0, 0, 0, 0, 0], mut tv)?
+                mark_before(timer, evs[ei], mut tv)?
+                blood_serve.ptx_attn.project_k(w, s, l.mixed, n) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+                mark_after(timer, evs[ei + 1], mut tv)?
                 hp[ei] = tv[0]
                 mp[ei] = tv[1]
                 ei += 1
-                mark_launch(timer, evs[ei], evs[ei + 1], "attn_dot", ((n * A_KROWS + 255) / 256, 1), (256, 1), [l.mixed, w.v, cch.v, n * A_KROWS, n, A_EMBED, A_EMBED, A_KROWS, len, 0, 0, 0, 0], mut tv)?
+                mark_before(timer, evs[ei], mut tv)?
+                blood_serve.ptx_attn.project_v(w, cch.v, 0, 0, 0, len, l.mixed, n, 0) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+                mark_after(timer, evs[ei + 1], mut tv)?
                 hp[ei] = tv[0]
                 mp[ei] = tv[1]
                 ei += 1
-                mark_launch(timer, evs[ei], evs[ei + 1], "attn_dot", ((n * A_IQKROWS + 255) / 256, 1), (256, 1), [l.mixed, w.iqk, s.iqraw, n * A_IQKROWS, n, A_EMBED, A_EMBED, A_IQKROWS, 0, 0, 0, 0, 0], mut tv)?
+                mark_before(timer, evs[ei], mut tv)?
+                blood_serve.ptx_attn.project_iq(w, s, l.mixed, n) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+                mark_after(timer, evs[ei + 1], mut tv)?
                 hp[ei] = tv[0]
                 mp[ei] = tv[1]
                 ei += 1
-                mark_launch(timer, evs[ei], evs[ei + 1], "attn_dot", ((n * A_IDX_HEAD + 255) / 256, 1), (256, 1), [l.mixed, w.iqk + A_IDX_HEADS * A_IDX_HEAD * A_EMBED * 2, cch.raw, n * A_IDX_HEAD, n, A_EMBED, A_EMBED, A_IDX_HEAD, len, 0, 0, 0, 0], mut tv)?
+                mark_before(timer, evs[ei], mut tv)?
+                blood_serve.ptx_attn.project_raw(w, cch.raw, 0, 0, 0, len, l.mixed, n, 0) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+                mark_after(timer, evs[ei + 1], mut tv)?
                 hp[ei] = tv[0]
                 mp[ei] = tv[1]
                 ei += 1
@@ -185,7 +218,9 @@ priv fn run_marked(l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mode
                 hp[ei] = tv[0]
                 mp[ei] = tv[1]
                 ei += 1
-                mark_launch(timer, evs[ei], evs[ei + 1], "attn_dot", ((n * A_EMBED + 255) / 256, 1), (256, 1), [s.att, w.o, l.branch, n * A_EMBED, n, A_HEADS * A_HEAD, A_HEADS * A_HEAD, A_EMBED, 0, 0, 0, 0, 0], mut tv)?
+                mark_before(timer, evs[ei], mut tv)?
+                blood_serve.ptx_attn.project_o(w, s, l.branch, n) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+                mark_after(timer, evs[ei + 1], mut tv)?
                 hp[ei] = tv[0]
                 mp[ei] = tv[1]
                 ei += 1
@@ -205,11 +240,15 @@ priv fn run_marked(l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mode
     hp[ei] = tv[0]
     mp[ei] = tv[1]
     ei += 1
-    mark_launch(timer, evs[ei], evs[ei + 1], "gmd_down", (2, n), (256, 1), [l.U, l.ffn_mix.down_a, l.ffn_mix.down_b, l.sbuf, l.logits, n], mut tv)?
+    mark_before(timer, evs[ei], mut tv)?
+    mix_down(l, l.ffn_mix, n)?
+    mark_after(timer, evs[ei + 1], mut tv)?
     hp[ei] = tv[0]
     mp[ei] = tv[1]
     ei += 1
-    mark_launch(timer, evs[ei], evs[ei + 1], "gmu_up", (32, n), (256, 1), [l.sbuf, l.ffn_mix.up, l.gate, n], mut tv)?
+    mark_before(timer, evs[ei], mut tv)?
+    mix_up(l, l.ffn_mix, n)?
+    mark_after(timer, evs[ei + 1], mut tv)?
     hp[ei] = tv[0]
     mp[ei] = tv[1]
     ei += 1
