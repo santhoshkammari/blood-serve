@@ -1,0 +1,344 @@
+/// PTX programs for one Qwen4-35B-A3B mixture-of-experts block: router scores, top 8 of 256,
+/// softmax weights, the experts' SwiGLU (hidden 2048, expert width 512), the gated shared expert
+/// and the weighted sum. Weights are BF16 as in the checkpoint, every sum is FP32, and the maths
+/// follows `blood_serve.q4moe` one token at a time: same products, same order of accumulation, so
+/// a batch of tokens gives the CPU's numbers to FP32 rounding. Many tokens go in one call: the
+/// (token, expert) pairs are grouped by expert on the host (counting sort, cheap) and the heavy
+/// gate/up/down programs run grouped over them. The layout of the fused `gate_up_proj` is the
+/// checkpoint's: expert `e` occupies rows `[e * 1024, (e + 1) * 1024)` of `[256, 1024, 2048]`, gate
+/// first then up; `down_proj` is `[256 * 2048, 512]`.
+namespace blood_serve.ptx_moe
+
+pub const D: u64 = 2048
+pub const FF: u64 = 512
+pub const EXPERTS: u64 = 256
+pub const TOP: u64 = 8
+
+const ZERO: str = "0f00000000"
+const ONE: str = "0f3F800000"
+const NEG_INF: str = "0fFF800000"
+const NEG_LOG2E: str = "0fBF38AA3B"
+const MIN_SUM: str = "0f38800000"
+
+/// A BF16 at byte address `%d` into FP32 register `%f<hi>`, through register `%h<hi>`.
+fn bf16(f: u64, d: str, hi: u64) -> str {
+    "ld.global.u16 %h$hi, [$d];\ncvt.u32.u16 %r60, %h$hi;\nshl.b32 %r60, %r60, 16;\nmov.b32 %f$f, %r60;\n"
+}
+
+/// One product per i: `%f<a> += bf16[%d<w>] * f32[%d<x>]`, both addresses walk forward.
+fn dot1(a: u64, w: str, x: str) -> str {
+    "${bf16(60, w, 0)}ld.global.f32 %f61, [$x];\nmul.rn.f32 %f60, %f60, %f61;\nadd.rn.f32 %f$a, %f$a, %f60;\nadd.u64 $w, $w, 2;\nadd.u64 $x, $x, 4;\n"
+}
+
+/// Two products on one x: `%f<a> += bf16[%d<w1>] * x`, `%f<b> += bf16[%d<w2>] * x`.
+fn dot2(a: u64, b: u64, w1: str, w2: str, x: str) -> str {
+    "${bf16(60, w1, 0)}${bf16(61, w2, 1)}ld.global.f32 %f62, [$x];\nmul.rn.f32 %f60, %f60, %f62;\nmul.rn.f32 %f61, %f61, %f62;\nadd.rn.f32 %f$a, %f$a, %f60;\nadd.rn.f32 %f$b, %f$b, %f61;\nadd.u64 $w1, $w1, 2;\nadd.u64 $w2, $w2, 2;\nadd.u64 $x, $x, 4;\n"
+}
+
+/// `%f<a> = a * sigmoid(a) * %f<b>`, the SwiGLU gate, as `q4moe`'s `silu(a) * b`.
+fn silu_mul(a: u64, b: u64) -> str {
+    "mul.f32 %f60, %f$a, $NEG_LOG2E;\nex2.approx.f32 %f60, %f60;\nadd.f32 %f60, %f60, $ONE;\ndiv.rn.f32 %f60, %f$a, %f60;\nmul.rn.f32 %f60, %f60, %f$b;\n"
+}
+
+/// `x / (1 + exp(-x))` from `%f<a>` into `%f<b>`: the shared expert's gate.
+fn sigmoid(b: u64, a: u64) -> str {
+    "mul.f32 %f60, %f$a, $NEG_LOG2E;\nex2.approx.f32 %f60, %f60;\nadd.f32 %f60, %f60, $ONE;\ndiv.rn.f32 %f$b, $ONE, %f60;\n"
+}
+
+/// Counts down `%r63` from `n` over `body`, like `blood_serve.ptx.repeat` but with its own label.
+fn doloop(lbl: str, n: u64, body: str) -> str {
+    "mov.u32 %r63, $n;\n$lbl:\n$body sub.u32 %r63, %r63, 1;\nsetp.ne.u32 %p2, %r63, 0;\n@%p2 bra $lbl;\n"
+}
+
+/// One product per i with an F32 weight row: `%f<a> += f32[%d<w>] * f32[%d<x>]`.
+fn dot1f(a: u64, w: str, x: str) -> str {
+    "ld.global.f32 %f60, [$w];\nld.global.f32 %f61, [$x];\nmul.rn.f32 %f60, %f60, %f61;\nadd.rn.f32 %f$a, %f$a, %f60;\nadd.u64 $w, $w, 4;\nadd.u64 $x, $x, 4;\n"
+}
+
+/// Router scores, softmax, top 8 and the shared gate, one thread a token: `%d0` x, `%d1` router
+/// weights (BF16 `[256, 2048]`), `%d2` logits scratch, `%d3` order out (u32), `%d4` weights out,
+/// `%d5` shared gate out, `%d6` shared router (F32 `[2048]`), `%r7` tokens. The top 8 follows
+/// `q4moe.route`: strict `>` keeps equal probabilities with the lower id first.
+fn route() -> str {
+    let b = "mov.u32 %r20, %ctaid.x;\nsetp.ge.u32 %p0, %r20, %r7;\n@%p0 ret;\n"
+    b.push("mul.wide.u32 %d40, %r20, 8192;\nadd.u64 %d40, %d0, %d40;\nmul.wide.u32 %d44, %r20, 1024;\nadd.u64 %d44, %d2, %d44;\nmul.wide.u32 %d45, %r20, 32;\nadd.u64 %d45, %d3, %d45;\n")
+    // The 256 router logits, in the checkpoint's row order.
+    b.push("mov.u32 %r62, 0;\nel:\n")
+    b.push("mul.wide.u32 %d41, %r62, 4096;\nadd.u64 %d41, %d1, %d41;\nmov.u64 %d42, %d40;\nmov.f32 %f0, $ZERO;\n")
+    b.push("${doloop("d1l", 2048, dot1(0, "%d41", "%d42"))}")
+    b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nst.global.f32 [%d43], %f0;\n")
+    b.push("add.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra el;\n")
+    // The shared expert's gate: sigmoid of the shared router's dot with x.
+    b.push("mov.u64 %d41, %d6;\nmov.u64 %d42, %d40;\nmov.f32 %f0, $ZERO;\n")
+    b.push("${doloop("d2l", 2048, dot1f(0, "%d41", "%d42"))}${sigmoid(10, 0)}")
+    b.push("mul.wide.u32 %d43, %r20, 4;\nadd.u64 %d43, %d5, %d43;\nst.global.f32 [%d43], %f10;\n")
+    // Softmax of the 256 logits, as `forward.softmax`: max, exp, an F64 sum, then the scale.
+    b.push("mov.f32 %f3, $NEG_INF;\nmov.u32 %r62, 0;\nsmx:\n")
+    b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\n")
+    b.push("setp.gt.f32 %p3, %f1, %f3;\n@%p3 mov.f32 %f3, %f1;\nadd.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra smx;\n")
+    b.push("mov.f64 %g0, 0d0000000000000000;\nmov.u32 %r62, 0;\nsme:\n")
+    b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\n")
+    b.push("sub.f32 %f1, %f1, %f3;\nmul.f32 %f1, %f1, $NEG_LOG2E;\nex2.approx.f32 %f1, %f1;\nst.global.f32 [%d43], %f1;\n")
+    b.push("cvt.rn.f64.f32 %g1, %f1;\nadd.rn.f64 %g0, %g0, %g1;\nadd.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra sme;\n")
+    b.push("mov.f64 %g1, 0d3FF0000000000000;\ndiv.rn.f64 %g1, %g1, %g0;\ncvt.rn.f32.f64 %f10, %g1;\n")
+    b.push("mov.u32 %r62, 0;\nsms:\n")
+    b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\nmul.rn.f32 %f1, %f1, %f10;\nst.global.f32 [%d43], %f1;\n")
+    b.push("add.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra sms;\n")
+    // Top 8 by insertion, likeliest first, into the order row.
+    b.push("mov.u32 %r64, 0;\nmov.u32 %r62, 0;\nins:\n")
+    b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\n")
+    b.push("mov.u32 %r65, %r64;\nw1:\nsetp.eq.u32 %p3, %r65, 0;\n@%p3 bra w1e;\n")
+    b.push("sub.u32 %r67, %r65, 1;\nmul.wide.u32 %d43, %r67, 4;\nadd.u64 %d43, %d45, %d43;\nld.global.u32 %r67, [%d43];\n")
+    b.push("mul.wide.u32 %d43, %r67, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f2, [%d43];\n")
+    b.push("setp.gt.f32 %p3, %f1, %f2;\n@!%p3 bra w1e;\nsub.u32 %r65, %r65, 1;\nbra w1;\nw1e:\n")
+    b.push("setp.eq.u32 %p3, %r65, 8;\n@%p3 bra ien;\nsetp.lt.u32 %p3, %r64, 8;\n@%p3 add.u32 %r64, %r64, 1;\n")
+    b.push("sub.u32 %r66, %r64, 1;\nw2:\nsetp.le.u32 %p3, %r66, %r65;\n@%p3 bra w2e;\n")
+    b.push("sub.u32 %r67, %r66, 1;\nmul.wide.u32 %d43, %r67, 4;\nadd.u64 %d43, %d45, %d43;\nld.global.u32 %r67, [%d43];\n")
+    b.push("mul.wide.u32 %d43, %r66, 4;\nadd.u64 %d43, %d45, %d43;\nst.global.u32 [%d43], %r67;\n")
+    b.push("sub.u32 %r66, %r66, 1;\nbra w2;\nw2e:\n")
+    b.push("mul.wide.u32 %d43, %r65, 4;\nadd.u64 %d43, %d45, %d43;\nst.global.u32 [%d43], %r62;\nien:\n")
+    b.push("add.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra ins;\n")
+    // Shares: each chosen probability over their sum, floored like `q4moe.shares`.
+    b.push("mov.f64 %g0, 0d0000000000000000;\n")
+    b.push("${doloop("shl", 8, "mul.wide.u32 %d43, %r63, 4;\nadd.u64 %d43, %d45, %d43;\nld.global.u32 %r67, [%d43];\nmul.wide.u32 %d43, %r67, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\ncvt.rn.f64.f32 %g1, %f1;\nadd.rn.f64 %g0, %g0, %g1;\n")}")
+    b.push("cvt.rn.f32.f64 %f11, %g0;\nsetp.lt.f32 %p3, %f11, $MIN_SUM;\n@%p3 mov.f32 %f11, $MIN_SUM;\nmul.wide.u32 %d46, %r20, 32;\nadd.u64 %d46, %d4, %d46;\n")
+    b.push("${doloop("shw", 8, "mul.wide.u32 %d43, %r63, 4;\nadd.u64 %d43, %d45, %d43;\nld.global.u32 %r67, [%d43];\nmul.wide.u32 %d43, %r67, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\ndiv.rn.f32 %f1, %f1, %f11;\nmul.wide.u32 %d43, %r63, 4;\nadd.u64 %d43, %d46, %d43;\nst.global.f32 [%d43], %f1;\n")}")
+    blood_serve.ptx.kernel("route", 8, b)
+}
+
+/// The experts' gate and up rows for every (token, expert) pair, grouped by expert: `%d0` pair
+/// experts (u32), `%d1` pair tokens (u32), `%d2` x, `%d3` fused gate_up weights (BF16),
+/// `%d4` act out (pairs x 512), `%r5` pairs. One thread a row: `act = silu(gate.x) * (up.x)`.
+fn gateup() -> str {
+    let b = "${blood_serve.ptx.place("%r5", "512")}"
+    b.push("mul.wide.u32 %d40, %r20, 4;\nadd.u64 %d40, %d0, %d40;\nld.global.u32 %r62, [%d40];\n")
+    b.push("mul.wide.u32 %d41, %r62, 4194304;\nadd.u64 %d41, %d3, %d41;\nmul.wide.u32 %d42, %r21, 4096;\nadd.u64 %d43, %d41, %d42;\nadd.u64 %d44, %d43, 2097152;\n")
+    b.push("mul.wide.u32 %d45, %r20, 4;\nadd.u64 %d45, %d1, %d45;\nld.global.u32 %r64, [%d45];\nmul.wide.u32 %d45, %r64, 8192;\nadd.u64 %d45, %d2, %d45;\n")
+    b.push("mov.f32 %f0, $ZERO;\nmov.f32 %f1, $ZERO;\n")
+    b.push("${doloop("g2", 2048, dot2(0, 1, "%d43", "%d44", "%d45"))}${silu_mul(0, 1)}")
+    b.push("mul.wide.u32 %d46, %r20, 2048;\nmul.wide.u32 %d47, %r21, 4;\nadd.u64 %d46, %d46, %d47;\nadd.u64 %d46, %d46, %d4;\nst.global.f32 [%d46], %f60;\n")
+    blood_serve.ptx.kernel("gateup", 6, b)
+}
+
+/// The experts' down rows for every pair: `y[pair, j] = down[e, j] . act[pair]`, `%r4` pairs.
+fn down() -> str {
+    let b = "${blood_serve.ptx.place("%r4", "2048")}"
+    b.push("mul.wide.u32 %d40, %r20, 4;\nadd.u64 %d40, %d0, %d40;\nld.global.u32 %r62, [%d40];\n")
+    b.push("mul.wide.u32 %d41, %r62, 2097152;\nadd.u64 %d41, %d2, %d41;\nmul.wide.u32 %d42, %r21, 1024;\nadd.u64 %d43, %d41, %d42;\nmul.wide.u32 %d44, %r20, 2048;\nadd.u64 %d44, %d1, %d44;\n")
+    b.push("mov.f32 %f0, $ZERO;\n${doloop("dn", 512, dot1(0, "%d43", "%d44"))}")
+    b.push("mul.wide.u32 %d45, %r20, 8192;\nmul.wide.u32 %d46, %r21, 4;\nadd.u64 %d45, %d45, %d46;\nadd.u64 %d45, %d45, %d3;\nst.global.f32 [%d45], %f0;\n")
+    blood_serve.ptx.kernel("down", 5, b)
+}
+
+/// The shared expert's gate and up for every token: `%d0` x, `%d1` shared gate (BF16 `[512, 2048]`),
+/// `%d2` shared up, `%d3` act_s out (tokens x 512), `%r4` tokens.
+fn shared_gateup() -> str {
+    let b = "${blood_serve.ptx.place("%r4", "512")}"
+    b.push("mul.wide.u32 %d40, %r20, 8192;\nadd.u64 %d40, %d0, %d40;\nmul.wide.u32 %d41, %r21, 4096;\nadd.u64 %d42, %d1, %d41;\nadd.u64 %d43, %d2, %d41;\n")
+    b.push("mov.f32 %f0, $ZERO;\nmov.f32 %f1, $ZERO;\n")
+    b.push("${doloop("sg", 2048, dot2(0, 1, "%d42", "%d43", "%d40"))}${silu_mul(0, 1)}")
+    b.push("mul.wide.u32 %d44, %r20, 2048;\nmul.wide.u32 %d45, %r21, 4;\nadd.u64 %d44, %d44, %d45;\nadd.u64 %d44, %d44, %d3;\nst.global.f32 [%d44], %f60;\n")
+    blood_serve.ptx.kernel("shared_gateup", 5, b)
+}
+
+/// The shared expert's down for every token, gated: `%d0` act_s, `%d1` shared down (BF16
+/// `[2048, 512]`), `%d2` g (tokens), `%d3` sh out (tokens x 2048), `%r4` tokens.
+fn shared_down() -> str {
+    let b = "${blood_serve.ptx.place("%r4", "2048")}"
+    b.push("mul.wide.u32 %d40, %r20, 2048;\nadd.u64 %d40, %d0, %d40;\nmul.wide.u32 %d41, %r21, 1024;\nadd.u64 %d42, %d1, %d41;\n")
+    b.push("mov.f32 %f0, $ZERO;\n${doloop("sd", 512, dot1(0, "%d42", "%d40"))}")
+    b.push("mul.wide.u32 %d43, %r20, 4;\nadd.u64 %d43, %d2, %d43;\nld.global.f32 %f1, [%d43];\nmul.rn.f32 %f0, %f0, %f1;\n")
+    b.push("mul.wide.u32 %d44, %r20, 8192;\nmul.wide.u32 %d45, %r21, 4;\nadd.u64 %d44, %d44, %d45;\nadd.u64 %d44, %d44, %d3;\nst.global.f32 [%d44], %f0;\n")
+    blood_serve.ptx.kernel("shared_down", 5, b)
+}
+
+/// The weighted sum: `%d0` tok_list (tokens x 8 pair indices), `%d1` pair weights, `%d2` y
+/// (pairs x 2048), `%d3` sh, `%d4` out, `%r5` tokens. Each token's eight expert results are
+/// added likeliest first, then the shared result, as `q4moe.moe` does.
+fn blend() -> str {
+    let b = "${blood_serve.ptx.place("%r5", "2048")}"
+    b.push("mul.wide.u32 %d40, %r20, 32;\nadd.u64 %d40, %d0, %d40;\nmul.wide.u32 %d41, %r21, 4;\nmov.f32 %f0, $ZERO;\n")
+    b.push("${doloop("bk", 8, "mul.wide.u32 %d42, %r63, 4;\nadd.u64 %d42, %d40, %d42;\nld.global.u32 %r62, [%d42];\nmul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d1, %d43;\nld.global.f32 %f1, [%d43];\nmul.wide.u32 %d44, %r62, 8192;\nadd.u64 %d45, %d44, %d41;\nadd.u64 %d45, %d45, %d2;\nld.global.f32 %f2, [%d45];\nmul.rn.f32 %f2, %f2, %f1;\nadd.rn.f32 %f0, %f0, %f2;\n")}")
+    b.push("mul.wide.u32 %d44, %r20, 8192;\nadd.u64 %d44, %d44, %d41;\nadd.u64 %d44, %d44, %d3;\nld.global.f32 %f1, [%d44];\nadd.rn.f32 %f0, %f0, %f1;\n")
+    b.push("mul.wide.u32 %d44, %r20, 8192;\nadd.u64 %d44, %d44, %d41;\nadd.u64 %d44, %d44, %d4;\nst.global.f32 [%d44], %f0;\n")
+    blood_serve.ptx.kernel("blend", 6, b)
+}
+
+/// Every program of this file, with the usual header.
+pub fn programs() -> str { "${blood_serve.ptx.HEAD}${route()}${gateup()}${down()}${shared_gateup()}${shared_down()}${blend()}" }
+
+/// One batch's (token, expert) pairs, grouped by expert: counting sort over the router's choices,
+/// so every expert's tokens sit together and the gate/up/down programs walk them in order.
+/// `tok_list[t * 8 + k]` is the pair of token `t`'s `k`-th likeliest expert, likeliest first.
+pub struct Pairs {
+    pub expert: Vec<u32>,
+    pub token: Vec<u32>,
+    pub weight: Vec<f32>,
+    pub tok_list: Vec<u32>,
+    pub n: u64,
+}
+
+/// Groups `tokens` tokens' routes (`order` and `weights`, `TOP` each) by expert.
+pub fn group(order: [u32], weights: [f32], tokens: u64) -> Pairs {
+    let n = tokens * TOP
+    let counts = Vec.filled(EXPERTS, 0u64)
+    for i in 0..n { counts[order[i].to_u64()] = counts[order[i].to_u64()] + 1 }
+    let starts = Vec.filled(EXPERTS, 0u64)
+    let acc: u64 = 0
+    for e in 0..EXPERTS { starts[e] = acc; acc = acc + counts[e] }
+    let cursor = Vec.filled(EXPERTS, 0u64)
+    for e in 0..EXPERTS { cursor[e] = starts[e] }
+    let expert = Vec.filled(n, 0u32)
+    let token = Vec.filled(n, 0u32)
+    let weight = Vec.filled(n, 0.0f32)
+    let tok_list = Vec.filled(n, 0u32)
+    for t in 0..tokens {
+        for k in 0..TOP {
+            let i = t * TOP + k
+            let e = order[i].to_u64()
+            let p = cursor[e]
+            cursor[e] = p + 1
+            expert[p] = order[i]
+            token[p] = t.to_u32()
+            weight[p] = weights[i]
+            tok_list[i] = p.to_u32()
+        }
+    }
+    Pairs { expert, token, weight, tok_list, n }
+}
+
+/// The device buffers of one call: every activation and result in one reservation, at the offsets
+/// below. Sizes: x and out and sh are `tokens * 2048` F32, logits `tokens * 256`, act and act_s
+/// `* 512` or `* n_pairs`, y `n_pairs * 2048`, the pair lists `n_pairs`, order/weights/g `tokens`.
+pub struct Bufs {
+    pub x: u64,
+    pub logits: u64,
+    pub order: u64,
+    pub weights: u64,
+    pub g: u64,
+    pub pairs_e: u64,
+    pub pairs_t: u64,
+    pub pair_w: u64,
+    pub tok_list: u64,
+    pub act: u64,
+    pub y: u64,
+    pub act_s: u64,
+    pub sh: u64,
+    pub out: u64,
+}
+
+/// Reserves the scratch of `tokens` tokens and `n_pairs` pairs.
+pub fn buffers(tokens: u64, n_pairs: u64) -> Bufs needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let wide = tokens * 8192
+    let act = n_pairs * 2048
+    let y = n_pairs * 8192
+    let lists = n_pairs * 4
+    let total = wide * 4 + tokens * 1024 + tokens * 32 * 2 + tokens * 4 + lists * 4 + act * 4 + y * 4 + tokens * 2048 * 4 + wide * 4
+    let at = blood_serve.gpu.Accelerator.reserve(total)?
+    Bufs {
+        x: at,
+        logits: at + wide * 4,
+        order: at + wide * 4 + tokens * 1024,
+        weights: at + wide * 4 + tokens * 1024 + tokens * 32,
+        g: at + wide * 4 + tokens * 1024 + tokens * 64,
+        pairs_e: at + wide * 4 + tokens * 1024 + tokens * 68,
+        pairs_t: at + wide * 4 + tokens * 1024 + tokens * 68 + lists,
+        pair_w: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 2,
+        tok_list: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 3,
+        act: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4,
+        y: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4 + act * 4,
+        act_s: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4 + act * 4 + y * 4,
+        sh: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4 + act * 4 + y * 4 + tokens * 2048,
+        out: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4 + act * 4 + y * 4 + tokens * 2048 * 2,
+    }
+}
+
+/// The device's copy of one block's MoE weights: the router and the fused experts as BF16 bytes
+/// straight from the mapped shard, the shared router as the F32 the CPU parts decoded.
+pub struct Dev {
+    pub router: u64,
+    pub gu: u64,
+    pub down: u64,
+    pub sgate: u64,
+    pub sup: u64,
+    pub sdown: u64,
+    pub srouter: u64,
+}
+
+fn put(w: blood_serve.mats.AnyMat) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let data: [u8] = match w {
+        .Dense(b) => b.data,
+        .Fused(b) => b.data,
+        .Concat(_) => fail blood_serve.gpu.GpuError { why: "a concat is not a MoE weight" },
+    }
+    let at = blood_serve.gpu.Accelerator.reserve(data.len())?
+    blood_serve.gpu.Accelerator.write(at, data)?
+    at
+}
+
+/// Uploads one block's MoE weights. Layer 0 of Qwen4-35B-A3B is about 1.5 GB: the fused
+/// gate_up 1 GB and the down 0.5 GB, both under the 2 GB a call may use.
+pub fn upload(m: q4moe.Moe<blood_serve.mats.AnyMat>) -> Dev needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let srouter = blood_serve.gpu.Accelerator.reserve(m.shared_router.len() * 4)?
+    blood_serve.gpu.Accelerator.write_floats(srouter, m.shared_router)?
+    Dev {
+        router: put(m.router)?,
+        gu: put(m.gate)?,
+        down: put(m.down)?,
+        sgate: put(m.shared_gate)?,
+        sup: put(m.shared_up)?,
+        sdown: put(m.shared_down)?,
+        srouter,
+    }
+}
+
+fn release_dev(dev: Dev) needs { blood_serve.gpu.Accelerator } {
+    blood_serve.gpu.Accelerator.release(dev.router)
+    blood_serve.gpu.Accelerator.release(dev.gu)
+    blood_serve.gpu.Accelerator.release(dev.down)
+    blood_serve.gpu.Accelerator.release(dev.sgate)
+    blood_serve.gpu.Accelerator.release(dev.sup)
+    blood_serve.gpu.Accelerator.release(dev.sdown)
+    blood_serve.gpu.Accelerator.release(dev.srouter)
+}
+
+/// What `run` gives back: the output rows and the experts each token chose, likeliest first.
+pub struct Result {
+    pub out: Vec<f32>,
+    pub order: Vec<u32>,
+}
+
+/// The whole block for `tokens` rows of `x` (F32, `D` wide each): routes them, groups the pairs
+/// by expert, runs the experts and the shared expert, and sums. One launch per program; the
+/// driver keeps them in order, so the pair lists written between launches are seen by the next.
+pub fn run(m: q4moe.Moe<blood_serve.mats.AnyMat>, dev: Dev, x: [f32], tokens: u64) -> Result needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let n_pairs = tokens * TOP
+    let bufs = buffers(tokens, n_pairs)?
+    blood_serve.gpu.Accelerator.write_floats(bufs.x, x)?
+    blood_serve.gpu.Accelerator.start("route", (tokens, 1), (1, 1), [bufs.x, dev.router, bufs.logits, bufs.order, bufs.weights, bufs.g, dev.srouter, tokens])?
+    // The order comes back as bits: the driver only reads F32, and a u32's bits survive the copy.
+    let order_bits = Vec.filled(n_pairs, 0.0f32)
+    let got = order_bits
+    blood_serve.gpu.Accelerator.read_floats(mut got, bufs.order)?
+    let order: Vec<u32> = Vec.filled(n_pairs, 0u32)
+    for i in 0..n_pairs { order[i] = std.f32.to_bits(got[i]) }
+    let weights = Vec.filled(n_pairs, 0.0f32)
+    let wgot = weights
+    blood_serve.gpu.Accelerator.read_floats(mut wgot, bufs.weights)?
+    let pairs = group(order.view_of(), wgot.view_of(), tokens)
+    blood_serve.gpu.Accelerator.write_numbers(bufs.pairs_e, pairs.expert)?
+    blood_serve.gpu.Accelerator.write_numbers(bufs.pairs_t, pairs.token)?
+    blood_serve.gpu.Accelerator.write_floats(bufs.pair_w, pairs.weight)?
+    blood_serve.gpu.Accelerator.write_numbers(bufs.tok_list, pairs.tok_list)?
+    let threads: (u64, u64) = (64, 8)
+    let rows = (n_pairs + 63) / 64
+    blood_serve.gpu.Accelerator.start("gateup", (rows, 64), threads, [bufs.pairs_e, bufs.pairs_t, bufs.x, dev.gu, bufs.act, n_pairs])?
+    blood_serve.gpu.Accelerator.start("down", (rows, 256), threads, [bufs.pairs_e, bufs.act, dev.down, bufs.y, n_pairs])?
+    let trows = (tokens + 63) / 64
+    blood_serve.gpu.Accelerator.start("shared_gateup", (trows, 64), threads, [bufs.x, dev.sgate, dev.sup, bufs.act_s, tokens])?
+    blood_serve.gpu.Accelerator.start("shared_down", (trows, 256), threads, [bufs.act_s, dev.sdown, bufs.g, bufs.sh, tokens])?
+    blood_serve.gpu.Accelerator.start("blend", (trows, 256), threads, [bufs.tok_list, bufs.pair_w, bufs.y, bufs.sh, bufs.out, tokens])?
+    let out = Vec.filled(tokens * D, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut out, bufs.out)?
+    Result { out, order }
+}
