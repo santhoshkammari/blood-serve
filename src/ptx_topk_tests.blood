@@ -1,0 +1,200 @@
+/// GPU tests of the choice past the indexer's budget: layer 3 with 3,000 tokens must give the
+/// same output as `attention.blood` within 1e-3 relative error and keep the same keys, and one
+/// pass over many sequences, one of them past the budget, must equal the solo runs. Needs a
+/// GPU and the checkpoint; on a machine without either, `blood test -k` this name fails.
+namespace blood_serve.ptx_topk
+
+/// 3,000 deterministic token ids, far above the 2,048-token budget.
+fn ids(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity<u32>(n)
+    let s: u64 = 1
+    for _ in 0..n {
+        s = (s * 1103515245 + 12345) % 2147483647
+        v.push((s % 100000 + 200).to_u32())
+    }
+    v
+}
+
+/// Relative RMS error and the largest absolute difference; NaN fails every `rel < limit`.
+fn compare(a: [f32], b: [f32]) -> (f32, f32) {
+    let sq: f32 = 0.0
+    let bsq: f32 = 0.0
+    let maxd: f32 = 0.0
+    for i in 0..a.len() {
+        let d = a[i] - b[i]
+        let ad = if d < 0.0 { -d } else { d }
+        if ad > maxd { maxd = ad }
+        sq += d * d
+        bsq += b[i] * b[i]
+    }
+    let rr = (sq / a.len().to_f32()).sqrt()
+    let br = (bsq / a.len().to_f32()).sqrt()
+    if br == 0.0 { (rr, maxd) } else { (rr / br, maxd) }
+}
+
+fn dec(files: blood_serve.st.Files, name: str) -> Vec<f32> fails { blood_serve.ptx_attn.Error } {
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail blood_serve.ptx_attn.Error { why } }
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail blood_serve.ptx_attn.Error { why } }
+    let n = l.len / 2
+    blood_serve.st.f32s(data, l.at, n)
+}
+
+/// The kept set `attention.blood` chooses for token `t`: every pool of the highest scores
+/// (the same heap walk as `attention.top_pools`), plus the newest tokens of the unfinished
+/// pool. Returns a mark per token of the sequence.
+fn cpu_keep(files: blood_serve.st.Files, x: [f32], iqf: [f32], iq_norm: [f32], ik_norm: [f32],
+    eps: f32, t: u64, mut mark: [bool]) needs { std.tasks.Tasks } fails { blood_serve.ptx_attn.Error } {
+    let r = attention.Rope { dims: 64, base: 1.0e7, sections: [32, 0, 0, 0] }
+    let iw = attention.IndexerWeights {
+        q: forward.Dense { w: iqf[0..512 * 2048], inputs: 2048 },
+        k: forward.Dense { w: iqf[512 * 2048..640 * 2048], inputs: 2048 },
+        q_norm: iq_norm,
+        k_norm: ik_norm,
+        config: attention.Indexer { heads: 4, head_size: 128, top_k: 2048 },
+    }
+    // The raw indexer keys of every token, pooled every four tokens, exactly as `Cache.eval`.
+    let raw: Vec<f32> = Vec.filled(x.len() / 2048 * 128, 0.0f32)
+    for m in 0..x.len() / 2048 {
+        forward.apply(iw.k, x[m * 2048..(m + 1) * 2048], 0, mut raw[m * 128..(m + 1) * 128], 4)
+    }
+    let pools = (t + 1) / 4
+    let pooled: Vec<f32> = Vec.filled(pools * 128, 0.0f32)
+    for p in 0..pools {
+        let mean: Vec<f32> = Vec.filled(128, 0.0f32)
+        for m in p * 4..p * 4 + 4 {
+            for j in 0..128 { mean[j] += raw[m * 128 + j] }
+        }
+        for j in 0..128 { mean[j] /= 4.0 }
+        forward.rms_norm(mean.view_of(), ik_norm, eps, mut pooled[p * 128..(p + 1) * 128])
+        // CPU pool_new ropes at state.len - POOL_SIZE = the pool's first position (4p).
+        attention.imrope(mut pooled[p * 128..(p + 1) * 128], 128, r,
+            attention.Position { temporal: p * 4, height: p * 4, width: p * 4 })
+    }
+    // The query of token `t`, normed and roped.
+    let iqr: Vec<f32> = Vec.filled(512, 0.0f32)
+    forward.apply(iw.q, x[t * 2048..(t + 1) * 2048], 0, mut iqr, 4)
+    let iq: Vec<f32> = Vec.filled(512, 0.0f32)
+    for h in 0..4 {
+        forward.rms_norm(iqr[h * 128..(h + 1) * 128], iq_norm, eps, mut iq[h * 128..(h + 1) * 128])
+    }
+    attention.imrope(mut iq, 128, r, attention.Position { temporal: t, height: t, width: t })
+    let score: Vec<f32> = Vec.with_capacity<f32>(pools)
+    for p in 0..pools {
+        score.push(attention.index_score(iq.view_of(), pooled[p * 128..(p + 1) * 128], 128))
+    }
+    for p in attention.top_pools(score.view_of(), 512) {
+        for j in 0..4 { mark[p * 4 + j] = true }
+    }
+    let tail = (t + 1) % 4
+    for j in 0..tail { mark[t - j] = true }
+}
+
+test "topk: layer 3 with 3000 tokens matches attention.blood within 1e-3 and keeps the same keys" {
+    provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let n: u64 = 3000
+        let x = blood_serve.bind.start(files, ids(n).view_of(), "model.language_model.embed_tokens.weight", 2048, 1)?
+        let base = "model.language_model.layers.3.self_attn"
+        let qv = dec(files, "$base.q_proj.weight")?
+        let kv = dec(files, "$base.k_proj.weight")?
+        let vv = dec(files, "$base.v_proj.weight")?
+        let ov = dec(files, "$base.o_proj.weight")?
+        let iqf = dec(files, "$base.indexer.index_qk_proj.weight")?
+        let iq_norm = dec(files, "$base.indexer.q_layernorm.weight")?
+        let ik_norm = dec(files, "$base.indexer.k_layernorm.weight")?
+        let eps = 1.0e-6
+        let aw = attention.Weights {
+            q: forward.Dense { w: qv.view_of(), inputs: 2048 },
+            k: forward.Dense { w: kv.view_of(), inputs: 2048 },
+            v: forward.Dense { w: vv.view_of(), inputs: 2048 },
+            output: forward.Dense { w: ov.view_of(), inputs: 4096 },
+            q_norm: dec(files, "$base.q_norm.weight")?,
+            k_norm: dec(files, "$base.k_norm.weight")?,
+            indexer: .Some(attention.IndexerWeights {
+                q: forward.Dense { w: iqf[0..512 * 2048], inputs: 2048 },
+                k: forward.Dense { w: iqf[512 * 2048..640 * 2048], inputs: 2048 },
+                q_norm: iq_norm.view_of(),
+                k_norm: ik_norm.view_of(),
+                config: attention.Indexer { heads: 4, head_size: 128, top_k: 2048 },
+            }),
+        }
+        let slots = 3072
+        let c = attention.Cache.new(attention.Config { embed: 2048, heads: 16, kv_heads: 2, head_size: 256, rope_dim: 64, rope_base: 1.0e7, norm_eps: eps }, slots, 1)?
+        let cpu = Vec.filled(n * 2048, 0.0f32)
+        attention.Cache.eval(mut c, 0, 0, aw, x.view_of(), mut cpu, 4)?
+        dbg("cpu eval done")
+        let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}"
+        let cuda = blood_serve.cuda.Cuda.open(program)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, slots) catch { blood_serve.ptx_attn.Error { why } => { dbg("setup: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let cache = blood_serve.ptx_attn.cache_new(slots) catch { blood_serve.ptx_attn.Error { why } => { dbg("cache_new: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let gpu = Vec.filled(n * 2048, 0.0f32)
+            let (kv, cv) = blood_serve.ptx_attn.run_keep(w, mut cache, rope, 0, x.view_of(), n, mut gpu) catch { blood_serve.ptx_attn.Error { why } => { dbg("run_keep: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let (rel, maxd) = compare(cpu.view_of(), gpu.view_of())
+            dbg("topk relrms $rel maxdiff $maxd")
+            assert rel < 0.001
+            // Within the budget every token is kept; past it the sets must match.
+            let bad: u64 = 0
+            let worst = 0.0f32
+            for t in 0..n {
+                let cnt = cv[t].to_u64()
+                if t < 2051 {
+                    if cnt != t + 1 { bad += 1; dbg("token $t keeps $cnt of ${t + 1}") }
+                    continue
+                }
+                let gmark: Vec<bool> = Vec.filled(t + 1, false)
+                for j in 0..cnt { gmark[kv[t * 2051 + j].to_u64()] = true }
+                let cmark: Vec<bool> = Vec.filled(t + 1, false)
+                cpu_keep(files, x.view_of(), iqf.view_of(), iq_norm.view_of(), ik_norm.view_of(), eps, t, mut cmark)?
+                let diff: u64 = 0
+                for j in 0..t + 1 { if gmark[j] != cmark[j] { diff += 1 } }
+                if diff != 0 { bad += 1; dbg("token $t differs in $diff keys"); if diff.to_f32() > worst { worst = diff.to_f32() } }
+            }
+            dbg("kept-set mismatches $bad worst $worst")
+            assert bad == 0
+        }
+    }
+}
+
+test "topk: run_seqs with one 2600-token sequence among short ones equals solo runs" {
+    provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let slots = 3072
+        let long: u64 = 2600
+        let short: u64 = 24
+        let total = long + short
+        let x = blood_serve.bind.start(files, ids(total).view_of(), "model.language_model.embed_tokens.weight", 2048, 1)?
+        let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}"
+        let cuda = blood_serve.cuda.Cuda.open(program)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, slots) catch { blood_serve.ptx_attn.Error { why } => { dbg("setup: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            // Solo runs, one cache per sequence.
+            let solo = Vec.filled(total * 2048, 0.0f32)
+            let cache0 = blood_serve.ptx_attn.cache_new(slots) catch { blood_serve.ptx_attn.Error { why } => { dbg("cache0: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            blood_serve.ptx_attn.run(w, mut cache0, rope, 0, x[0..long * 2048], long, mut solo[0..long * 2048]) catch { blood_serve.ptx_attn.Error { why } => { dbg("solo 0: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let cache1 = blood_serve.ptx_attn.cache_new(slots) catch { blood_serve.ptx_attn.Error { why } => { dbg("cache1: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            blood_serve.ptx_attn.run(w, mut cache1, rope, 0, x[long * 2048..total * 2048], short, mut solo[long * 2048..total * 2048]) catch { blood_serve.ptx_attn.Error { why } => { dbg("solo 1: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            // One pass over both sequences.
+            let seqs: Vec<u32> = Vec.with_capacity<u32>(total)
+            let poss: Vec<u32> = Vec.with_capacity<u32>(total)
+            for i in 0..total {
+                if i < long { seqs.push(0u32); poss.push(i.to_u32()) } else { seqs.push(1u32); poss.push((i - long).to_u32()) }
+            }
+            let pool = blood_serve.gpustate.pool_new(0, 1, slots, 2)?
+            let pass = blood_serve.gpustate.pass_new(total)?
+            let got = Vec.filled(total * 2048, 0.0f32)
+            blood_serve.ptx_attn.run_seqs(w, rope, blood_serve.gpustate.attn_k_at(pool, 0), blood_serve.gpustate.attn_v_at(pool, 0), blood_serve.gpustate.attn_raw_at(pool, 0), blood_serve.gpustate.attn_pooled_at(pool, 0), pool.seq_bytes, slots, pass.at, seqs.view_of(), poss.view_of(), x.view_of(), total, mut got) catch { blood_serve.ptx_attn.Error { why } => { dbg("run_seqs: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            for s in 0..2 {
+                let at = if s == 0 { 0 } else { long }
+                let len = if s == 0 { long } else { short }
+                let (rel, maxd) = compare(got[at * 2048..at * 2048 + len * 2048], solo[at * 2048..at * 2048 + len * 2048])
+                dbg("seq $s len $len: relrms $rel maxdiff $maxd")
+                assert rel < 1.0e-5
+            }
+            blood_serve.gpustate.pass_free(pass)
+            blood_serve.gpustate.pool_free(pool)
+        }
+    }
+}
