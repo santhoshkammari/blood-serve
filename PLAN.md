@@ -4,7 +4,7 @@ The goal is 10,000 tokens per second in total and 1 ms to the first token. We ge
 
 ## What the card allows
 
-The memory speed of the GPU (1,792 GB/s) sets a limit, because each pass must read the weights. `bench/ceiling.py` calculates these best cases. Real results will be lower.
+The memory speed of the GPU (1,792 GB/s) sets a limit, because each pass must read the weights. `bench/ceiling.blood` calculates these best cases. Real results will be lower.
 
 | Weights | Pass for one token | Pass that uses all experts | Best speed, one user | Users needed for 10,000 tok/s |
 |---|---:|---:|---:|---:|
@@ -16,9 +16,13 @@ The last two columns assume 2.53 tokens per pass, the average that vLLM's multi-
 - **10,000 tokens per second** is possible in principle, with many users at once.
 - **1 ms to the first token** is possible in principle only with 4-bit weights and a prompt that is cached except for its last token. A new question of about 450 tokens uses nearly all experts, so its limit is about 19 ms at 8 bit and 10 ms at 4 bit.
 
+## Only Blood
+
+No C, C++, CUDA C++, Python or shell code in this repository, and no dependency that contains any. The test fails if such a file is added. Reference answers come from tools outside the repository, and only the recorded answers are kept here.
+
 ## Releases
 
-A release needs a passing test and a measured result in its notes. Speed is measured with the same load as the vLLM baseline.
+A release needs only Blood code, a passing test and a measured result in its notes. Speed is measured with the same load as the vLLM baseline.
 
 | Version | What it adds | Done when |
 |---|---|---|

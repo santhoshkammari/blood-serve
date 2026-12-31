@@ -10,6 +10,11 @@ Serve Qwen4-35B-A3B on one RTX PRO 6000 at:
 
 - **10,000 tokens per second** in total, over all users
 - **1 ms** to the first token
+- **Only Blood.** All code and every dependency is written in Blood, including the programs that run on the GPU.
+
+We get as close to these speeds as we can, one release at a time. See [PLAN.md](PLAN.md).
+
+The server writes its GPU programs as PTX, NVIDIA's assembly language, and the NVIDIA driver runs them. The driver and Linux are the only parts that are not Blood.
 
 ## Numbers to beat: vLLM
 

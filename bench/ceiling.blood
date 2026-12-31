@@ -1,0 +1,32 @@
+// Best case that the memory speed of the GPU allows for Qwen4-35B-A3B. A calculation, not a measurement.
+
+/// Bytes per second, RTX PRO 6000 Blackwell Max-Q: 512 bit x 28 Gbit/s per pin.
+const BANDWIDTH: f64 = 1792e9
+
+/// Weights in bytes at BF16, from the safetensors headers. Without vision, MTP and the embedding tables.
+const EXPERTS: f64 = 64.425e9
+const DENSE: f64 = 4.610e9
+
+/// From the counters of our vLLM server: accepted draft tokens / drafts, plus the token that each pass always gives.
+const TOKENS_PER_PASS: f64 = 1.0 + 2047370.0 / 1336358.0
+const GOAL: f64 = 10000.0
+
+/// A number with two decimals.
+fn show(x: f64) -> str {
+    let n = (x * 100.0 + 0.5).to_i64()
+    let rest = n % 100
+    let zero = if rest < 10 { "0" } else { "" }
+    "${n / 100}.$zero$rest"
+}
+
+fn line(bits: f64) -> str {
+    let scale = bits / 16.0
+    // One token uses 8 of the 256 experts in each layer. A big batch uses all of them.
+    let one = (EXPERTS * 8.0 / 256.0 + DENSE) * scale / BANDWIDTH
+    let full = (EXPERTS + DENSE) * scale / BANDWIDTH
+    "${show(bits)} bit: one-token pass ${show(one * 1000.0)} ms, full pass ${show(full * 1000.0)} ms, one user ${show(TOKENS_PER_PASS / one)} tok/s, users for the goal ${show(GOAL * full / TOKENS_PER_PASS)}\n"
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } { std.sys.Stdio.write_out("${line(8.0)}${line(4.0)}")? }
+}
