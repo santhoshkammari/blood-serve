@@ -1,0 +1,226 @@
+/// The tests of the two ends, against the CPU paths they replace: `bind.start` for the start and
+/// `q4moe.head_all` + the first-largest choice for the head. Needs the checkpoint, the recorded
+/// prompt-0 hidden states of `/disk2/santhosh/blood-serve-data/reference/hidden_prompt0.bin` and
+/// a GPU; on a machine without them the tests fail on purpose, like the other ptx tests.
+namespace blood_serve.ptx_head
+
+fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { .. } => {} } }
+
+/// The first-largest logit, ties to the lower id, as `qwen4.greedy` does.
+fn greedy(lg: [f32]) -> u32 {
+    let best: u64 = 0
+    for i in 1..lg.len() { if lg[i] > lg[best] { best = i } }
+    best.to_u32()
+}
+
+/// How many of the first `n * WIDE` floats differ.
+fn count_bad(g: [f32], c: [f32], n: u64) -> u64 {
+    let bad = 0u64
+    for i in 0..n * WIDE { if g[i] != c[i] { bad += 1 } }
+    bad
+}
+
+/// `count` rows of `WIDE` BF16 values from `data` at byte `off`, decoded like `blood_serve.st.f32s`.
+fn rows_of(data: [u8], off: u64, count: u64) -> Vec<f32> {
+    let out = Vec.filled(count * WIDE, 0.0f32)
+    for i in 0..count * WIDE { out[i] = blood_serve.st.bf16(data, off + i * 2) }
+    out
+}
+
+/// `count` rows of `D` BF16 values from `data` at byte `off`.
+fn rows_d(data: [u8], off: u64, count: u64) -> Vec<f32> {
+    let out = Vec.filled(count * D, 0.0f32)
+    for i in 0..count * D { out[i] = blood_serve.st.bf16(data, off + i * 2) }
+    out
+}
+
+/// The start: the GPU gather against `bind.start`, both ways timed. Prompt 0's five tokens, cycled
+/// to 1, 5, 16 and 128. Every element must equal the CPU's exactly: both decode BF16 by shifting
+/// it into the top half of an f32.
+test "gpu head start: gather matches bind.start" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        let ids5: [u32] = [760, 6511, 314, 9338, 369]
+        let ns: Vec<u64> = []
+        ns.push(1); ns.push(5); ns.push(16); ns.push(128)
+        let cuda = blood_serve.cuda.Cuda.open(programs())?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            for n in ns {
+                let toks = Vec.filled(n, 0u32)
+                for i in 0..n { toks[i] = ids5[i % 5] }
+                let x_cpu = blood_serve.bind.start(files, toks.view_of(), "model.language_model.embed_tokens.weight", D, STREAMS)?
+                // Way A: the table stays on the GPU; only the ids cross the bus.
+                let t0 = std.time.wall_ns().to_u64()
+                let hd = load(files, 128, true)?
+                let t_up = std.time.wall_ns().to_u64()
+                let ta0 = std.time.wall_ns().to_u64()
+                start_gpu(hd, toks.view_of())?
+                let xg = Vec.filled(n * WIDE, 0.0f32)
+                blood_serve.gpu.Accelerator.read_floats(mut xg, hd.x)?
+                let ta1 = std.time.wall_ns().to_u64()
+                let bad = count_bad(xg, x_cpu, n)
+                free(hd)
+                // Way B: the rows are gathered on the host and the residual crosses the bus.
+                let hd2 = load(files, 128, false)?
+                let tb0 = std.time.wall_ns().to_u64()
+                start_cpu(files, hd2, toks.view_of())?
+                let xb = Vec.filled(n * WIDE, 0.0f32)
+                blood_serve.gpu.Accelerator.read_floats(mut xb, hd2.x)?
+                let tb1 = std.time.wall_ns().to_u64()
+                let bad2 = count_bad(xb, x_cpu, n)
+                free(hd2)
+                assert bad == 0
+                assert bad2 == 0
+                let up_ns = t_up - t0
+                let ga_ns = ta1 - ta0
+                let cpu_ns = tb1 - tb0
+                say("start n=$n: gpu gather ${ga_ns}ns (table upload ${up_ns}ns once, ${n * 4} bytes up), cpu rows ${cpu_ns}ns (${n * 32768} bytes up), wrong=$bad/$bad2\n")
+            }
+            say("start: the GPU gather equals bind.start element for element\n")
+        }
+    }
+}
+
+/// The head: the GPU mixer, `lm_head` and argmax against `q4moe.head_all` + greedy, on prompt 0's
+/// five true final residuals (blood's CPU prefill through all 40 blocks) plus three recorded rows.
+/// The logits must match per row within 1e-3 relative L2 -- which fails on any NaN -- and the chosen
+/// token must be the same, for one sequence and for eight in one pass; the last prompt token's row
+/// must pick prompt 0's recorded first generated token. The timing runs repeat 1, 16 and 128.
+test "gpu head matches cpu head on real residuals" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        let ids: [u32] = [760, 6511, 314, 9338, 369]
+        let m = blood_serve.q4.bind_model(files, 40)?
+        // The true final wide residual of prompt 0: blood's CPU prefill through all 40 blocks.
+        // hidden_prompt0.bin stores part i as the *input* to layer i (main.blood's fullcheck), so
+        // its part 39 is one block short of the mixer; hidden() gives the real mixer input. Part
+        // 40 (HF's recorded h) is kept only as a sanity reference for the mixer output.
+        let xf = blood_serve.q4.hidden(files, m, ids, 4)?
+        let hpath = "/disk2/santhosh/blood-serve-data/reference/hidden_prompt0.bin"
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(hpath))?
+        let data = map.view_of()
+        let x38 = rows_of(data, 38 * 81920, 3)
+        let hrec = rows_d(data, 40 * 81920, 5)
+        map.close() ?? ()
+        // Eight real rows: prompt 0's five true final residuals, then three recorded rows.
+        let rows = Vec.filled(8 * WIDE, 0.0f32)
+        for i in 0..5 * WIDE { rows[i] = xf[i] }
+        for i in 0..3 * WIDE { rows[5 * WIDE + i] = x38[i] }
+        // The CPU head on the same eight rows.
+        let scratch = q4moe.Scratch.new()
+        let lg_cpu = Vec.filled(8 * VOCAB, 0.0f32)
+        q4moe.head_all(m.head.view(), m.output, rows, mut scratch, mut lg_cpu, 4)
+        let ids_cpu = Vec.filled(8, 0u32)
+        for r in 0..8 { ids_cpu[r] = greedy(lg_cpu[r * VOCAB..(r + 1) * VOCAB]) }
+        // The end-to-end mark: prompt 0's recorded first generated token comes from the last
+        // prompt token's residual (row 4), so blood's CPU head here must pick it too.
+        assert ids_cpu[4] == 11751
+        let cuda = blood_serve.cuda.Cuda.open(programs())?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let t_load = std.time.wall_ns().to_u64()
+            let hd = load(files, 128, false)?
+            let t_load1 = std.time.wall_ns().to_u64()
+            say("head load: ${t_load1 - t_load}ns (lm_head ${VOCAB * D * 2} bytes)\n")
+            // Eight sequences in one pass.
+            blood_serve.gpu.Accelerator.write_floats(hd.x, rows)?
+            let t0 = std.time.wall_ns().to_u64()
+            head(hd, 8)?
+            let lg = Vec.filled(8 * VOCAB, 0.0f32)
+            read_logits(hd, mut lg)?
+            let idsv = Vec.filled(8, 0.0f32)
+            read_ids(hd, mut idsv)?
+            let t1 = std.time.wall_ns().to_u64()
+            let worst: f32 = 0.0
+            for r in 0..8 {
+                let num: f32 = 0.0
+                let den: f32 = 0.0
+                for v in 0..VOCAB {
+                    let d = lg[r * VOCAB + v] - lg_cpu[r * VOCAB + v]
+                    num += d * d
+                    den += lg_cpu[r * VOCAB + v] * lg_cpu[r * VOCAB + v]
+                }
+                let rel = num.sqrt() / den.sqrt()
+                say("row $r rel L2=$rel cpu tok=${ids_cpu[r]} gpu tok=${idsv[r].to_bits()}\n")
+                assert rel < 1.0e-3 // also fails on NaN
+                if rel > worst { worst = rel }
+                assert idsv[r].to_bits() == ids_cpu[r]
+            }
+            say("head n=8: worst rel L2=$worst in ${t1 - t0}ns\n")
+            // One sequence: the first true final residual alone.
+            let one = Vec.filled(WIDE, 0.0f32)
+            for i in 0..WIDE { one[i] = xf[i] }
+            blood_serve.gpu.Accelerator.write_floats(hd.x, one)?
+            let t2 = std.time.wall_ns().to_u64()
+            head(hd, 1)?
+            let lg1 = Vec.filled(VOCAB, 0.0f32)
+            read_logits(hd, mut lg1)?
+            let idsv1 = Vec.filled(1, 0.0f32)
+            read_ids(hd, mut idsv1)?
+            let t3 = std.time.wall_ns().to_u64()
+            let num: f32 = 0.0
+            let den: f32 = 0.0
+            for v in 0..VOCAB {
+                let d = lg1[v] - lg_cpu[v]
+                num += d * d
+                den += lg_cpu[v] * lg_cpu[v]
+            }
+            let rel1 = num.sqrt() / den.sqrt()
+            say("head n=1: rel L2=$rel1 cpu tok=${ids_cpu[0]} gpu tok=${idsv1[0].to_bits()} in ${t3 - t2}ns\n")
+            assert rel1 < 1.0e-3
+            assert idsv1[0].to_bits() == ids_cpu[0]
+            // Row 0 is the first prompt token; its next token is not the recorded 11751 (that is
+            // the last prompt token, row 4, asserted above). Report the top logit for reference.
+            let cmax: f32 = -1.0e30
+            for v in 0..VOCAB { if lg_cpu[v] > cmax { cmax = lg_cpu[v] } }
+            say("note: gpu n=1 (row 0) tok=${idsv1[0].to_bits()} cpu top logit=$cmax\n")
+            // The mixer itself: GPU h against the CPU mixer on the same true residuals (tight),
+            // and against HF's recorded part 40 (reference only -- part 40 came from HF's own
+            // residual, so blood-vs-HF block drift shows up there, not in the GPU-vs-CPU match).
+            blood_serve.gpu.Accelerator.write_floats(hd.x, xf)?
+            head(hd, 5)?
+            let hg = Vec.filled(5 * D, 0.0f32)
+            read_h(hd, mut hg)?
+            let hc = Vec.filled(5 * D, 0.0f32)
+            let none: Vec<f32> = []
+            for t in 0..5 { q4moe.mix(m.head.view(), xf.view_of()[t * WIDE..(t + 1) * WIDE], mut scratch, mut hc.slice_mut(t * D, (t + 1) * D), mut none, 1) }
+            let hnum: f32 = 0.0
+            let hden: f32 = 0.0
+            let rnum: f32 = 0.0
+            for i in 0..5 * D {
+                let d = hg[i] - hc[i]
+                hnum += d * d
+                hden += hc[i] * hc[i]
+                let e = hg[i] - hrec[i]
+                rnum += e * e
+            }
+            let relh = hnum.sqrt() / hden.sqrt()
+            let relr = rnum.sqrt() / hden.sqrt()
+            say("head mixer h: GPU vs CPU same residual rel L2=$relh; vs HF part 40 rel L2=$relr (drift)\n")
+            assert relh < 1.0e-4
+            // The timing: 1, 16 and 128 sequences, the real rows cycled.
+            let tn: Vec<u64> = []
+            tn.push(1); tn.push(16); tn.push(128)
+            for n in tn {
+                let bx = Vec.filled(n * WIDE, 0.0f32)
+                for i in 0..n * WIDE { bx[i] = rows[i % (8 * WIDE)] }
+                blood_serve.gpu.Accelerator.write_floats(hd.x, bx)?
+                let best = 1u64 << 62
+                for _rep in 0..3 {
+                    let ts = std.time.wall_ns().to_u64()
+                    head(hd, n)?
+                    let ids2 = Vec.filled(n, 0.0f32)
+                    read_ids(hd, mut ids2)?
+                    let te = std.time.wall_ns().to_u64()
+                    if te - ts < best { best = te - ts }
+                }
+                say("head timing n=$n: ${best}ns\n")
+            }
+            free(hd)
+            say("head: the GPU matches the CPU on all eight real residuals\n")
+        }
+    }
+}
