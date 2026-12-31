@@ -1,0 +1,26 @@
+/// Loader tests: the header parse and BF16 decode core, with no filesystem.
+namespace blood_serve.st
+
+test "parse_header indexes tensors and f32s decodes BF16" {
+    // One tensor "w", shape [4], BF16, at data offsets [0,8] in a file whose data starts at 0.
+    let header: [u8] = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]}}"
+    // 1.0, -2.0, 0.5, 0.25 are exact in BF16. Little-endian: low byte then high byte.
+    let data: [u8] = [0x80, 0x3F, 0x00, 0xC0, 0x00, 0x3F, 0x80, 0x3E]
+    let tens = parse_header(header, data.len(), 0, 0)?
+    let l = tens.get("w")?
+    assert l.shape == [4u64]
+    assert l.at == 0
+    assert l.len == 8
+    let vals = f32s(data, l.at, 4)
+    assert vals[0] == 1.0f32
+    assert vals[1] == -2.0f32
+    assert vals[2] == 0.5f32
+    assert vals[3] == 0.25f32
+}
+
+test "parse_header rejects a bad offset range and an unknown dtype" {
+    let bad_range: [u8] = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[4,2]}}"
+    assert (try parse_header(bad_range, 8, 0, 0)) is .Err(_)
+    let bad_dtype: [u8] = "{\"w\":{\"dtype\":\"FP8\",\"shape\":[2],\"data_offsets\":[0,4]}}"
+    assert (try parse_header(bad_dtype, 8, 0, 0)) is .Err(_)
+}

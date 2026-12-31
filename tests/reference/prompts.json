@@ -1,0 +1,22 @@
+[
+ {
+  "name": "short_english",
+  "text": "The capital of France is"
+ },
+ {
+  "name": "code",
+  "text": "def add(a, b):\n    return a + b\n\nprint(add(2, 3))"
+ },
+ {
+  "name": "sum",
+  "text": "17 + 25 ="
+ },
+ {
+  "name": "other_language",
+  "text": "法国的首都是哪里？"
+ },
+ {
+  "name": "long_500",
+  "text": "The history of computing is a story of people making tools to make work easier. In 1843, Ada Lovelace wrote what many consider the first computer program, a method for calculating Bernoulli numbers on Charles Babbage's Analytical Engine. She saw that the machine could do more than calculate; it could manipulate symbols of any kind, as long as their meanings were expressed in relationships.\n\nNearly a century later, in 1936, Alan Turing published his paper on computable numbers, describing a machine that could simulate any other machine following a fixed set of rules. During the Second World War, his work on breaking enemy ciphers at Bletchley Park helped speed up the end of the conflict and inspired early electronic computers such as Colossus.\n\nAfter the war, universities and industry built machines that grew smaller and faster. The transistor, invented at Bell Labs in 1947, replaced the vacuum tube and made reliable computers possible. Integrated circuits followed, and with them the idea that thousands of components could share a single piece of silicon. Moore's law observed that the number of components doubled about every two years, and for decades that pattern held, driving prices down and performance up.\n\nSoftware grew to match the hardware. Operating systems managed memory and devices; compilers let people write in languages closer to their own thinking; databases kept records of everything from airline seats to bank balances. The internet, which began as a network of a few research computers, connected them all and changed how knowledge moved. By the year 2000, a person with a cheap machine could reach libraries, shops, and friends across the planet.\n\nIn recent years, machines that learn from examples have joined the toolbox. Neural networks, built from layers of simple calculations, learned to recognize images, translate languages, and play games at expert level. The largest of these systems train on text drawn from much of the public web, and they predict the next word in a sequence so well that the result reads like a person wrote it.\n\nNone of this happened by accident. Each step followed from someone asking a plain question: how can a machine check a proof? how can it remember a place? how can it suggest the next word? The answers became products, and the products changed what people expected from a machine. The next chapter is still being written, and it will likely be shaped by the same patience: small steps, tested carefully, one after another."
+ }
+]

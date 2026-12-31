@@ -31,7 +31,12 @@ fn hello_gpu() -> bool needs { blood_serve.gpu.Accelerator } fails { blood_serve
     true
 }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "loadcheck" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        return loadcheck(dir)
+    }
     provide { std.Unsafe, blood_serve.cuda.Driver, std.os.Libc } {
         let program = "${blood_serve.ptx.HEAD}${hello_program()}"
         let cuda = blood_serve.cuda.Cuda.open(program) catch { e => { say("gpu: ${e.why}"); return 1 } }
@@ -40,4 +45,18 @@ pub fn main() -> u8 {
             if ok { say("gpu: copy kernel ran, 1024 floats ok\n"); 0 } else { say("gpu: copy kernel gave wrong values\n"); 1 }
         }
     }
+}
+
+/// Temporary: open the real checkpoint and decode one tensor, to prove the Fs/mmap path.
+fn loadcheck(dir: str) -> u8 needs { std.sys.Fs, std.os.Libc } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let name = "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight"
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => { say("loc: $why\n"); return 1 } }
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => { say("bytes: $why\n"); return 1 } }
+    let vals = blood_serve.st.f32s(data, l.at, 8)
+    say("first8: ")
+    for i in 0..8 { say("${vals[i]} ") }
+    say("\n")
+    0
 }
