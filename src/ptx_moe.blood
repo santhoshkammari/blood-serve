@@ -23,8 +23,8 @@ pub const TOP: u64 = 8
 pub const PICKS: u64 = TOP + 1
 
 /// The most pairs in a tile, `2^TILE_LOG`. A single token has no pairs to share.
-priv const TILE: u64 = 8
-priv const TILE_LOG: u64 = 3
+priv const TILE: u64 = 32
+priv const TILE_LOG: u64 = 5
 
 /// The bytes of one expert: gate and up, and down.
 priv const GATE_UP_BYTES: u64 = 2 * FF * D * 2
@@ -99,88 +99,80 @@ fn sort() -> str {
     blood_serve.ptx.kernel("moe_sort", 8, b)
 }
 
-/// One tile's product with its expert's matrix: `ctaid.y` is the tile, and a group works on eight
-/// rows, a warp each, as in `ptx_split`. `%d0` the tiles, `%d1` the rows of x, `%d2` the token of
-/// each place, `%d3` the weights, `%d4` out, a row a place. With `gate_up` a warp multiplies the
-/// gate and the up row, x is picked by token, and the result is `silu(gate) * up`; without, x is
-/// picked by place and the result is the down row's sum.
-fn tiles(gate_up: bool, pairs: u64) -> str {
+/// The product of a tile of one pair with its expert's matrix: `ctaid.y` is the tile, and a group
+/// works on eight rows, a warp each, as in `ptx_split`. `%d0` the tiles, `%d1` the rows of x, `%d2`
+/// the token of each place, `%d3` the weights, `%d4` out, a row a place. With `gate_up` a warp
+/// multiplies the gate and the up row, x is picked by token, and the result is `silu(gate) * up`;
+/// without, x is picked by place and the result is the down row's sum.
+fn single(gate_up: bool) -> str {
     let cols = if gate_up { D } else { FF }
     let rows = if gate_up { FF } else { D }
     let mats: u64 = if gate_up { 2 } else { 1 }
     let rounds = cols / 256
-    let unroll = if pairs == 1 { rounds } else { 1 }
     let b = "${blood_serve.ptx.warps()}mov.u32 %r25, %ctaid.y;\nmul.wide.u32 %d20, %r25, 16;\nadd.u64 %d20, %d20, %d0;\nld.global.v4.u32 {%r26, %r27, %r28, %r29}, [%d20];\nsetp.eq.u32 %p0, %r27, 0;\n@%p0 ret;\n"
     b.push("mul.wide.u32 %d21, %r28, ${if gate_up { GATE_UP_BYTES } else { DOWN_BYTES }};\nadd.u64 %d21, %d21, %d3;\nmul.wide.u32 %d22, %r20, ${cols * 2};\nadd.u64 %d21, %d21, %d22;\nmul.wide.u32 %d22, %r21, 16;\nadd.u64 %d21, %d21, %d22;\nmul.wide.u32 %d22, %r21, 32;\nadd.u64 %d22, %d22, %d1;\n")
-    for t in 0..pairs {
-        // `%p(10 + t)`: the tile has no pair t.
-        b.push("setp.le.u32 %p${10 + t}, %r27, $t;\nadd.u32 %r${30 + t}, %r26, $t;\nmov.f32 %f$t, 0f00000000;\nmov.f32 %f${8 + t}, 0f00000000;\n@%p${10 + t} bra ready;\n")
-        if gate_up { b.push("mul.wide.u32 %d23, %r${30 + t}, 4;\nadd.u64 %d23, %d23, %d2;\nld.global.u32 %r24, [%d23];\n") } else { b.push("mov.u32 %r24, %r${30 + t};\n") }
-        b.push("mul.wide.u32 %d${30 + t}, %r24, ${cols * 4};\nadd.u64 %d${30 + t}, %d${30 + t}, %d22;\n")
-    }
-    b.push("ready:\nmov.u32 %r25, ${rounds / unroll};\nrounds:\n")
-    for m in 0..mats { for u in 0..unroll { b.push(blood_serve.ptx.load4("b32", "%r", 60 + (m * unroll + u) * 4, "%d21", m * FF * D * 2 + u * 512)) } }
+    if gate_up { b.push("mul.wide.u32 %d23, %r26, 4;\nadd.u64 %d23, %d23, %d2;\nld.global.u32 %r24, [%d23];\n") } else { b.push("mov.u32 %r24, %r26;\n") }
+    b.push("mul.wide.u32 %d30, %r24, ${cols * 4};\nadd.u64 %d30, %d30, %d22;\nmov.f32 %f0, 0f00000000;\nmov.f32 %f8, 0f00000000;\n")
+    for m in 0..mats { for u in 0..rounds { b.push(blood_serve.ptx.load4("b32", "%r", 60 + (m * rounds + u) * 4, "%d21", m * FF * D * 2 + u * 512)) } }
+    for u in 0..rounds { b.push(blood_serve.ptx.load_floats(160 + u * 8, 8, "%d30", u * 1024)) }
     for m in 0..mats {
-        for u in 0..unroll {
-            for i in 0..4u64 {
-                let w = 60 + (m * unroll + u) * 4 + i
-                let f = 30 + (m * unroll + u) * 8 + i * 2
-                b.push("shl.b32 %r24, %r$w, 16;\nmov.b32 %f$f, %r24;\nand.b32 %r24, %r$w, 4294901760;\nmov.b32 %f${f + 1}, %r24;\n")
-            }
+        for i in 0..rounds * 4 {
+            let w = 60 + m * rounds * 4 + i
+            b.push("shl.b32 %r24, %r$w, 16;\nmov.b32 %f30, %r24;\nand.b32 %r24, %r$w, 4294901760;\nmov.b32 %f31, %r24;\n")
+            for h in 0..2u64 { b.push("fma.rn.f32 %f${m * 8}, %f${30 + h}, %f${160 + i * 2 + h}, %f${m * 8};\n") }
         }
     }
-    // All loads of a round are started before the first sum waits for one.
-    for t in 0..pairs {
-        b.push("@%p${10 + t} bra loaded;\n")
-        for u in 0..unroll { b.push(blood_serve.ptx.load_floats(160 + (t + u) * 8, 8, "%d${30 + t}", u * 1024)) }
-    }
-    b.push("loaded:\n")
-    for t in 0..pairs {
-        b.push("@%p${10 + t} bra round_end;\n")
-        for m in 0..mats {
-            for i in 0..unroll * 8 { b.push("fma.rn.f32 %f${m * 8 + t}, %f${30 + m * unroll * 8 + i}, %f${160 + t * 8 + i}, %f${m * 8 + t};\n") }
-        }
-        b.push("add.u64 %d${30 + t}, %d${30 + t}, ${unroll * 1024};\n")
-    }
-    b.push("round_end:\nadd.u64 %d21, %d21, ${unroll * 512};\nsub.u32 %r25, %r25, 1;\nsetp.ne.u32 %p1, %r25, 0;\n@%p1 bra rounds;\n")
-    b.push("setp.ne.u32 %p2, %r21, 0;\nmul.wide.u32 %d24, %r20, 4;\nadd.u64 %d24, %d24, %d4;\n")
-    for t in 0..pairs {
-        b.push("@%p${10 + t} ret;\n")
-        if gate_up {
-            b.push("${blood_serve.ptx.sum_lanes([t, 8 + t], 20)}${blood_serve.ptx.silu(t, 20)}mul.rn.f32 %f$t, %f$t, %f${8 + t};\n")
-        } else {
-            b.push(blood_serve.ptx.sum_lanes([t], 20))
-        }
-        b.push("mul.wide.u32 %d25, %r${30 + t}, ${rows * 4};\nadd.u64 %d25, %d25, %d24;\n@!%p2 st.global.f32 [%d25], %f$t;\n")
-    }
-    blood_serve.ptx.kernel("${if gate_up { "moe_gate_up" } else { "moe_down" }}_$pairs", 5, b)
+    b.push(if gate_up { "${blood_serve.ptx.sum_lanes([0, 8], 20)}${blood_serve.ptx.silu(0, 20)}mul.rn.f32 %f0, %f0, %f8;\n" } else { blood_serve.ptx.sum_lanes([0], 20) })
+    b.push("setp.eq.u32 %p2, %r21, 0;\nmul.wide.u32 %d24, %r20, 4;\nadd.u64 %d24, %d24, %d4;\nmul.wide.u32 %d25, %r26, ${rows * 4};\nadd.u64 %d25, %d25, %d24;\n@%p2 st.global.f32 [%d25], %f0;\n")
+    blood_serve.ptx.kernel("${if gate_up { "moe_gate_up" } else { "moe_down" }}_1", 5, b)
 }
 
-/// The down product of a tile of up to eight pairs on the tensor cores (`ptx.tensor`): a warp has 16
-/// rows, so a group has 128, and reads the inputs of all pairs. The gate and up product stays with
-/// `tiles`, which measured 17 % faster there: it waits for the weights, not for the arithmetic.
-fn down_tiles() -> str {
-    let unroll: u64 = 8
+/// The same for a tile of up to `TILE` pairs, on the tensor cores (`ptx.tensor`): a warp has 16
+/// rows, so a group has 128, and reads the inputs of all pairs, eight at a time.
+fn tiles(gate_up: bool) -> str {
+    let cols = if gate_up { D } else { FF }
+    let rows = if gate_up { FF } else { D }
+    let mats: u64 = if gate_up { 2 } else { 1 }
+    let sets = TILE / 8
+    // 32-column steps whose loads are started together, as many as the registers allow.
+    let unroll: u64 = if gate_up { 2 } else { 4 }
     let b = "${blood_serve.ptx.warps()}shl.b32 %r20, %r20, 4;\nshr.u32 %r22, %r21, 2;\nand.b32 %r23, %r21, 3;\n"
     b.push("mov.u32 %r25, %ctaid.y;\nmul.wide.u32 %d20, %r25, 16;\nadd.u64 %d20, %d20, %d0;\nld.global.v4.u32 {%r26, %r27, %r28, %r29}, [%d20];\nsetp.eq.u32 %p0, %r27, 0;\n@%p0 ret;\n")
-    // `%d20` and `%d21` the weights of the lane's two rows, `%d22` the inputs of pair `%r22`, or of the last pair.
-    b.push("mul.wide.u32 %d23, %r28, $DOWN_BYTES;\nadd.u64 %d23, %d23, %d3;\nadd.u32 %r30, %r20, %r22;\nmul.wide.u32 %d24, %r30, ${FF * 2};\nadd.u64 %d23, %d23, %d24;\n")
-    b.push("mul.wide.u32 %d24, %r23, 16;\nadd.u64 %d20, %d23, %d24;\nadd.u64 %d21, %d20, ${FF * 16};\n")
-    b.push("sub.u32 %r30, %r27, 1;\nmin.u32 %r30, %r30, %r22;\nadd.u32 %r30, %r30, %r26;\n")
-    b.push("mul.wide.u32 %d22, %r30, ${FF * 4};\nadd.u64 %d22, %d22, %d1;\nmul.wide.u32 %d24, %r23, 32;\nadd.u64 %d22, %d22, %d24;\n")
-    b.push("${blood_serve.ptx.clear_floats(0, 4)}mov.u32 %r25, ${FF / 32 / unroll};\nrounds:\n")
-    for u in 0..unroll { for r in 0..2u64 { b.push(blood_serve.ptx.load4("b32", "%r", 60 + u * 8 + r * 4, "%d${20 + r}", u * 64)) } }
-    for u in 0..unroll { b.push(blood_serve.ptx.load_floats(40 + u * 8, 8, "%d22", u * 128)) }
-    for u in 0..unroll {
-        b.push(blood_serve.ptx.halves(40 + u * 8, 150, 130, 35))
-        for half in [150u64, 154] { b.push(blood_serve.ptx.tensor(0, 60 + u * 8, half)) }
+    // `%d20` and `%d21` the weights of the lane's two rows, `%d(30 + s)` the inputs of pair `%r22 + 8 s`, or of the last pair.
+    b.push("mul.wide.u32 %d23, %r28, ${if gate_up { GATE_UP_BYTES } else { DOWN_BYTES }};\nadd.u64 %d23, %d23, %d3;\nadd.u32 %r30, %r20, %r22;\nmul.wide.u32 %d24, %r30, ${cols * 2};\nadd.u64 %d23, %d23, %d24;\n")
+    b.push("mul.wide.u32 %d24, %r23, 16;\nadd.u64 %d20, %d23, %d24;\nadd.u64 %d21, %d20, ${cols * 16};\nmul.wide.u32 %d24, %r23, 32;\nsub.u32 %r31, %r27, 1;\n")
+    for s in 0..sets {
+        // `%p(10 + s)`: the tile has no pairs in set s.
+        b.push("setp.le.u32 %p${10 + s}, %r27, ${s * 8};\nadd.u32 %r30, %r22, ${s * 8};\nmin.u32 %r30, %r31, %r30;\nadd.u32 %r30, %r30, %r26;\n")
+        if gate_up { b.push("mul.wide.u32 %d23, %r30, 4;\nadd.u64 %d23, %d23, %d2;\nld.global.u32 %r30, [%d23];\n") }
+        b.push("mul.wide.u32 %d${30 + s}, %r30, ${cols * 4};\nadd.u64 %d${30 + s}, %d${30 + s}, %d1;\nadd.u64 %d${30 + s}, %d${30 + s}, %d24;\n")
     }
-    b.push("add.u64 %d20, %d20, ${unroll * 64};\nadd.u64 %d21, %d21, ${unroll * 64};\nadd.u64 %d22, %d22, ${unroll * 128};\nsub.u32 %r25, %r25, 1;\nsetp.ne.u32 %p1, %r25, 0;\n@%p1 bra rounds;\n")
-    for i in 0..4u64 {
-        b.push("shl.b32 %r30, %r23, 1;\nadd.u32 %r30, %r30, ${i % 2};\nsetp.lt.u32 %p2, %r30, %r27;\nadd.u32 %r30, %r30, %r26;\nmul.wide.u32 %d25, %r30, ${D * 4};\nadd.u64 %d25, %d25, %d4;\n")
-        b.push("add.u32 %r31, %r20, %r22;\nmul.wide.u32 %d26, %r31, 4;\nadd.u64 %d25, %d25, %d26;\n@%p2 st.global.f32 [%d25+${i / 2 * 32}], %f$i;\n")
+    b.push("${blood_serve.ptx.clear_floats(0, sets * mats * 4)}mov.u32 %r25, ${cols / 32 / unroll};\nrounds:\n")
+    for m in 0..mats { for u in 0..unroll { for r in 0..2u64 { b.push(blood_serve.ptx.load4("b32", "%r", 60 + (m * unroll + u) * 8 + r * 4, "%d${20 + r}", m * FF * D * 2 + u * 64)) } } }
+    for s in 0..sets {
+        b.push("@%p${10 + s} bra loaded;\n")
+        for u in 0..unroll { b.push(blood_serve.ptx.load_floats(40 + (s * unroll + u) * 8, 8, "%d${30 + s}", u * 128)) }
     }
-    blood_serve.ptx.kernel("moe_down_$TILE", 5, b)
+    b.push("loaded:\n")
+    for s in 0..sets {
+        b.push("@%p${10 + s} bra round_end;\n")
+        for u in 0..unroll {
+            b.push(blood_serve.ptx.halves(40 + (s * unroll + u) * 8, 150, 130, 35))
+            for m in 0..mats { for half in [150u64, 154] { b.push(blood_serve.ptx.tensor((s * mats + m) * 4, 60 + (m * unroll + u) * 8, half)) } }
+        }
+        b.push("add.u64 %d${30 + s}, %d${30 + s}, ${unroll * 128};\n")
+    }
+    b.push("round_end:\nadd.u64 %d20, %d20, ${unroll * 64};\nadd.u64 %d21, %d21, ${unroll * 64};\nsub.u32 %r25, %r25, 1;\nsetp.ne.u32 %p1, %r25, 0;\n@%p1 bra rounds;\n")
+    for s in 0..sets {
+        b.push("@%p${10 + s} ret;\n")
+        for i in 0..4u64 {
+            let f = s * mats * 4 + i
+            if gate_up { b.push("${blood_serve.ptx.silu(f, 36)}mul.rn.f32 %f$f, %f$f, %f${f + 4};\n") }
+            b.push("shl.b32 %r30, %r23, 1;\nadd.u32 %r30, %r30, ${s * 8 + i % 2};\nsetp.lt.u32 %p2, %r30, %r27;\nadd.u32 %r30, %r30, %r26;\nmul.wide.u32 %d25, %r30, ${rows * 4};\nadd.u64 %d25, %d25, %d4;\n")
+            b.push("add.u32 %r31, %r20, %r22;\nmul.wide.u32 %d26, %r31, 4;\nadd.u64 %d25, %d25, %d26;\n@%p2 st.global.f32 [%d25+${i / 2 * 32}], %f$f;\n")
+        }
+    }
+    blood_serve.ptx.kernel("${if gate_up { "moe_gate_up" } else { "moe_down" }}_$TILE", 5, b)
 }
 
 /// The weighted sum, a thread a channel: `%d0` the place of each pair, `%d1` its weight, `%d2` the
@@ -197,7 +189,7 @@ fn blend() -> str {
 /// Every program of this file, with the usual header.
 pub fn programs() -> str {
     let out = "${blood_serve.ptx.HEAD}${blood_serve.ptx_split.programs("moe_router", D, false)}${route()}${sort()}${blend()}"
-    out.push("${tiles(true, 1)}${tiles(true, TILE)}${tiles(false, 1)}${down_tiles()}")
+    out.push("${single(true)}${single(false)}${tiles(true)}${tiles(false)}")
     out
 }
 
@@ -304,7 +296,7 @@ pub fn launch_all(dev: Dev, x_at: u64, out_at: u64, bufs: Bufs, tokens: u64)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     let pairs = tokens * PICKS
     let (most, log): (u64, u64) = if tokens == 1 { (1, 0) } else { (TILE, TILE_LOG) }
-    // Rows of down that a group works on.
+    // Rows that a group works on.
     let high: u64 = if most == 1 { 8 } else { 128 }
     // No more tiles than this: each expert has at most one that is not full.
     let full = EXPERTS + 1 + pairs / most
@@ -312,7 +304,7 @@ pub fn launch_all(dev: Dev, x_at: u64, out_at: u64, bufs: Bufs, tokens: u64)
     blood_serve.ptx_split.start("moe_router", x_at, D * 4, dev.router, EXPERTS, tokens, blood_serve.ptx_split.to(bufs.logits, EXPERTS * 4))?
     blood_serve.gpu.Accelerator.start("moe_route", (tokens, 1), (256, 1), [x_at, bufs.logits, bufs.order, bufs.weights, dev.srouter])?
     blood_serve.gpu.Accelerator.start("moe_sort", (1, 1), (256, 1), [bufs.order, bufs.sorted, bufs.places, bufs.tiles, pairs, count, most, log])?
-    blood_serve.gpu.Accelerator.start("moe_gate_up_$most", (FF / 8, count), (256, 1), [bufs.tiles, x_at, bufs.sorted, dev.gate_up, bufs.act])?
+    blood_serve.gpu.Accelerator.start("moe_gate_up_$most", (FF / high, count), (256, 1), [bufs.tiles, x_at, bufs.sorted, dev.gate_up, bufs.act])?
     blood_serve.gpu.Accelerator.start("moe_down_$most", (D / high, count), (256, 1), [bufs.tiles, bufs.act, bufs.sorted, dev.down, bufs.y])?
     blood_serve.gpu.Accelerator.start("moe_blend", (8, tokens), (256, 1), [bufs.places, bufs.weights, bufs.y, out_at, tokens])?
 }

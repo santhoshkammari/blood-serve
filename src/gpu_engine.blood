@@ -143,7 +143,6 @@ priv fn load_layer(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u
 /// (about 69 MB a slot at ctx 64) plus the one layer a pass loads.
 pub fn open(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers: u64, slots: u64, ctx: u64, nmax: u64, keep: bool) -> Engine
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err, blood_serve.ptx_attn.Error, attention.Error } {
-    blood_serve.ptxple.scattered(files, m.ple.table)?
     let hd = blood_serve.ptx_head.load(files, nmax, true)?
     let n_gdn: u64 = 0
     let n_attn: u64 = 0
@@ -174,6 +173,8 @@ pub fn open(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers: u64,
             layers.push(l)
         }
     }
+    // Last, since some of its files also have layers, which load faster with read-ahead.
+    blood_serve.ptxple.scattered(files, m.ple.table)?
     Engine { hd, n_layers, pool, pass_buf, lens, ple_states, ple_rings, peak, layers, nmax, ctx }
 }
 
