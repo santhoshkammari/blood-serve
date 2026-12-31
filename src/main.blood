@@ -58,6 +58,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         let ple = if args.len() > 3 { args[3] } else { "/disk2/santhosh/blood-serve-data/reference/ple_prompt0.bin" }
         return provide { std.tasks.PoolTasks } { plecheck(dir, hidden, ple) }
     }
+    if args.len() > 0 && args[0] == "gencheck" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        let prompts = if args.len() > 2 { args[2] } else { "tests/reference/prompts.json" }
+        let refs = if args.len() > 3 { args[3] } else { "tests/reference/reference.json" }
+        return provide { std.tasks.PoolTasks } { gencheck(dir, prompts, refs) }
+    }
+    if args.len() > 0 && args[0] == "seqcheck" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        let ids = if args.len() > 2 { args[2] } else { "760,6511,314,9338,369" }
+        return provide { std.tasks.PoolTasks } { seqcheck(dir, ids) }
+    }
     provide { std.Unsafe, blood_serve.cuda.Driver, std.os.Libc } {
         let program = "${blood_serve.ptx.HEAD}${hello_program()}"
         let cuda = blood_serve.cuda.Cuda.open(program) catch { e => { say("gpu: ${e.why}"); return 1 } }
@@ -255,4 +266,205 @@ fn plecheck(dir: str, hidden: str, pleref: str) -> u8 needs { std.sys.Fs, std.os
     say("emb rms: ${(erms / 2048.0f32).sqrt()}\n")
     say("emb[0..3]: ${emb[0]} ${emb[1]} ${emb[2]} ${emb[3]}\n")
     if rms / rrms < 0.02 { 0 } else { 1 }
+}
+/// Largest logit index, the greedy pick.
+priv fn argmax(lg: [f32]) -> u32 {
+    let best: u64 = 0
+    for i in 1..lg.len() { if lg[i] > lg[best] { best = i } }
+    best.to_u32()
+}
+
+/// The five largest logits of `lg` (ids and values), for the near-tie mismatch report.
+/// Copies `lg`, so it stays untouched.
+priv fn top5(lg: [f32], mut ids: [u32], mut vals: [f32]) {
+    let work = Vec.filled(lg.len(), 0.0f32)
+    for j in 0..lg.len() { work[j] = lg[j] }
+    for k in 0..5 {
+        let best: u64 = 0
+        for j in 1..lg.len() { if work[j] > work[best] { best = j } }
+        ids[k] = best.to_u32()
+        vals[k] = work[best]
+        work[best] = -1.0e30
+    }
+}
+
+priv fn to_u32s(xs: Vec<u64>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in xs { out.push(x.to_u32()) }
+    out
+}
+
+/// One fixed prompt with its recorded ids: the text from prompts.json, the expected
+/// prompt ids and generated ids from reference.json.
+priv struct RefPrompt {
+    name: str,
+    text: str,
+    prompt_ids: Vec<u32>,
+    generated_ids: Vec<u32>,
+}
+
+priv fn json_u64_arr(mut c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    while c.next_elem()? is .Some(x) { out.push(x.as_u64()?) }
+    out
+}
+
+/// Reads `tests/reference/prompts.json` and `tests/reference/reference.json` and pairs
+/// them by index. None (with a message) when a file is missing or malformed.
+priv fn read_ref_prompts(prompts_path: str, ref_path: str) -> Option<Vec<RefPrompt>>
+    needs { std.sys.Fs, std.os.Libc } {
+    let pt = std.sys.Fs.read_text(prompts_path) catch {
+        std.sys.IoError { .. } => { say("cannot read $prompts_path\n"); return .None }
+        std.Malformed { .. } => { say("$prompts_path is not UTF-8\n"); return .None }
+    }
+    let rf = std.sys.Fs.read_text(ref_path) catch {
+        std.sys.IoError { .. } => { say("cannot read $ref_path\n"); return .None }
+        std.Malformed { .. } => { say("$ref_path is not UTF-8\n"); return .None }
+    }
+    let out: Vec<RefPrompt> = []
+    let texts: Vec<(str, str)> = []
+    let ok: bool = try {
+        let pc = std.json.Cursor.new(std.bytes.of_str(pt).view_of())
+        while pc.next_elem()? is .Some(e) {
+            let p = e
+            texts.push((p.field("name")?.as_str()?, p.field("text")?.as_str()?))
+        }
+        let rc = std.json.Cursor.new(std.bytes.of_str(rf).view_of())
+        while rc.next_field()? is .Some(f) {
+            if std.text.from_utf8_slice(f.key_raw)? != "prompts" { continue }
+            let arr = f.value
+            while arr.next_elem()? is .Some(e) {
+                let p = e
+                let ca = p.field("prompt_ids")?
+                let pa = json_u64_arr(mut ca)?
+                let cb = p.field("generated_ids")?
+                let ga = json_u64_arr(mut cb)?
+                let ti = out.len()
+                let nm = texts[ti].0.clone()
+                let tx = texts[ti].1.clone()
+                out.push(RefPrompt { name: nm, text: tx, prompt_ids: to_u32s(pa), generated_ids: to_u32s(ga) })
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => { say("reference json is malformed\n"); false }
+        std.Malformed { .. } => { say("reference json is not UTF-8\n"); false }
+    }
+    if !ok { return .None }
+    .Some(out)
+}
+
+/// The v0.1 gate, on the recorded token ids. For each of the five fixed prompts: prefill
+/// the recorded prompt ids, then generate `n_new` greedy tokens one at a time — the
+/// reference re-feeds the last prompt token first, so step 0's logits come from decoding
+/// that token against the prefill cache — comparing each with the recorded generated id.
+/// Prints one "prompt N (name): matched X of 32" line per prompt; a mismatch also prints
+/// both token ids and the top-5 logits of the step, so a near tie is visible. Exit 1
+/// unless all five prompts match every token.
+fn gencheck(dir: str, prompts_path: str, ref_path: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let refs = read_ref_prompts(prompts_path, ref_path)
+    if refs is .None { return 1 }
+    let rp = refs.unwrap_or([])
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let m = blood_serve.q4.bind_model(files, 40) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
+    let slots = m.blocks.len()
+    let wide = m.embed * m.streams
+    let vocab = m.vocab
+    let lg = Vec.filled(vocab, 0.0f32)
+    let ids5: [u32; 5] = [0, 0, 0, 0, 0]
+    let vals5: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let bad_prompts: u64 = 0
+    for pi in 0..rp.len() {
+        let name = rp[pi].name
+        let want = rp[pi].prompt_ids.view_of()
+        let gen_want = rp[pi].generated_ids.view_of()
+        // Prefill the prompt, then decode one token at a time like qwen4.generate, but
+        // compare every step and keep the logits of a mismatch for the report.
+        let st = blood_serve.q4.State.new(m, slots) catch { _ => { say("prompt $pi: state\n"); bad_prompts += 1; continue } }
+        let x = blood_serve.bind.start(files, want, m.embd, m.embed, m.streams) catch { _ => { say("prompt $pi: start\n"); bad_prompts += 1; continue } }
+        let pre: bool = try {
+            for i in 0..slots { blood_serve.q4.block(files, m, mut st, i, i, want, mut x, 1)? }
+            true
+        } catch { _ => false }
+        if !pre { say("prompt $pi: prefill error\n"); bad_prompts += 1; continue }
+        let n_new = gen_want.len()
+        let reported: u64 = 0
+        let gen: Vec<u32> = []
+        let cur: [u32] = [want[want.len() - 1]]
+        for step in 0..n_new {
+            let xw = blood_serve.bind.start(files, cur, m.embd, m.embed, m.streams) catch { _ => { say("prompt $pi: start step $step\n"); return 1 } }
+            let ok: bool = try {
+                for i in 0..slots { blood_serve.q4.block(files, m, mut st, i, i, cur, mut xw, 1)? }
+                true
+            } catch { _ => false }
+            if !ok { say("prompt $pi: block error step $step\n"); return 1 }
+            blood_serve.q4.logits(m, mut st, xw[xw.len() - wide..xw.len()], mut lg, 1)
+            let next = argmax(lg.view_of())
+            gen.push(next)
+            if next != gen_want[step] && reported == 0 {
+                reported += 1
+                top5(lg.view_of(), mut ids5, mut vals5)
+                say("prompt $pi ($name) step $step: blood $next ref ${gen_want[step]} top5: ")
+                for k in 0..5 { say("${ids5[k]}:${vals5[k]} ") }
+                say("\n")
+            }
+            cur = [next]
+        }
+        let matched: u64 = 0
+        for k in 0..gen.len() { if k < gen_want.len() && gen[k] == gen_want[k] { matched += 1 } }
+        say("prompt $pi ($name): matched $matched of $n_new\n")
+        if matched < n_new { bad_prompts += 1 }
+    }
+    if bad_prompts == 0 { 0 } else { 1 }
+}
+
+/// Comma-separated u32 list, e.g. "760,6511,314".
+priv fn parse_ids(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    let i: u64 = 0
+    let acc = 0u64
+    let have: u64 = 0
+    while i <= n {
+        let c: u8 = if i < n { s.byte(i) } else { 44 }
+        if c >= 48u8 && c <= 57u8 {
+            acc = acc * 10u64 + (c - 48u8).to_u64()
+            have = 1u64
+        } else {
+            if have > 0 { out.push(acc.to_u32()) }
+            acc = 0u64
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Dev probe: prefill `ids` in ONE pass and print the top-5 logits of the last position.
+/// Compared against the incremental decode of the same tokens, a full prefill isolates
+/// whether a decode-step mismatch comes from the decode path or from the maths itself.
+fn seqcheck(dir: str, ids_arg: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let m = blood_serve.q4.bind_model(files, 40) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
+    let ids = parse_ids(ids_arg)
+    if ids.len() == 0 { say("no ids\n"); return 1 }
+    let slots = m.blocks.len()
+    let wide = m.embed * m.streams
+    let lg = Vec.filled(m.vocab, 0.0f32)
+    let st = blood_serve.q4.State.new(m, slots) catch { _ => { say("state\n"); return 1 } }
+    let x = blood_serve.bind.start(files, ids.view_of(), m.embd, m.embed, m.streams) catch { _ => { say("start\n"); return 1 } }
+    let run: bool = try {
+        for i in 0..slots { blood_serve.q4.block(files, m, mut st, i, i, ids.view_of(), mut x, 1)? }
+        true
+    } catch { _ => false }
+    if !run { say("block error\n"); return 1 }
+    blood_serve.q4.logits(m, mut st, x[x.len() - wide..x.len()], mut lg, 1)
+    let ids5: [u32; 5] = [0, 0, 0, 0, 0]
+    let vals5: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    top5(lg.view_of(), mut ids5, mut vals5)
+    say("top5: ")
+    for k in 0..5 { say("${ids5[k]}:${vals5[k]} ") }
+    say("\n")
+    0
 }

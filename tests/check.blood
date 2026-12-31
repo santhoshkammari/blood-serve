@@ -1,0 +1,64 @@
+/// End-to-end gate for v0.1. Rebuilds blood-serve from a clean output dir, then runs
+/// `gencheck`: the 5 recorded prompts, 32 greedy tokens each, compared token by token
+/// against tests/reference/reference.json. Exits 1 unless every token matches.
+///
+/// Run from the repo root:
+///   blood run tests/check.blood -- <toolchain> [model-dir]
+///
+/// <toolchain> is the Blood 0.0.28 binary (the `blood` on PATH may be another version).
+/// [model-dir] defaults to /disk1/models/Qwen4-35B-A3B.
+namespace blood_serve.check
+
+fn say(s: str) needs { std.os.Libc } {
+    try { std.os.print(s)? } catch { std.os.Errno { .. } => {} }
+}
+
+fn code_of(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code,
+        .Signal { .. } => 255,
+        .Unknown => 255,
+    }
+}
+
+/// Runs a command, prints everything it wrote, returns its exit code (255 if killed).
+fn run_print(cmd: std.sys.Command) -> u8 needs { std.sys.Process, std.os.Libc } {
+    let r = std.sys.Process.run_status(cmd) catch { _ => { say("run: io error\n"); return 255 } }
+    if r.stdout.len() > 0 { say(r.stdout) }
+    if r.stderr.len() > 0 { say(r.stderr) }
+    code_of(r.status)
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        say("usage: blood run tests/check.blood -- <toolchain> [model-dir]\n")
+        return 2
+    }
+    let toolchain = args[0]
+    let model = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+    let out = "/tmp/blood-serve-check"
+    // Clean state: a fresh build dir every run, so nothing stale is reused.
+    if std.sys.Fs.exists(out) catch { _ => false } {
+        std.sys.Fs.remove_tree(out) catch { _ => {} }
+    }
+    std.sys.Fs.make_dir_all(out) catch { _ => { say("cannot create $out\n"); return 1 } }
+    let bin = "$out/blood-serve"
+    say("check: building blood-serve\n")
+    let build = std.sys.command(toolchain)
+    std.sys.arg(mut build, "build")
+    std.sys.arg(mut build, "-o")
+    std.sys.arg(mut build, bin)
+    let bc = run_print(build)
+    if bc != 0 { say("check: build failed, exit $bc\n"); return 1 }
+    say("check: running gencheck (5 prompts x 32 tokens)\n")
+    let run = std.sys.command(bin)
+    std.sys.arg(mut run, "gencheck")
+    std.sys.arg(mut run, model)
+    std.sys.arg(mut run, "tests/reference/prompts.json")
+    std.sys.arg(mut run, "tests/reference/reference.json")
+    let rc = run_print(run)
+    if rc != 0 { say("check: gencheck failed, exit $rc\n"); return 1 }
+    say("check: ok\n")
+    0
+}

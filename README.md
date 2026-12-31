@@ -3,6 +3,10 @@
 A model server written in Blood. It does the job of `vllm serve`: load a model and serve it over an API.
 
 Status: no server code yet. This repository holds the goal and the numbers to beat.
+v0.1 adds a pure-Blood CPU inference path for Qwen4-35B-A3B (BF16 safetensors): a 40-block
+forward pass and greedy generation on kept cache state, gated by
+`blood run tests/check.blood -- <blood-0.0.28>`, which rebuilds from clean and checks 5 fixed
+prompts (32 tokens each) token by token against a recorded CPU-transformers reference.
 
 ## Goal
 

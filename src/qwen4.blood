@@ -367,6 +367,10 @@ pub fn logits(m: Model, mut st: State, x: [f32], mut out: [f32], workers: u64) n
 }
 
 /// Greedy generation: prefill `tokens`, then emit `n_new` more. Returns only the generated ids.
+/// The reference loop (gen_reference.py) re-feeds the last prompt token into the decode path:
+/// step 0's logits come from decoding that token against the prefill cache, not from the
+/// prefill's own logits, and every later step decodes the token just generated. This mirrors
+/// it exactly, because the cache state differs between the two patterns.
 pub fn generate(files: blood_serve.st.Files, m: Model, tokens: [u32], n_new: u64, workers: u64) -> Vec<u32>
     needs { std.tasks.Tasks } fails { Error, blood_serve.ple.Error, blood_serve.st.Err } requires tokens.len() > 0 {
     let slots = m.blocks.len()
@@ -376,16 +380,16 @@ pub fn generate(files: blood_serve.st.Files, m: Model, tokens: [u32], n_new: u64
     let lg = Vec.filled(vocab, 0.0f32)
     let x = blood_serve.bind.start(files, tokens, m.embd, m.embed, m.streams)?
     for i in 0..slots { block(files, m, mut st, i, i, tokens, mut x, workers)? }
-    logits(m, mut st, x[x.len() - wide..x.len()], mut lg, workers)
-    let next = greedy(lg.view_of())
     let gen: Vec<u32> = []
+    let last: u32 = tokens[tokens.len() - 1]
+    let cur: [u32] = [last]
     for step in 0..n_new {
-        gen.push(next)
-        let cur: [u32] = [next]
         let xc = blood_serve.bind.start(files, cur, m.embd, m.embed, m.streams)?
         for i in 0..slots { block(files, m, mut st, i, i, cur, mut xc, workers)? }
         logits(m, mut st, xc[xc.len() - wide..xc.len()], mut lg, workers)
-        next = greedy(lg.view_of())
+        let next = greedy(lg.view_of())
+        gen.push(next)
+        cur = [next]
     }
     gen
 }
