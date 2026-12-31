@@ -319,16 +319,13 @@ test "layer pass timing: 4 layers loaded, 50 one-token passes" {
         let timer = blood_serve.cuda.timer_of(cuda)
         provide { blood_serve.cuda.Nvidia(cuda) } {
             // The four layers load once and stay loaded; their loads are timed apart.
-            std.os.print("phase: open done\n")?
             let ls: Vec<Layer> = []
             let loads: Vec<u64> = []
             for phys in [0u64, 1, 2, 3] {
-                std.os.print("phase: loading $phys\n")?
                 let t0 = std.time.wall_ns().to_u64()
                 ls.push(load(files, m, phys, 64)?)
                 loads.push(std.time.wall_ns().to_u64() - t0)
             }
-            std.os.print("phase: loaded\n")?
             let tw0 = std.time.wall_ns().to_u64()
             for li in 0..4 { blood_serve.gpu.Accelerator.write_floats(ls[li].x, x0)? }
             let write_ns = std.time.wall_ns().to_u64() - tw0
@@ -377,7 +374,9 @@ test "layer pass timing: 4 layers loaded, 50 one-token passes" {
             let marks: Vec<Vec<u64>> = []
             let syncs: Vec<Vec<u64>> = []
             let gsums: Vec<Vec<f32>> = []
+            let runs: Vec<Vec<u64>> = []
             for li in 0..4 {
+                runs.push(Vec.filled(npass, 0u64))
                 walls.push(Vec.filled(npass, 0u64))
                 hosts.push(Vec.filled(npass, 0u64))
                 marks.push(Vec.filled(npass, 0u64))
@@ -390,7 +389,6 @@ test "layer pass timing: 4 layers loaded, 50 one-token passes" {
                 gpu_s.push(Vec.with_capacity<f32>(0))
                 host_s.push(Vec.with_capacity<f32>(0))
             }
-            std.os.print("phase: events made\n")?
             let lens: Vec<u64> = Vec.filled(4, 0u64)
             for pass in 0..npass {
                 for li in 0..4 {
@@ -415,6 +413,12 @@ test "layer pass timing: 4 layers loaded, 50 one-token passes" {
                         host_s[gi].push(hp[i].to_f32())
                     }
                     gsums[li][pass] = gsum
+                    // The same layer through the plain `run`, without marks: if this is far
+                    // quicker, the marks and their events are the cost, not the programs.
+                    let tr0 = std.time.wall_ns().to_u64()
+                    let rr = run(mut ls[li], files, m, ids, n)?
+                    runs[li][pass] = std.time.wall_ns().to_u64() - tr0
+                    let _ = rr
                 }
             }
             // The frees, timed apart.
@@ -443,6 +447,10 @@ test "layer pass timing: 4 layers loaded, 50 one-token passes" {
                 let rest = if cover > wmed { 0 } else { wmed - cover }
                 let pct = (cover.to_f32() * 100.0f32) / wmed.to_f32()
                 std.os.print("PASSCOVER layer=$li covered_pct=$pct rest_ns=$rest\n")?
+                sort_u64(mut runs[li])
+                let rmin = runs[li][0]
+                let rmed = runs[li][mid]
+                std.os.print("PASSRUN layer=$li run_min_ns=$rmin run_med_ns=$rmed\n")?
             }
             let ld0 = loads[0]
             let ld1 = loads[1]
@@ -461,7 +469,10 @@ test "layer pass timing: 4 layers loaded, 50 one-token passes" {
                 let h0 = host_s[gi][0]
                 let hm = host_s[gi][mid]
                 let cnt = gpu_s[gi].len()
-                std.os.print("PASSPART name=$nm2 gpu_min_us=$g0 gpu_med_us=$gm host_min_ns=$h0 host_med_ns=$hm n=$cnt\n")?
+                let p90i = (cnt * 9) / 10
+                let g90 = gpu_s[gi][p90i]
+                let gmax = gpu_s[gi][cnt - 1]
+                std.os.print("PASSPART name=$nm2 gpu_min_us=$g0 gpu_med_us=$gm gpu_p90_us=$g90 gpu_max_us=$gmax host_min_ns=$h0 host_med_ns=$hm n=$cnt\n")?
             }
             std.os.print("pass timing done\n")?
         }
