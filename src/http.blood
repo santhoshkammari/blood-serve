@@ -1,0 +1,622 @@
+/// HTTP server for the OpenAI-shaped endpoints, on one readiness queue (epoll/kqueue),
+/// std only: the recipe follows the toolchain's kqueue_server example. One thread, every
+/// socket non-blocking. Per connection: READING (accumulate until one whole request),
+/// GENERATING (one engine token per loop pass, so 64 streams interleave), WRITING (flush,
+/// then close). Every answer carries `Connection: close`.
+namespace blood_serve.http
+
+/// `127.0.0.1`.
+pub const LOOPBACK: u32 = 2130706433
+
+/// The listener's token. Client tokens are their descriptor plus one, and a descriptor is
+/// below `2^31`, so they never collide with it.
+pub const LISTENER: u64 = 9223372036854775808
+
+/// Requests larger than this get a 413 and are never read further.
+pub const MAX_BODY: u64 = 4194304
+
+pub const ST_READING: u8 = 0
+pub const ST_GENERATING: u8 = 1
+pub const ST_WRITING: u8 = 2
+
+/// One client: bytes received, reply bytes not yet written, and the generation state.
+pub struct Conn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    state: u8,
+    /// The engine session; valid only while `state == ST_GENERATING`.
+    session: blood_serve.engine.Session,
+    gen_model: str,
+    gen_id: str,
+    gen_stream: bool,
+    gen_chat: bool,
+    gen_stop: Vec<str>,
+    gen_include_usage: bool,
+    gen_prompt_tokens: u64,
+    gen_out_tokens: u64,
+    gen_text: std.bytes.Bytes,
+}
+
+pub fn Conn.new() -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        state: ST_READING,
+        session: blood_serve.engine.Session { pending: Vec.new(), limit: 0, emitted: 0 },
+        gen_model: "",
+        gen_id: "",
+        gen_stream: false,
+        gen_chat: false,
+        gen_stop: Vec.new(),
+        gen_include_usage: false,
+        gen_prompt_tokens: 0,
+        gen_out_tokens: 0,
+        gen_text: std.bytes.Bytes.new(),
+    }
+}
+
+/// Every open client keyed by its raw descriptor, plus the request-id counter. Clients are
+/// held by raw descriptor because a map holds only copied values and `std.os.Fd` is linear.
+pub struct Server {
+    conns: Map<i32, Conn>,
+    next_id: u64,
+}
+
+/// What one socket call did: moved `n` bytes, had nothing to move now, saw the peer's clean
+/// end (a read of 0), or failed for good.
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Socket helpers (adapted from the kqueue_server example)
+// ---------------------------------------------------------------------------
+
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 4096)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// Writes `c.outbox` until empty or the socket is full. False when the write failed for good.
+pub fn flush(fd: i32, mut c: Conn) -> bool needs { std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Closes client `fd` and forgets it, cancelling a running generation.
+pub fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine } {
+    let .Some(c) = s.conns.remove(fd) else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+        return
+    }
+    if c.state == ST_GENERATING {
+        blood_serve.engine.Engine.cancel(c.session)
+        c.session = blood_serve.engine.Session { pending: Vec.new(), limit: 0, emitted: 0 }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    s.conns.insert(fd, Conn.new())
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request framing
+// ---------------------------------------------------------------------------
+
+fn append_str(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        out.push_byte(s.byte(i))
+    }
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn ci_prefix(s: str, name: str) -> bool {
+    if s.len() < name.len() { return false }
+    loop (i: u64 = 0) {
+        if i == name.len() { return true }
+        if lower_byte(s.byte(i)) != name.byte(i) { return false }
+        continue(i + 1)
+    }
+}
+
+/// End offset of the header block (past the blank line), or none while it is incomplete.
+fn header_end(b: std.bytes.Bytes) -> Option<u64> {
+    let n = b.len()
+    if n < 4 { return .None }
+    loop (i: u64 = 0) {
+        if i + 4 > n { return .None }
+        if b.byte(i) == 13 && b.byte(i + 1) == 10 && b.byte(i + 2) == 13 && b.byte(i + 3) == 10 {
+            return .Some(i + 4)
+        }
+        continue(i + 1)
+    }
+}
+
+fn content_length(headers: str) -> u64 {
+    for line in headers.split("\r\n") {
+        if line.len() >= 15 && ci_prefix(line, "content-length") {
+            let p = try { line.split_once(":")? } catch { std.NotFound { .. } => std.text.Pair { before: "", after: "" } }
+            return std.num.parse_u64(p.after.trim()) ?? 0
+        }
+    }
+    0
+}
+
+/// The request line's method and path; empty when the line is malformed.
+fn parse_request_line(head: str) -> (str, str) {
+    let n = head.len()
+    let end = n
+    loop (i: u64 = 0) {
+        if i + 1 >= n { break }
+        if head.byte(i) == 13 && head.byte(i + 1) == 10 {
+            end = i
+            break
+        }
+        continue(i + 1)
+    }
+    let line = std.bytes.Bytes.with_capacity(end)
+    loop (i: u64 = 0) {
+        if i == end { break }
+        line.push_byte(head.byte(i))
+        continue(i + 1)
+    }
+    let text = line.into_str_lossy()
+    let a = try { text.split_once(" ")? } catch { std.NotFound { .. } => std.text.Pair { before: "", after: "" } }
+    if a.before == "" { return ("", "") }
+    let b = try { a.after.split_once(" ")? } catch { std.NotFound { .. } => std.text.Pair { before: "", after: "" } }
+    (a.before, b.before)
+}
+
+fn http_msg(status: str, ctype: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+fn sse_headers() -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+}
+
+fn push_reply(mut c: Conn, status: str, message: str) {
+    let body = blood_serve.openai.error_json(message, "invalid_request_error")
+    let m = http_msg(status, "application/json", body)
+    append_str(mut c.outbox, m)
+    c.state = ST_WRITING
+}
+
+/// Writes the outbox; closes the connection when it is fully sent.
+fn finish_write(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Conn) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine } {
+    let _ = flush(fd, mut c)
+    if c.outbox.len() == 0 {
+        hang_up(mut s, mut poll, fd)
+    } else {
+        watch(mut poll, fd, std.sys.Interest.of(.Writable))
+        s.conns.insert(fd, move c)
+    }
+}
+
+fn keep(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Conn, interest: std.sys.Interest) needs { std.sys.Poll } {
+    watch(mut poll, fd, interest)
+    s.conns.insert(fd, move c)
+}
+
+// ---------------------------------------------------------------------------
+// Generation
+// ---------------------------------------------------------------------------
+
+fn suffix_match(text: std.bytes.Bytes, stop: str) -> bool {
+    let n = text.len()
+    let m = stop.len()
+    if m == 0 || m > n { return false }
+    loop (j: u64 = 0) {
+        if j == m { return true }
+        if text.byte(n - m + j) != stop.byte(j) { return false }
+        continue(j + 1)
+    }
+}
+
+/// Builds the final answer (stream: last chunks + [DONE]; plain: the whole JSON) and
+/// switches the connection to WRITING.
+fn finalize(mut c: Conn, finish: str) {
+    let content = std.bytes.Bytes.to_str_range(c.gen_text, 0, c.gen_text.len()) ?? ""
+    let u = blood_serve.openai.usage_new(c.gen_prompt_tokens, c.gen_out_tokens)
+    if c.gen_stream {
+        let usage: Option<blood_serve.openai.Usage> = if c.gen_include_usage { .Some(u) } else { .None }
+        let chunk = if c.gen_chat {
+            blood_serve.openai.sse_chat_final(c.gen_id, c.gen_model, finish, usage)
+        } else {
+            blood_serve.openai.sse_completion_final(c.gen_id, c.gen_model, finish, usage)
+        }
+        append_str(mut c.outbox, chunk)
+        append_str(mut c.outbox, blood_serve.openai.sse_done())
+    } else {
+        let body = if c.gen_chat {
+            blood_serve.openai.chat_response_json(c.gen_id, c.gen_model, content, finish, u)
+        } else {
+            blood_serve.openai.completion_response_json(c.gen_id, c.gen_model, content, finish, u)
+        }
+        let m = http_msg("200 OK", "application/json", body)
+        append_str(mut c.outbox, m)
+    }
+    c.state = ST_WRITING
+}
+
+/// One engine token per call, so many streams interleave on one thread.
+fn gen_tick(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Conn) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } {
+    let step: Option<blood_serve.engine.GenStep> = try {
+        .Some(blood_serve.engine.Engine.next(mut c.session)?)
+    } catch {
+        blood_serve.engine.EngineError.BadInput | blood_serve.engine.EngineError.Cancelled | blood_serve.engine.EngineError.Internal => .None,
+    }
+    match step {
+        .Some(blood_serve.engine.GenStep.Token { id }) => {
+            c.gen_out_tokens = c.gen_out_tokens + 1
+            let piece = blood_serve.engine.Codec.decode(id)
+            c.gen_text.push_str(piece)
+            let hit: u64 = 0
+            for i in 0..c.gen_stop.len() {
+                if suffix_match(c.gen_text, c.gen_stop[i]) {
+                    hit = c.gen_stop[i].len()
+                    break
+                }
+            }
+            if hit > 0 {
+                c.gen_text.truncate(c.gen_text.len() - hit)
+                blood_serve.engine.Engine.cancel(c.session)
+                c.session = blood_serve.engine.Session { pending: Vec.new(), limit: 0, emitted: 0 }
+                finalize(mut c, "stop")
+            } else if c.gen_stream {
+                let chunk = if c.gen_chat {
+                    blood_serve.openai.sse_chat_delta(c.gen_id, c.gen_model, piece)
+                } else {
+                    blood_serve.openai.sse_completion_delta(c.gen_id, c.gen_model, piece)
+                }
+                append_str(mut c.outbox, chunk)
+                let _ = flush(fd, mut c)
+            }
+        },
+        .Some(blood_serve.engine.GenStep.Eos) => finalize(mut c, "stop"),
+        .Some(blood_serve.engine.GenStep.Length) => finalize(mut c, "length"),
+        .None => finalize(mut c, "stop"),
+    }
+    if c.state == ST_WRITING {
+        finish_write(mut s, mut poll, fd, move c)
+        return
+    }
+    keep(mut s, mut poll, fd, move c, std.sys.Interest.of(.Writable))
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+/// The fields both endpoints share, after parsing; none when the body was unusable.
+struct ReqFields {
+    model: str,
+    stream: bool,
+    max_tokens: u64,
+    temperature: f64,
+    stop: Vec<str>,
+    include_usage: bool,
+    prompt_ids: Vec<u32>,
+}
+
+fn start_generation(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Conn, body: str, chat: bool) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } {
+    let fields: Option<ReqFields> = try {
+        if chat {
+            let r = blood_serve.openai.parse_chat(body)?
+            let text = blood_serve.openai.chat_text(r.messages)
+            .Some(ReqFields {
+                model: r.model,
+                stream: r.stream,
+                max_tokens: r.max_tokens,
+                temperature: r.temperature,
+                stop: r.stop,
+                include_usage: r.include_usage,
+                prompt_ids: blood_serve.engine.Codec.encode(text)?,
+            })
+        } else {
+            let r = blood_serve.openai.parse_completion(body)?
+            let ids = match r.prompt_ids {
+                .Some(ids) => ids,
+                .None => blood_serve.engine.Codec.encode(r.prompt ?? "")?,
+            }
+            .Some(ReqFields {
+                model: r.model,
+                stream: r.stream,
+                max_tokens: r.max_tokens,
+                temperature: r.temperature,
+                stop: r.stop,
+                include_usage: r.include_usage,
+                prompt_ids: ids,
+            })
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+        blood_serve.openai.ParseError.Malformed | blood_serve.openai.ParseError.Missing => .None,
+        blood_serve.engine.EngineError.BadInput | blood_serve.engine.EngineError.Cancelled | blood_serve.engine.EngineError.Internal => .None,
+    }
+    let .Some(f) = fields else {
+        push_reply(mut c, "400 Bad Request", "request could not be parsed")
+        finish_write(mut s, mut poll, fd, move c)
+        return
+    }
+    let req = blood_serve.engine.GenRequest {
+        prompt_ids: f.prompt_ids,
+        max_tokens: f.max_tokens,
+        temperature: f.temperature,
+    }
+    let started: Option<blood_serve.engine.Session> = try {
+        .Some(blood_serve.engine.Engine.start(req)?)
+    } catch {
+        blood_serve.engine.EngineError.BadInput | blood_serve.engine.EngineError.Cancelled | blood_serve.engine.EngineError.Internal => .None,
+    }
+    let .Some(sess) = started else {
+        push_reply(mut c, "400 Bad Request", "request could not start")
+        finish_write(mut s, mut poll, fd, move c)
+        return
+    }
+    s.next_id = s.next_id + 1
+    c.session = sess
+    c.state = ST_GENERATING
+    c.gen_model = f.model
+    c.gen_id = "${if chat { "chatcmpl" } else { "cmpl" }}-${s.next_id}"
+    c.gen_stream = f.stream
+    c.gen_chat = chat
+    c.gen_stop = f.stop
+    c.gen_include_usage = f.include_usage
+    c.gen_prompt_tokens = req.prompt_ids.len()
+    c.gen_out_tokens = 0
+    c.gen_text = std.bytes.Bytes.new()
+    if f.stream {
+        append_str(mut c.outbox, sse_headers())
+        if chat {
+            append_str(mut c.outbox, blood_serve.openai.sse_chat_role(c.gen_id, c.gen_model))
+        }
+        let _ = flush(fd, mut c)
+    }
+    keep(mut s, mut poll, fd, move c, std.sys.Interest.of(.Writable))
+}
+
+/// One whole request has arrived (or the connection is done): route and answer.
+fn serve_request(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Conn) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } {
+    let .Some(he) = header_end(c.inbox) else {
+        if c.inbox.len() > MAX_BODY {
+            push_reply(mut c, "413 Payload Too Large", "headers or body exceed the limit")
+            finish_write(mut s, mut poll, fd, move c)
+            return
+        }
+        keep(mut s, mut poll, fd, move c, std.sys.Interest.of(.Readable))
+        return
+    }
+    let head = std.bytes.Bytes.to_str_range(c.inbox, 0, he) ?? ""
+    let cl = content_length(head)
+    if cl > MAX_BODY {
+        push_reply(mut c, "413 Payload Too Large", "request body exceeds the limit")
+        finish_write(mut s, mut poll, fd, move c)
+        return
+    }
+    if c.inbox.len() < he + cl {
+        keep(mut s, mut poll, fd, move c, std.sys.Interest.of(.Readable))
+        return
+    }
+    let body = std.bytes.Bytes.to_str_range(c.inbox, he, he + cl) ?? ""
+    c.inbox.consume(he + cl)
+    let (method, path) = parse_request_line(head)
+    let model = blood_serve.engine.Engine.model_id()
+    if method == "GET" && path == "/health" {
+        append_str(mut c.outbox, http_msg("200 OK", "application/json", blood_serve.openai.health_json(model)))
+        c.state = ST_WRITING
+        finish_write(mut s, mut poll, fd, move c)
+        return
+    }
+    if method == "GET" && path == "/v1/models" {
+        append_str(mut c.outbox, http_msg("200 OK", "application/json", blood_serve.openai.models_json(model)))
+        c.state = ST_WRITING
+        finish_write(mut s, mut poll, fd, move c)
+        return
+    }
+    if method == "POST" && path == "/v1/chat/completions" {
+        start_generation(mut s, mut poll, fd, move c, body, true)
+        return
+    }
+    if method == "POST" && path == "/v1/completions" {
+        start_generation(mut s, mut poll, fd, move c, body, false)
+        return
+    }
+    push_reply(mut c, "404 Not Found", "no such route")
+    finish_write(mut s, mut poll, fd, move c)
+}
+
+fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } {
+    if !s.conns.contains(fd) {
+        return
+    }
+    if dead {
+        hang_up(mut s, mut poll, fd)
+        return
+    }
+    let .Some(c) = s.conns.remove(fd) else { return }
+    if c.state == ST_READING {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => serve_request(mut s, mut poll, fd, move c),
+            .Blocked => keep(mut s, mut poll, fd, move c, std.sys.Interest.of(.Readable)),
+            _ => hang_up(mut s, mut poll, fd),
+        }
+        return
+    }
+    if c.state == ST_GENERATING {
+        gen_tick(mut s, mut poll, fd, move c)
+        return
+    }
+    let _ = flush(fd, mut c)
+    if c.outbox.len() == 0 {
+        hang_up(mut s, mut poll, fd)
+    } else {
+        keep(mut s, mut poll, fd, move c, std.sys.Interest.of(.Writable))
+    }
+}
+
+/// Serves on raw `listener` from `poll` until waiting fails, and returns that failure.
+pub fn run(listener: i32, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } {
+    let s = Server { conns: Map.new(), next_id: 0 }
+    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+/// Listens on `127.0.0.1:port` (port 0 picks an ephemeral one) and returns the raw listener
+/// descriptor, or none when the bind or the non-blocking switch failed.
+pub fn bind(port: u16) -> Option<i32> needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), std.sys.ListenOptions {})?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Some(err) {
+        close_fd(raw)
+        fail err
+    }
+    .Some(raw)
+}
+
+/// Binds `127.0.0.1:port`, opens a poll queue and serves until waiting fails.
+pub fn serve(port: u16) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } fails { std.sys.IoError } {
+    let bound = bind(port)?
+    let .Some(raw) = bound else {
+        fail std.sys.io(std.sys.IoKind.Invalid, "bind")
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match poll {
+        .None => {
+            close_fd(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+        },
+        .Some(queue) => {
+            let q = queue
+            let stopped = run(raw, mut q)
+            std.sys.Poll.close(mut q) ?? ()
+            close_fd(raw)
+            fail stopped
+        },
+    }
+}
