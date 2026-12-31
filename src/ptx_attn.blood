@@ -266,7 +266,7 @@ fn iscore_program() -> str {
     b.push("sub.u32 %r17, %r17, 1;\nsetp.ne.u32 %p1, %r17, 0;\n@%p1 bra dotloop;\n")
     b.push("max.f32 %f1, %f1, 0f00000000;\nadd.rn.f32 %f0, %f0, %f1;\n")
     b.push("add.u64 %d20, %d20, 512;\nadd.u32 %r16, %r16, 1;\nsetp.ne.u32 %p2, %r16, 4;\n@%p2 bra headloop;\n")
-    b.push("sqrt.rn.f32 %f2, 0f42800000;\ndiv.rn.f32 %f2, 0f3F800000, %f2;\nmul.rn.f32 %f0, %f0, %f2;\n")
+    b.push("sqrt.rn.f32 %f2, 0f43000000;\ndiv.rn.f32 %f2, 0f3F800000, %f2;\nmul.rn.f32 %f0, %f0, %f2;\n")
     // scores[t * maxp + p]
     b.push("mul.lo.u32 %r18, %r5, %r19;\nadd.u32 %r18, %r18, %r7;\nshl.b32 %r18, %r18, 2;\n")
     b.push("cvt.u64.u32 %d22, %r18;\nadd.u64 %d22, %d2, %d22;\nst.global.f32 [%d22], %f0;\n")
@@ -326,7 +326,7 @@ fn sel_program() -> str {
     b.push("add.u32 %r14, %r13, 1;\nshr.u32 %r14, %r14, 2;\n") // n = (pos + 1) / 4
     b.push("setp.gt.u32 %p6, %r14, 512;\n@%p6 bra heapA;\n")
     // The sequence still fits: every pool and the tail stay.
-    b.push("mov.u32 %r15, 0;\nmov.u32 %r6, 0;\n")
+    b.push("mov.u32 %r15, 0;\nmov.u32 %r6, 0;\nsetp.eq.u32 %p9, %r14, 0;\n@%p9 bra tailA;\n")
     b.push("allA:\nshl.b32 %r16, %r15, 2;\nmul.wide.u32 %d27, %r6, 4;\nadd.u64 %d28, %d22, %d27;\n")
     b.push("st.global.u32 [%d28], %r16;\nadd.u32 %r17, %r16, 1;\nst.global.u32 [%d28+4], %r17;\n")
     b.push("add.u32 %r17, %r17, 1;\nst.global.u32 [%d28+8], %r17;\nadd.u32 %r17, %r17, 1;\n")
@@ -362,10 +362,10 @@ fn sel_program() -> str {
     b.push("add.u32 %r29, %r29, 1;\nst.global.u32 [%d28+8], %r29;\nadd.u32 %r29, %r29, 1;\n")
     b.push("st.global.u32 [%d28+12], %r29;\nadd.u32 %r6, %r6, 4;\n")
     b.push("keepcontA:\nadd.u32 %r15, %r15, 1;\nsetp.ne.u32 %p5, %r15, %r14;\n@%p5 bra keepA;\n")
-    b.push("tailA:\nadd.u32 %r16, %r13, 1;\nand.b32 %r16, %r16, 3;\nmov.u32 %r17, 0;\n")
+    b.push("tailA:\nadd.u32 %r16, %r13, 1;\nand.b32 %r16, %r16, 3;\nsetp.eq.u32 %p9, %r16, 0;\n@%p9 bra cntA;\nmov.u32 %r17, 0;\n")
     b.push("tailloopA:\nsub.u32 %r29, %r13, %r17;\nmul.wide.u32 %d27, %r6, 4;\nadd.u64 %d28, %d22, %d27;\n")
     b.push("st.global.u32 [%d28], %r29;\nadd.u32 %r6, %r6, 1;\nadd.u32 %r17, %r17, 1;\n")
-    b.push("setp.ne.u32 %p5, %r17, %r16;\n@%p5 bra tailloopA;\n")
+    b.push("setp.ne.u32 %p5, %r17, %r16;\n@%p5 bra tailloopA;\ncntA:\n")
     b.push("mul.wide.u32 %d27, %r0, 4;\nadd.u64 %d28, %d3, %d27;\nst.global.u32 [%d28], %r6;\n")
     kern("attn_sel", 9, b)
 }
@@ -386,7 +386,7 @@ fn scores_program() -> str {
     b.push("mul.wide.u32 %d12, %r4, 16384;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d13, %r6, 1024;\nadd.u64 %d12, %d12, %d13;\n")
     b.push("mov.u64 %d30, 0;\n")
     b.push("cvt.u32.u64 %r20, %d10;\nsetp.eq.u32 %p4, %r20, 0;\n@%p4 bra scores_row;\n")
-    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d8, %d20;\nld.global.u32 %r21, [%d20];\n")
+    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d7, %d20;\nld.global.u32 %r21, [%d20];\n")
     b.push("cvt.u32.u64 %r22, %d9;\nmul.wide.u32 %d30, %r21, %r22;\n")
     b.push("scores_row:\n")
     b.push("div.u32 %r14, %r6, 8;\nmul.lo.u32 %r14, %r14, 1024;\ncvt.u64.u32 %d14, %r14;\n")
@@ -423,7 +423,7 @@ fn out_program() -> str {
     b.push("div.u32 %r8, %r6, 8;\nmul.lo.u32 %r8, %r8, 1024;\nmul.lo.u32 %r7, %r7, 256;\n")
     b.push("mov.u64 %d30, 0;\n")
     b.push("cvt.u32.u64 %r20, %d10;\nsetp.eq.u32 %p3, %r20, 0;\n@%p3 bra out_row;\n")
-    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d8, %d20;\nld.global.u32 %r21, [%d20];\n")
+    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d7, %d20;\nld.global.u32 %r21, [%d20];\n")
     b.push("cvt.u32.u64 %r22, %d9;\nmul.wide.u32 %d30, %r21, %r22;\n")
     b.push("out_row:\n")
     b.push("mov.u32 %r9, 0;\nadd.u32 %r9, %r9, %r8;\nadd.u32 %r9, %r9, %r7;\n")
@@ -711,7 +711,7 @@ pub fn run_seqs(w: Weights, rope: u64, k_at: u64, v_at: u64, raw_at: u64, pooled
     go("attn_post", tokens * 22, [qfull, ktmp, iqraw, qn, iqbuf, k_at, w.q_norm, w.k_norm, w.iq_norm, rope, 0, tokens * 22, seqs_at, poss_at, slot_stride, 1])?
     go("attn_pool", tokens, [raw_at, pooled_at, w.ik_norm, rope, 0, tokens, seqs_at, poss_at, slot_stride, slot_stride, 1])?
     go("attn_iscore", tokens * maxp, [iqbuf, pooled_at, iscore, maxp, tokens, 0, seqs_at, poss_at, slot_stride, 1])?
-    go("attn_sel", tokens, [iscore, selbuf, kept, counts, 0, tokens, seqs_at, poss_at, maxp, 1])?
+    go("attn_sel", tokens, [iscore, selbuf, kept, counts, 0, tokens, poss_at, 1, maxp])?
     go("attn_scores", tokens * HEADS, [qn, k_at, probs, pmax, 0, tokens * HEADS, slots, seqs_at, poss_at, slot_stride, 1, kept, counts])?
     go("attn_out", tokens * HEADS * 4, [probs, pmax, v_at, att, 0, tokens * HEADS * 4, slots, seqs_at, poss_at, slot_stride, 1, kept, counts])?
     go("attn_gate", tokens * HEADS * HEAD, [att, qfull, tokens * HEADS * HEAD])?
