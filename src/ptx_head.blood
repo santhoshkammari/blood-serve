@@ -1,0 +1,364 @@
+/// The two ends of the model on the GPU: the start (token ids to the 4-stream input of layer 0)
+/// and the head (the last mixer, `lm_head` and the largest-logit choice, so only one token id a
+/// sequence comes back). BF16 weights, FP32 sums, no quantization.
+///
+/// The start has two ways, measured in `ptx_head_tests`:
+/// - `start_gpu`: the embedding table stays in GPU memory and `gh_gather` copies each token's row
+///   into the four streams. Per pass: `n * 4` bytes up, once the table is uploaded.
+/// - `start_cpu`: `bind.start` gathers the rows on the host and sends the wide residual. Per pass:
+///   `n * 32768` bytes up.
+///
+/// The head is `q4moe.head` on the GPU: the head mixer (RMS norm per stream, `down` to the rank
+/// 256, SiLU, `up` to 8192, the mean over streams of `U * sigmoid(gate)`), then `lm_head`
+/// (2048 to 248320), then the largest logit per sequence. The maths follows `q4moe.mix` and
+/// `q4moe.head`; the kernels follow the layer programs of `gpu_model.blood`.
+namespace blood_serve.ptx_head
+
+pub const D: u64 = 2048
+pub const STREAMS: u64 = 4
+pub const WIDE: u64 = 8192
+pub const RANK: u64 = 256
+pub const VOCAB: u64 = 248320
+
+priv fn eps_hex() -> str { blood_serve.ptx.float(1.0e-6f32) }
+priv fn quarter_hex() -> str { blood_serve.ptx.float(0.25f32) }
+priv fn inv_d_hex() -> str { blood_serve.ptx.float(1.0f32 / D.to_f32()) }
+priv fn log2e_hex() -> str { blood_serve.ptx.float(1.4426950408889634f32) }
+priv const ONE: str = "0f3F800000"
+
+/// One BF16 word split into its two halves, as `gpu_model.bf16_pair` does.
+priv fn bf16_pair(from: str, w: u64, lo: u64, hi: u64) -> str {
+    let out = "ld.global.b32 %r$w, [$from];\n"
+    out.push("shl.b32 %r$lo, %r$w, 16;\n")
+    out.push("and.b32 %r$w, %r$w, 4294901760;\n")
+    out.push("mov.b32 %f$hi, %r$w;\n")
+    out.push("mov.b32 %f$lo, %r$lo;\n")
+    out
+}
+
+/// A counted BF16-against-F32 dot into `%f0`, as `gpu_model.bf16_dot` does.
+priv fn bf16_dot(label: str, pairs: u64, wc: u64, xc: u64, ctr: u64) -> str {
+    let body = bf16_pair("%d$wc", 40, 41, 42)
+    body.push("ld.global.f32 %f43, [%d$xc];\nld.global.f32 %f44, [%d$xc+4];\n")
+    body.push("fma.rn.f32 %f0, %f41, %f43, %f0;\nfma.rn.f32 %f0, %f42, %f44, %f0;\n")
+    body.push("add.u64 %d$wc, %d$wc, 4;\nadd.u64 %d$xc, %d$xc, 8;\n")
+    body.push("add.u32 %r$ctr, %r$ctr, 1;\nsetp.ne.u32 %p2, %r$ctr, $pairs;\n@%p2 bra $label;\n")
+    let out = "mov.f32 %f0, 0f00000000;\nmov.u32 %r$ctr, 0;\n$label:\n"
+    out.push(body)
+    out
+}
+
+/// `sigmoid(%f<a>` in `%f<b>`: `1 / (1 + exp(-a))`, as `gpu_model.sigmoid` does.
+priv fn sigmoid(a: u64, b: u64) -> str {
+    "neg.f32 %f$b, %f$a;\nmul.f32 %f$b, %f$b, ${log2e_hex()};\nex2.approx.f32 %f$b, %f$b;\nadd.f32 %f$b, %f$b, $ONE;\nmov.f32 %f36, $ONE;\ndiv.rn.f32 %f$b, %f36, %f$b;\n"
+}
+
+/// The start, GPU way: one thread per (token, stream, 256-channel chunk). `%d0` tokens (u32),
+/// `%d1` the embedding table (BF16), `%d2` the wide residual out, `%r3` tokens count. Each active
+/// thread copies 256 BF16 of one token's row into one stream, as `bind.start` does.
+priv fn gather_program() -> str {
+    let body = blood_serve.ptx.place("32", "%r3")
+    body.push("mul.wide.u32 %d30, %r21, 4;\nadd.u64 %d30, %d30, %d0;\n")
+    body.push("ld.global.u32 %r25, [%d30];\n")
+    body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
+    body.push("mul.wide.u32 %d30, %r25, 4096;\nadd.u64 %d30, %d30, %d1;\n")
+    body.push("mul.wide.u32 %d31, %r27, 512;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d31, %r21, 32768;\nadd.u64 %d31, %d31, %d2;\n")
+    body.push("mul.wide.u32 %d32, %r26, 8192;\nadd.u64 %d31, %d31, %d32;\n")
+    body.push("mul.wide.u32 %d32, %r27, 1024;\nadd.u64 %d31, %d31, %d32;\n")
+    body.push("mov.u32 %r28, 0;\nghg_l:\n")
+    body.push("ld.global.b32 %r29, [%d30];\n")
+    body.push("shl.b32 %r30, %r29, 16;\nand.b32 %r29, %r29, 4294901760;\n")
+    body.push("mov.b32 %f30, %r30;\nmov.b32 %f31, %r29;\n")
+    body.push("st.global.f32 [%d31], %f30;\nst.global.f32 [%d31+4], %f31;\n")
+    body.push("add.u64 %d30, %d30, 4;\nadd.u64 %d31, %d31, 8;\n")
+    body.push("add.u32 %r28, %r28, 1;\nsetp.ne.u32 %p2, %r28, 128;\n@%p2 bra ghg_l;\n")
+    blood_serve.ptx.kernel("gh_gather", 4, body)
+}
+
+/// The RMS partial sums: one thread per (token, stream, 256-channel chunk), `%d0` x, `%d1`
+/// partials, `%r2` tokens. As `gpu_model.part_program` does.
+priv fn part_program() -> str {
+    let body = blood_serve.ptx.place("32", "%r2")
+    body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
+    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d31, %r21, 32768;\nadd.u64 %d30, %d30, %d31;\nadd.u64 %d30, %d30, %d0;\n")
+    body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\nghp_sq:\n")
+    body.push("ld.global.f32 %f31, [%d30];\nfma.rn.f32 %f31, %f31, %f31, %f30;\nadd.u64 %d30, %d30, 4;\n")
+    body.push("mov.f32 %f30, %f31;\nadd.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra ghp_sq;\n")
+    body.push("mul.wide.u32 %d31, %r21, 128;\nmul.wide.u32 %d32, %r20, 4;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d1;\n")
+    body.push("st.global.f32 [%d31], %f30;\n")
+    blood_serve.ptx.kernel("gh_part", 3, body)
+}
+
+/// The RMS scale and the normalised U, as `gpu_model.apply_program` does, with the gain norm.
+priv fn apply_program() -> str {
+    let body = blood_serve.ptx.place("32", "%r4")
+    body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
+    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d32, %r21, 32768;\nadd.u64 %d30, %d30, %d32;\n")
+    body.push("mul.wide.u32 %d31, %r21, 128;\nmul.wide.u32 %d32, %r26, 32;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d2;\n")
+    body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngha_sum:\n")
+    body.push("ld.global.f32 %f33, [%d31];\nadd.rn.f32 %f30, %f30, %f33;\nadd.u64 %d31, %d31, 4;\n")
+    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 8;\n@%p2 bra gha_sum;\n")
+    body.push("mul.rn.f32 %f30, %f30, ${inv_d_hex()};\nadd.rn.f32 %f30, %f30, ${eps_hex()};\n")
+    body.push("sqrt.rn.f32 %f31, %f30;\nmov.f32 %f32, $ONE;\ndiv.rn.f32 %f32, %f32, %f31;\n")
+    body.push("add.u64 %d33, %d30, %d3;\nadd.u64 %d30, %d30, %d0;\n")
+    body.push("mul.wide.u32 %d34, %r20, 1024;\nadd.u64 %d34, %d34, %d1;\n")
+    body.push("mov.u32 %r31, 0;\ngha_sc:\n")
+    body.push("ld.global.f32 %f35, [%d30];\nld.global.f32 %f36, [%d34];\n")
+    body.push("mul.rn.f32 %f35, %f35, %f32;\nmul.rn.f32 %f35, %f35, %f36;\n")
+    body.push("st.global.f32 [%d33], %f35;\n")
+    body.push("add.u64 %d30, %d30, 4;\nadd.u64 %d33, %d33, 4;\nadd.u64 %d34, %d34, 4;\n")
+    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra gha_sc;\n")
+    blood_serve.ptx.kernel("gh_apply", 5, body)
+}
+
+/// The head mixer's down side: one thread per (token, rank row of the 256), `%d0` U, `%d1` down
+/// rows `[256, 8192]` BF16, `%d2` sbuf out, `%r3` tokens. `silu(dot / 4)`, as `q4moe.mix` does
+/// for a head mixer, which has no injection rows and no injection logits.
+priv fn down_program() -> str {
+    let body = blood_serve.ptx.place("${RANK}", "%r3")
+    body.push("mov.u64 %d30, %d1;\nmul.wide.u32 %d31, %r20, 16384;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d32, %r21, 32768;\nadd.u64 %d32, %d32, %d0;\n")
+    body.push(bf16_dot("ghd_l", WIDE / 2, 30, 32, 35))
+    body.push("mul.rn.f32 %f0, %f0, ${quarter_hex()};\n")
+    body.push("neg.f32 %f30, %f0;\nmul.f32 %f30, %f30, ${log2e_hex()};\nex2.approx.f32 %f30, %f30;\nadd.f32 %f30, %f30, $ONE;\n")
+    body.push("div.rn.f32 %f0, %f0, %f30;\n")
+    body.push("mul.wide.u32 %d31, %r21, 1024;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d31, %d31, %d33;\nadd.u64 %d31, %d31, %d2;\n")
+    body.push("st.global.f32 [%d31], %f0;\n")
+    blood_serve.ptx.kernel("gh_down", 4, body)
+}
+
+/// The head mixer's up side: one thread per (token, gate channel), `%d0` sbuf, `%d1` up rows
+/// `[8192, 256]` BF16, `%d2` gate out, `%r3` tokens. As `gpu_model.up_program`.
+priv fn up_program() -> str {
+    let body = blood_serve.ptx.place("${WIDE}", "%r3")
+    body.push("mul.wide.u32 %d30, %r20, 512;\nadd.u64 %d30, %d30, %d1;\n")
+    body.push("mul.wide.u32 %d31, %r21, 1024;\nadd.u64 %d31, %d31, %d0;\n")
+    body.push(bf16_dot("ghu_l", RANK / 2, 30, 31, 35))
+    body.push("mul.wide.u32 %d32, %r21, 32768;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d32, %d32, %d33;\nadd.u64 %d32, %d32, %d2;\n")
+    body.push("st.global.f32 [%d32], %f0;\n")
+    blood_serve.ptx.kernel("gh_up", 4, body)
+}
+
+/// The head mixer's mean over streams: one thread per (token, channel), `%d0` U, `%d1` gate,
+/// `%d2` h out, `%r3` tokens. `h = sum_k U[k] * sigmoid(gate[k]) / 4`, as `q4moe.mix`.
+priv fn out_program() -> str {
+    let body = blood_serve.ptx.place("${D}", "%r3")
+    body.push("mul.wide.u32 %d30, %r21, 32768;\nmul.wide.u32 %d31, %r20, 4;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("add.u64 %d31, %d30, %d0;\nadd.u64 %d32, %d30, %d1;\n")
+    body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngho_k:\n")
+    body.push("ld.global.f32 %f31, [%d31];\nld.global.f32 %f32, [%d32];\n")
+    body.push("${sigmoid(32, 34)}\nfma.rn.f32 %f30, %f31, %f34, %f30;\n")
+    body.push("add.u64 %d31, %d31, 8192;\nadd.u64 %d32, %d32, 8192;\n")
+    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 4;\n@%p2 bra gho_k;\n")
+    body.push("mul.rn.f32 %f30, %f30, ${quarter_hex()};\n")
+    body.push("mul.wide.u32 %d33, %r21, 8192;\nmul.wide.u32 %d34, %r20, 4;\nadd.u64 %d33, %d33, %d34;\nadd.u64 %d33, %d33, %d2;\n")
+    body.push("st.global.f32 [%d33], %f30;\n")
+    blood_serve.ptx.kernel("gh_out", 4, body)
+}
+
+/// `lm_head`: one thread per (token, vocab row), `%d0` h, `%d1` lm rows `[248320, 2048]` BF16,
+/// `%d2` logits out, `%r3` tokens. `logits = dot(h, lm row)`, as `mats.BF16.rows` does on the CPU.
+priv fn logits_program() -> str {
+    let body = blood_serve.ptx.place("${VOCAB}", "%r3")
+    body.push("mul.wide.u32 %d30, %r20, 4096;\nadd.u64 %d30, %d30, %d1;\n")
+    body.push("mul.wide.u32 %d31, %r21, 8192;\nadd.u64 %d31, %d31, %d0;\n")
+    body.push(bf16_dot("ghl_l", D / 2, 30, 31, 35))
+    body.push("mul.wide.u32 %d32, %r21, 993280;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d32, %d32, %d33;\nadd.u64 %d32, %d32, %d2;\n")
+    body.push("st.global.f32 [%d32], %f0;\n")
+    blood_serve.ptx.kernel("gh_logits", 4, body)
+}
+
+/// The largest logit, first part: one thread per (token, 970-value slice of the 248320 logits),
+/// `%d0` logits, `%d1` the partial bests out (an f32 and a u32 index a slice), `%r2` tokens.
+/// Strictly greater keeps the first of equal values, as `qwen4.greedy` does.
+priv fn max1_program() -> str {
+    let body = blood_serve.ptx.place("${RANK}", "%r2")
+    body.push("mul.wide.u32 %d30, %r20, 3880;\nadd.u64 %d30, %d30, %d0;\n")
+    body.push("mul.wide.u32 %d31, %r21, 993280;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("ld.global.f32 %f30, [%d30];\n")
+    body.push("mul.lo.u32 %r26, %r20, 970;\nmov.u32 %r27, %r26;\nmov.u32 %r28, 1;\n")
+    body.push("ghm1_l:\n")
+    body.push("ld.global.f32 %f31, [%d30];\n")
+    body.push("setp.gt.f32 %p3, %f31, %f30;\n@%p3 bra ghm1_u;\n")
+    body.push("ghm1_c:\n")
+    body.push("add.u64 %d30, %d30, 4;\nadd.u32 %r27, %r27, 1;\nadd.u32 %r28, %r28, 1;\n")
+    body.push("setp.ne.u32 %p2, %r28, 970;\n@%p2 bra ghm1_l;\nbra ghm1_e;\n")
+    body.push("ghm1_u:\nmov.f32 %f30, %f31;\nmov.u32 %r26, %r27;\nbra ghm1_c;\n")
+    body.push("ghm1_e:\n")
+    body.push("mul.wide.u32 %d31, %r21, 2048;\nmul.wide.u32 %d32, %r20, 8;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d1;\n")
+    body.push("st.global.f32 [%d31], %f30;\nst.global.u32 [%d31+4], %r26;\n")
+    blood_serve.ptx.kernel("gh_max1", 3, body)
+}
+
+/// The largest logit, second part: one thread per token reduces the 256 partial bests. A later
+/// slice wins only on a greater value, or an equal value at a lower index, so the choice is the
+/// first largest, as `qwen4.greedy` does. `%d0` partials, `%d1` ids out (u32), `%r2` tokens.
+priv fn max2_program() -> str {
+    let body = blood_serve.ptx.place("1", "%r2")
+    body.push("mul.wide.u32 %d30, %r21, 2048;\nadd.u64 %d30, %d30, %d0;\n")
+    body.push("ld.global.f32 %f30, [%d30];\nld.global.u32 %r26, [%d30+4];\nmov.u32 %r28, 1;\n")
+    body.push("ghm2_l:\n")
+    body.push("ld.global.f32 %f31, [%d30];\nld.global.u32 %r27, [%d30+4];\n")
+    body.push("setp.gt.f32 %p3, %f31, %f30;\nsetp.eq.f32 %p4, %f31, %f30;\nsetp.lt.u32 %p5, %r27, %r26;\n")
+    body.push("and.pred %p4, %p4, %p5;\nor.pred %p3, %p3, %p4;\n@%p3 bra ghm2_u;\n")
+    body.push("ghm2_c:\n")
+    body.push("add.u64 %d30, %d30, 8;\nadd.u32 %r28, %r28, 1;\n")
+    body.push("setp.ne.u32 %p2, %r28, 256;\n@%p2 bra ghm2_l;\nbra ghm2_e;\n")
+    body.push("ghm2_u:\nmov.f32 %f30, %f31;\nmov.u32 %r26, %r27;\nbra ghm2_c;\n")
+    body.push("ghm2_e:\n")
+    body.push("mul.wide.u32 %d31, %r21, 4;\nadd.u64 %d31, %d31, %d1;\nst.global.u32 [%d31], %r26;\n")
+    blood_serve.ptx.kernel("gh_max2", 3, body)
+}
+
+/// Every program of the two ends, ready for `blood_serve.cuda.Cuda.open`.
+pub fn programs() -> str {
+    let out = blood_serve.ptx.HEAD
+    out.push(gather_program())
+    out.push(part_program())
+    out.push(apply_program())
+    out.push(down_program())
+    out.push(up_program())
+    out.push(out_program())
+    out.push(logits_program())
+    out.push(max1_program())
+    out.push(max2_program())
+    out
+}
+
+/// The raw BF16 bytes of one tensor of `files`, gathered from the mapped shard, as `gpu_model.raw`.
+priv fn raw(files: blood_serve.st.Files, name: str) -> Vec<u8> fails { blood_serve.gpu.GpuError } {
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail blood_serve.gpu.GpuError { why } }
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail blood_serve.gpu.GpuError { why } }
+    data[l.at..l.at + l.len].to_vec()
+}
+
+/// One BF16 tensor decoded to f32 and shifted by `1.0`, the gain form the norm uses, as
+/// `gpu_model.gain` does.
+priv fn gain(files: blood_serve.st.Files, name: str, n: u64) -> Vec<f32> fails { blood_serve.gpu.GpuError } {
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail blood_serve.gpu.GpuError { why } }
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail blood_serve.gpu.GpuError { why } }
+    let v = blood_serve.st.f32s(data, l.at, n)
+    let out = Vec.filled(n, 0.0f32)
+    for i in 0..n { out[i] = 1.0 + v[i] }
+    out
+}
+
+/// Reserves `bytes` and remembers the address so `free` can release it, as `gpu_model.take`.
+priv fn take(mut allocs: Vec<u64>, bytes: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let at = blood_serve.gpu.Accelerator.reserve(bytes)?
+    allocs.push(at)
+    at
+}
+
+/// The two ends on the device: the head mixer's weights, the `lm_head` rows, the embedding table
+/// (only when `with_emb`), and the buffers the programs share. The residual `x` is the start's
+/// output and the head's input; `nmax` is the largest sequence count one call may carry.
+pub struct Head {
+    pub norm: u64,
+    pub down: u64,
+    pub up: u64,
+    pub lm: u64,
+    pub emb: u64,
+    pub x: u64,
+    pub partials: u64,
+    pub U: u64,
+    pub sbuf: u64,
+    pub gate: u64,
+    pub h: u64,
+    pub logits: u64,
+    pub maxp: u64,
+    pub ids: u64,
+    pub tokbuf: u64,
+    pub nmax: u64,
+    priv allocs: Vec<u64>,
+}
+
+/// Uploads the head's weights and reserves the buffers. About 0.95 GB without the embedding
+/// table, about 1.9 GB with it: free the two ends before loading the layers between them when
+/// the whole model must fit.
+pub fn load(files: blood_serve.st.Files, nmax: u64, with_emb: bool) -> Head
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err } {
+    let allocs: Vec<u64> = []
+    let hp = "model.language_model.hyper_connection_mixer"
+    let norm = take(mut allocs, WIDE * 4)?
+    let down = take(mut allocs, RANK * WIDE * 2)?
+    let up = take(mut allocs, WIDE * RANK * 2)?
+    let lm = take(mut allocs, VOCAB * D * 2)?
+    blood_serve.gpu.Accelerator.write_floats(norm, gain(files, "$hp.hc_norm.weight", WIDE)?)?
+    blood_serve.gpu.Accelerator.write(down, raw(files, "$hp.input_mix_weight_down.weight")?)?
+    blood_serve.gpu.Accelerator.write(up, raw(files, "$hp.input_mix_weight_up.weight")?)?
+    blood_serve.gpu.Accelerator.write(lm, raw(files, "lm_head.weight")?)?
+    let emb = if with_emb { take(mut allocs, VOCAB * D * 2)? } else { 0 }
+    if with_emb { blood_serve.gpu.Accelerator.write(emb, raw(files, "model.language_model.embed_tokens.weight")?)? }
+    Head {
+        norm, down, up, lm, emb,
+        x: take(mut allocs, nmax * WIDE * 4)?,
+        partials: take(mut allocs, nmax * 128 * 4)?,
+        U: take(mut allocs, nmax * WIDE * 4)?,
+        sbuf: take(mut allocs, nmax * RANK * 4)?,
+        gate: take(mut allocs, nmax * WIDE * 4)?,
+        h: take(mut allocs, nmax * D * 4)?,
+        logits: take(mut allocs, nmax * VOCAB * 4)?,
+        maxp: take(mut allocs, nmax * RANK * 8)?,
+        ids: take(mut allocs, nmax * 4)?,
+        tokbuf: take(mut allocs, nmax * 4)?,
+        nmax, allocs,
+    }
+}
+
+/// Releases everything `load` reserved.
+pub fn free(hd: Head) needs { blood_serve.gpu.Accelerator } {
+    for at in hd.allocs { blood_serve.gpu.Accelerator.release(at) }
+}
+
+/// The start, GPU way: the token ids go up and `gh_gather` writes the wide residual.
+/// Per pass this moves `tokens.len() * 4` bytes.
+pub fn start_gpu(hd: Head, tokens: [u32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    if tokens.len() > hd.nmax { fail blood_serve.gpu.GpuError { why: "more sequences than nmax" } }
+    blood_serve.gpu.Accelerator.write_numbers(hd.tokbuf, tokens)?
+    blood_serve.gpu.Accelerator.start("gh_gather", (1, tokens.len()), (256, 1), [hd.tokbuf, hd.emb, hd.x, tokens.len()])?
+}
+
+/// The start, host way: `bind.start` gathers the rows on the host and the wide residual goes up.
+/// Per pass this moves `tokens.len() * 32768` bytes.
+pub fn start_cpu(files: blood_serve.st.Files, hd: Head, tokens: [u32])
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err } {
+    if tokens.len() > hd.nmax { fail blood_serve.gpu.GpuError { why: "more sequences than nmax" } }
+    let x = blood_serve.bind.start(files, tokens, "model.language_model.embed_tokens.weight", D, STREAMS)?
+    blood_serve.gpu.Accelerator.write_floats(hd.x, x)?
+}
+
+/// The head over the `n` wide residual rows in `hd.x`: the mixer, `lm_head` and the largest
+/// logit, all on the device. `hd.logits` keeps the logits (for tests); `hd.ids` the chosen token
+/// id of each row, the only thing a generation pass needs to read back.
+pub fn head(hd: Head, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    if n > hd.nmax { fail blood_serve.gpu.GpuError { why: "more sequences than nmax" } }
+    let nn = n
+    blood_serve.gpu.Accelerator.start("gh_part", (1, nn), (256, 1), [hd.x, hd.partials, nn])?
+    blood_serve.gpu.Accelerator.start("gh_apply", (1, nn), (256, 1), [hd.x, hd.norm, hd.partials, hd.U, nn])?
+    blood_serve.gpu.Accelerator.start("gh_down", (1, nn), (256, 1), [hd.U, hd.down, hd.sbuf, nn])?
+    blood_serve.gpu.Accelerator.start("gh_up", (32, nn), (256, 1), [hd.sbuf, hd.up, hd.gate, nn])?
+    blood_serve.gpu.Accelerator.start("gh_out", (8, nn), (256, 1), [hd.U, hd.gate, hd.h, nn])?
+    blood_serve.gpu.Accelerator.start("gh_logits", (970, nn), (256, 1), [hd.h, hd.lm, hd.logits, nn])?
+    blood_serve.gpu.Accelerator.start("gh_max1", (1, nn), (256, 1), [hd.logits, hd.maxp, nn])?
+    blood_serve.gpu.Accelerator.start("gh_max2", (1, nn), (256, 1), [hd.maxp, hd.ids, nn])?
+}
+
+/// Reads the head's `h` (the mixer output, `n * 2048` floats), for a test against a recorded one.
+pub fn read_h(hd: Head, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.gpu.Accelerator.read_floats(mut out, hd.h)?
+}
+
+/// Reads the head's logits, `n * VOCAB` floats.
+pub fn read_logits(hd: Head, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.gpu.Accelerator.read_floats(mut out, hd.logits)?
+}
+
+/// Reads the chosen token ids, `n` of them. The device stores them as u32; they come back as the
+/// bits of an f32, so `to_bits` gives the id.
+pub fn read_ids(hd: Head, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.gpu.Accelerator.read_floats(mut out, hd.ids)?
+}
