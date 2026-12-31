@@ -54,19 +54,8 @@ test "gpu layers match the CPU path on prompt 0" {
                     }
                     let rel = num.sqrt() / den.sqrt()
                     std.os.print("layer $phys token $t rel=$rel\n")?
-                    if rel > worst { worst = rel }
-                }
-                for j in 0..8 { std.os.print("layer $phys ch $j: gpu=${xg[j]} cpu=${xc[j]}\n")? }
-                for t in 0..n {
-                    let num: f32 = 0.0
-                    let den: f32 = 0.0
-                    for j in 0..wide {
-                        let d = xg[t * wide + j] - xc[t * wide + j]
-                        num += d * d
-                        den += xc[t * wide + j] * xc[t * wide + j]
-                    }
-                    let rel = num.sqrt() / den.sqrt()
                     assert rel < 1.0e-3
+                    if rel > worst { worst = rel }
                 }
                 // The timing: which program took the most.
                 let big_name = ""
