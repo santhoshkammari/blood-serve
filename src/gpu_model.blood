@@ -1,0 +1,417 @@
+/// One Qwen4-35B-A3B decoder layer on the GPU: the hyper-connection mixer, the Gated DeltaNet
+/// (or, until the attention programs of the ptx-attn branch are merged, the CPU attention), and
+/// the mixture of experts. The residual stays on the device for the whole layer: the mixer, the
+/// branch and the experts each read what the last one wrote, and only the layer's input and
+/// output cross the bus. The two places that still touch the host, and why:
+///
+/// - Layer 1's PLE has no GPU program yet, so its residual rows go to the host, `ple.apply`
+///   adds the n-gram contribution, and the rows go back.
+/// - Full-attention layers (every fourth) run `attention.blood` on the host until the attention
+///   PTX exists; the mixed rows go out and the branch output comes back.
+/// - The MoE route crosses the bus as `blood_serve.ptx_moe.run_timed_dev` does: the order and weights of
+///   the chosen experts come back so the host can group the pairs by expert.
+///
+/// Weights are the checkpoint's BF16, uploaded once per loaded layer. A layer is about 1.7 GB,
+/// so callers load one layer at a time, run it, and free it before the next.
+namespace blood_serve.gpu_model
+
+priv const D: u64 = 2048
+priv const STREAMS: u64 = 4
+priv const WIDE: u64 = 8192
+priv const RANK: u64 = 256
+priv const DOWN_ROWS: u64 = RANK + STREAMS // 256 rank rows then 4 injection rows
+
+priv fn eps_hex() -> str { blood_serve.ptx.float(1.0e-6f32) }
+priv fn quarter_hex() -> str { blood_serve.ptx.float(0.25f32) }
+priv fn inv_d_hex() -> str { blood_serve.ptx.float(1.0f32 / D.to_f32()) }
+priv fn log2e_hex() -> str { blood_serve.ptx.float(1.4426950408889634f32) }
+priv const ONE: str = "0f3F800000"
+
+/// One BF16 word split into its two halves, as `blood_serve.ptxgdn.bf16_pair` does.
+priv fn bf16_pair(from: str, w: u64, lo: u64, hi: u64) -> str {
+    let out = "ld.global.b32 %r$w, [$from];\n"
+    out.push("shl.b32 %r$lo, %r$w, 16;\n")
+    out.push("and.b32 %r$w, %r$w, 4294901760;\n")
+    out.push("mov.b32 %f$hi, %r$w;\n")
+    out.push("mov.b32 %f$lo, %r$lo;\n")
+    out
+}
+
+/// A counted BF16-against-F32 dot into `%f0`, as `blood_serve.ptxgdn.bf16_dot` does.
+priv fn bf16_dot(label: str, pairs: u64, wc: u64, xc: u64, ctr: u64) -> str {
+    let body = bf16_pair("%d$wc", 40, 41, 42)
+    body.push("ld.global.f32 %f43, [%d$xc];\nld.global.f32 %f44, [%d$xc+4];\n")
+    body.push("fma.rn.f32 %f0, %f41, %f43, %f0;\nfma.rn.f32 %f0, %f42, %f44, %f0;\n")
+    body.push("add.u64 %d$wc, %d$wc, 4;\nadd.u64 %d$xc, %d$xc, 8;\n")
+    body.push("add.u32 %r$ctr, %r$ctr, 1;\nsetp.ne.u32 %p2, %r$ctr, $pairs;\n@%p2 bra $label;\n")
+    let out = "mov.f32 %f0, 0f00000000;\nmov.u32 %r$ctr, 0;\n$label:\n"
+    out.push(body)
+    out
+}
+
+/// `sigmoid(%f<a>` in `%f<b>`: `1 / (1 + exp(-a))`.
+priv fn sigmoid(a: u64, b: u64) -> str {
+    "neg.f32 %f$b, %f$a;\nmul.f32 %f$b, %f$b, ${log2e_hex()};\nex2.approx.f32 %f$b, %f$b;\nadd.f32 %f$b, %f$b, $ONE;\nmov.f32 %f36, $ONE;\ndiv.rn.f32 %f$b, %f36, %f$b;\n"
+}
+
+/// The RMS partial sums: one thread per (token, stream, 256-channel chunk), `%d0` x, `%d1`
+/// partials, `%r2` tokens. `%r20` is `stream * 8 + chunk`, and `partials[t * 32 + k]` is the
+/// sum of squares of x's channels `[t * 8192 + (k >> 3) * 2048 + (k & 7) * 256, + 256)`. The
+/// CPU sums the same squares in F64 (`forward.rms_norm`); F32 here differs far below the
+/// test tolerance.
+priv fn part_program() -> str {
+    let body = blood_serve.ptx.place("32", "%r2")
+    body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
+    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d31, %r21, 32768;\nadd.u64 %d30, %d30, %d31;\nadd.u64 %d30, %d30, %d0;\n")
+    body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngmp_sq:\n")
+    body.push("ld.global.f32 %f31, [%d30];\nfma.rn.f32 %f31, %f31, %f31, %f30;\nadd.u64 %d30, %d30, 4;\n")
+    body.push("mov.f32 %f30, %f31;\nadd.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra gmp_sq;\n")
+    body.push("mul.wide.u32 %d31, %r21, 128;\nmul.wide.u32 %d32, %r20, 4;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d1;\n")
+    body.push("st.global.f32 [%d31], %f30;\n")
+    blood_serve.ptx.kernel("gmp_part", 3, body)
+}
+
+/// The RMS scale and the normalised U: one thread per (token, stream, 256-channel chunk),
+/// `%d0` x, `%d1` norm, `%d2` partials, `%d3` U out, `%r4` tokens. `%r20` is `stream * 8 +
+/// chunk`; the thread adds its stream's eight partials, takes `1 / sqrt(sum / 2048 + eps)` and
+/// writes `U = x * scale * norm` for its 256 channels, as `q4moe.mix` does with the gain norm.
+priv fn apply_program() -> str {
+    let body = blood_serve.ptx.place("32", "%r4")
+    body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
+    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d32, %r21, 32768;\nadd.u64 %d30, %d30, %d32;\n") // channel offset
+    body.push("mul.wide.u32 %d31, %r21, 128;\nmul.wide.u32 %d32, %r26, 32;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d2;\n")
+    body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngmp_sum:\n")
+    body.push("ld.global.f32 %f33, [%d31];\nadd.rn.f32 %f30, %f30, %f33;\nadd.u64 %d31, %d31, 4;\n")
+    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 8;\n@%p2 bra gmp_sum;\n")
+    body.push("mul.rn.f32 %f30, %f30, ${inv_d_hex()};\nadd.rn.f32 %f30, %f30, ${eps_hex()};\n")
+    body.push("sqrt.rn.f32 %f31, %f30;\nmov.f32 %f32, $ONE;\ndiv.rn.f32 %f32, %f32, %f31;\n") // scale
+    body.push("add.u64 %d33, %d30, %d3;\nadd.u64 %d30, %d30, %d0;\n") // U and x pointers
+    body.push("mul.wide.u32 %d34, %r20, 1024;\nadd.u64 %d34, %d34, %d1;\n") // norm pointer
+    body.push("mov.u32 %r31, 0;\ngmp_sc:\n")
+    body.push("ld.global.f32 %f35, [%d30];\nld.global.f32 %f36, [%d34];\n")
+    body.push("mul.rn.f32 %f35, %f35, %f32;\nmul.rn.f32 %f35, %f35, %f36;\n")
+    body.push("st.global.f32 [%d33], %f35;\n")
+    body.push("add.u64 %d30, %d30, 4;\nadd.u64 %d33, %d33, 4;\nadd.u64 %d34, %d34, 4;\n")
+    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra gmp_sc;\n")
+    blood_serve.ptx.kernel("gmp_apply", 5, body)
+}
+
+/// The mixer's down side: one thread per (token, row of the 260 concatenated rows), `%d0` U,
+/// `%d1` down rows `[256, 8192]` BF16, `%d2` inject rows `[4, 8192]` BF16, `%d3` sbuf out,
+/// `%d4` logits out, `%r5` tokens. Rows 0..255 give `silu(dot / 4)`, rows 256..259 give
+/// `dot / 4` as the injection logits, as `q4moe.mix` does.
+priv fn down_program() -> str {
+    let body = blood_serve.ptx.place("${DOWN_ROWS}", "%r5")
+    body.push("mov.u64 %d30, %d1;\nmov.u32 %r26, %r20;\n")
+    body.push("setp.ge.u32 %p2, %r20, 256;\n@%p2 mov.u64 %d30, %d2;\n@%p2 sub.u32 %r26, %r20, 256;\n")
+    body.push("mul.wide.u32 %d31, %r26, 16384;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d32, %r21, 32768;\nadd.u64 %d32, %d32, %d0;\n") // U row for the token
+    body.push(bf16_dot("gmd_l", WIDE / 2, 30, 32, 35))
+    body.push("setp.ge.u32 %p2, %r20, 256;\n@%p2 bra gmd_logit;\n")
+    body.push("mul.rn.f32 %f0, %f0, ${quarter_hex()};\n") // silu(dot / 4)
+    body.push("neg.f32 %f30, %f0;\nmul.f32 %f30, %f30, ${log2e_hex()};\nex2.approx.f32 %f30, %f30;\nadd.f32 %f30, %f30, $ONE;\n")
+    body.push("div.rn.f32 %f0, %f0, %f30;\n")
+    body.push("mul.wide.u32 %d31, %r21, 1024;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d31, %d31, %d33;\nadd.u64 %d31, %d31, %d3;\n")
+    body.push("st.global.f32 [%d31], %f0;\nret;\n")
+    body.push("gmd_logit:\n")
+    body.push("sub.u32 %r26, %r20, 256;\nmul.rn.f32 %f0, %f0, ${quarter_hex()};\n")
+    body.push("mul.wide.u32 %d31, %r21, 16;\nmul.wide.u32 %d33, %r26, 4;\nadd.u64 %d31, %d31, %d33;\nadd.u64 %d31, %d31, %d4;\n")
+    body.push("st.global.f32 [%d31], %f0;\n")
+    blood_serve.ptx.kernel("gmd_down", 6, body)
+}
+
+/// The mixer's up side: one thread per (token, gate channel), `%d0` sbuf, `%d1` up rows
+/// `[8192, 256]` BF16, `%d2` gate out, `%r3` tokens.
+priv fn up_program() -> str {
+    let body = blood_serve.ptx.place("${WIDE}", "%r3")
+    body.push("mul.wide.u32 %d30, %r20, 512;\nadd.u64 %d30, %d30, %d1;\n")
+    body.push("mul.wide.u32 %d31, %r21, 1024;\nadd.u64 %d31, %d31, %d0;\n")
+    body.push(bf16_dot("gmu_l", RANK / 2, 30, 31, 35))
+    body.push("mul.wide.u32 %d32, %r21, 32768;\nmul.wide.u32 %d33, %r20, 4;\nadd.u64 %d32, %d32, %d33;\nadd.u64 %d32, %d32, %d2;\n")
+    body.push("st.global.f32 [%d32], %f0;\n")
+    blood_serve.ptx.kernel("gmu_up", 4, body)
+}
+
+/// The mixer's mean over streams: one thread per (token, channel), `%d0` U, `%d1` gate,
+/// `%d2` mixed out, `%r3` tokens. `mixed = sum_k U[k] * sigmoid(gate[k]) / 4`, as `q4moe.mix`.
+priv fn out_program() -> str {
+    let body = blood_serve.ptx.place("${D}", "%r3")
+    // U and gate element bases for this (token, channel), then walk the four streams.
+    body.push("mul.wide.u32 %d30, %r21, 32768;\nmul.wide.u32 %d31, %r20, 4;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("add.u64 %d31, %d30, %d0;\nadd.u64 %d32, %d30, %d1;\n")
+    body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngmo_k:\n")
+    body.push("ld.global.f32 %f31, [%d31];\nld.global.f32 %f32, [%d32];\n")
+    body.push("${sigmoid(32, 34)}\nfma.rn.f32 %f30, %f31, %f34, %f30;\n")
+    body.push("add.u64 %d31, %d31, 8192;\nadd.u64 %d32, %d32, 8192;\n")
+    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 4;\n@%p2 bra gmo_k;\n")
+    body.push("mul.rn.f32 %f30, %f30, ${quarter_hex()};\n")
+    body.push("mul.wide.u32 %d33, %r21, 8192;\nmul.wide.u32 %d34, %r20, 4;\nadd.u64 %d33, %d33, %d34;\nadd.u64 %d33, %d33, %d2;\n")
+    body.push("st.global.f32 [%d33], %f30;\n")
+    blood_serve.ptx.kernel("gmo_out", 4, body)
+}
+
+/// The write side: one thread per (token, channel), `%d0` x, `%d1` branch, `%d2` logits,
+/// `%r3` tokens. `x[k] += branch * 2 * sigmoid(logits[k])`, as `q4moe.inject`.
+priv fn inject_program() -> str {
+    let body = blood_serve.ptx.place("${D}", "%r3")
+    // j * 4 in %d30, then the x element, the branch element and the logits row bases.
+    body.push("mul.wide.u32 %d30, %r20, 4;\nmul.wide.u32 %d31, %r21, 32768;\nadd.u64 %d32, %d30, %d31;\n")
+    body.push("add.u64 %d32, %d32, %d0;\n") // x + t * 32768 + j * 4
+    body.push("mul.wide.u32 %d31, %r21, 8192;\nadd.u64 %d33, %d30, %d31;\nadd.u64 %d33, %d33, %d1;\n") // branch
+    body.push("mul.wide.u32 %d34, %r21, 16;\nadd.u64 %d34, %d34, %d2;\n") // logits row
+    body.push("ld.global.f32 %f31, [%d33];\n") // branch value for this channel
+    body.push("mov.u32 %r31, 0;\ngmi_k:\n")
+    body.push("ld.global.f32 %f32, [%d34];\n")
+    body.push("${sigmoid(32, 34)}\nmul.f32 %f34, %f34, 0f40000000;\n") // 2 * sigmoid
+    body.push("ld.global.f32 %f35, [%d32];\nfma.rn.f32 %f35, %f31, %f34, %f35;\nst.global.f32 [%d32], %f35;\n")
+    body.push("add.u64 %d32, %d32, 8192;\nadd.u64 %d34, %d34, 4;\n")
+    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 4;\n@%p2 bra gmi_k;\n")
+    blood_serve.ptx.kernel("gmi_inject", 4, body)
+}
+
+/// Every program of the layer, with the GDN and MoE blocks' programs, ready for
+/// `blood_serve.cuda.Cuda.open`. The three files share one module header.
+pub fn programs() -> str {
+    let out = blood_serve.ptxgdn.program()
+    out.push(blood_serve.ptx_moe.programs()[blood_serve.ptx.HEAD.len()..])
+    out.push(part_program())
+    out.push(apply_program())
+    out.push(down_program())
+    out.push(up_program())
+    out.push(out_program())
+    out.push(inject_program())
+    out
+}
+
+/// Waits until everything started before is done, so a timer read after it sees the true end.
+priv fn wait_one(at: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let one = Vec.filled(1, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut one, at)?
+}
+
+/// The raw BF16 bytes of one tensor of `files`, gathered from the mapped shard.
+priv fn raw(files: blood_serve.st.Files, name: str) -> Vec<u8> fails { blood_serve.gpu.GpuError } {
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail blood_serve.gpu.GpuError { why } }
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail blood_serve.gpu.GpuError { why } }
+    data[l.at..l.at + l.len].to_vec()
+}
+
+/// One BF16 tensor decoded to f32 and shifted by `1.0`, the gain form `Qwen4MoeTextRMSNorm`
+/// uses, as `q4.floats_gain` does on the CPU.
+priv fn gain(files: blood_serve.st.Files, name: str, n: u64) -> Vec<f32> fails { blood_serve.gpu.GpuError } {
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail blood_serve.gpu.GpuError { why } }
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail blood_serve.gpu.GpuError { why } }
+    let v = blood_serve.st.f32s(data, l.at, n)
+    let out = Vec.filled(n, 0.0f32)
+    for i in 0..n { out[i] = 1.0 + v[i] }
+    out
+}
+
+/// Reserves `bytes` and remembers the address so `free` can release it.
+priv fn take(mut allocs: Vec<u64>, bytes: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let at = blood_serve.gpu.Accelerator.reserve(bytes)?
+    allocs.push(at)
+    at
+}
+
+/// One hyper-connection mixer's device weights: the two down tensors (rank rows, then the four
+/// injection rows) as separate reservations, the up rows and the gain norm.
+pub struct MixerDev {
+    pub down_a: u64,
+    pub down_b: u64,
+    pub up: u64,
+    pub norm: u64,
+}
+
+/// One decoder layer on the GPU: the weights of the two mixers, the branch (GDN device state or
+/// a fresh host attention cache), the PLE state for layer 1, the MoE weights, and the
+/// activation buffers the programs share. The residual `x` is the layer's input and output; it
+/// is written in place. `nmax` is the largest token count one `run` may carry.
+pub struct Layer {
+    pub phys: u64,
+    pub recurrent: bool,
+    pub gdn: Option<blood_serve.ptxgdn.Dev>,
+    pub attn_cache: attention.Cache,
+    pub ple_state: blood_serve.ple.State,
+    pub moe: blood_serve.ptx_moe.Dev,
+    pub attn_mix: MixerDev,
+    pub ffn_mix: MixerDev,
+    pub x: u64,
+    pub U: u64,
+    pub partials: u64,
+    pub sbuf: u64,
+    pub gate: u64,
+    pub mixed: u64,
+    pub logits: u64,
+    pub branch: u64,
+    pub nmax: u64,
+    priv allocs: Vec<u64>,
+}
+
+/// Loads one layer's weights to the device and zeroes its state. About 1.7 GB for a Qwen4
+/// layer; free it before loading the next, the BF16 weights of all layers do not fit.
+pub fn load(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nmax: u64) -> Layer
+    needs { blood_serve.gpu.Accelerator }
+    fails { blood_serve.gpu.GpuError, blood_serve.st.Err, attention.Error } {
+    let allocs: Vec<u64> = []
+    let b = m.blocks[phys]
+    let rec = phys % 4 != 3
+    let lp = "model.language_model.layers.$phys.attn_hyper_connection"
+    let mp = "model.language_model.layers.$phys.mlp_hyper_connection"
+    let gdn: Option<blood_serve.ptxgdn.Dev> = if rec { .Some(blood_serve.ptxgdn.init(files, phys, nmax)?) } else { .None }
+    let cache = attention.Cache.new(m.softmax, 1, 1)?
+    let ple = blood_serve.ple.State.new()
+    let experts = q4moe.Moe {
+        router: b.router, gate: b.gate, up: b.up, down: b.down,
+        shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
+    }
+    let moe = blood_serve.ptx_moe.upload(experts)?
+    let attn_mix = MixerDev {
+        down_a: take(mut allocs, RANK * WIDE * 2)?,
+        down_b: take(mut allocs, STREAMS * WIDE * 2)?,
+        up: take(mut allocs, WIDE * RANK * 2)?,
+        norm: take(mut allocs, WIDE * 4)?,
+    }
+    let ffn_mix = MixerDev {
+        down_a: take(mut allocs, RANK * WIDE * 2)?,
+        down_b: take(mut allocs, STREAMS * WIDE * 2)?,
+        up: take(mut allocs, WIDE * RANK * 2)?,
+        norm: take(mut allocs, WIDE * 4)?,
+    }
+    blood_serve.gpu.Accelerator.write(attn_mix.down_a, raw(files, "$lp.input_mix_weight_down.weight")?)?
+    blood_serve.gpu.Accelerator.write(attn_mix.down_b, raw(files, "$lp.block_inject_weight.weight")?)?
+    blood_serve.gpu.Accelerator.write(attn_mix.up, raw(files, "$lp.input_mix_weight_up.weight")?)?
+    blood_serve.gpu.Accelerator.write_floats(attn_mix.norm, gain(files, "$lp.hc_norm.weight", WIDE)?)?
+    blood_serve.gpu.Accelerator.write(ffn_mix.down_a, raw(files, "$mp.input_mix_weight_down.weight")?)?
+    blood_serve.gpu.Accelerator.write(ffn_mix.down_b, raw(files, "$mp.block_inject_weight.weight")?)?
+    blood_serve.gpu.Accelerator.write(ffn_mix.up, raw(files, "$mp.input_mix_weight_up.weight")?)?
+    blood_serve.gpu.Accelerator.write_floats(ffn_mix.norm, gain(files, "$mp.hc_norm.weight", WIDE)?)?
+    let l = Layer {
+        phys, recurrent: rec, gdn, attn_cache: cache, ple_state: ple, moe, attn_mix, ffn_mix,
+        x: take(mut allocs, nmax * WIDE * 4)?,
+        U: take(mut allocs, nmax * WIDE * 4)?,
+        partials: take(mut allocs, nmax * 128 * 4)?,
+        sbuf: take(mut allocs, nmax * RANK * 4)?,
+        gate: take(mut allocs, nmax * WIDE * 4)?,
+        mixed: take(mut allocs, nmax * D * 4)?,
+        logits: take(mut allocs, nmax * STREAMS * 4)?,
+        branch: take(mut allocs, nmax * D * 4)?,
+        nmax, allocs,
+    }
+    blood_serve.gpu.Accelerator.write_floats(l.x, Vec.filled(nmax * WIDE, 0.0f32))?
+    l
+}
+
+/// Runs just the layer's hyper-connection mixer (`ffn` picks the second one), leaving `l.x`
+/// alone. Debug aid: compare `l.mixed` and `l.logits` against `q4moe.mix_all` on the host.
+pub fn mix_only(l: Layer, ffn: bool, n: u64) needs { blood_serve.gpu.Accelerator, std.sys.Clock } fails { blood_serve.gpu.GpuError } {
+    let parts: Vec<(str, u64)> = []
+    mix(l, if ffn { l.ffn_mix } else { l.attn_mix }, n, mut parts)?
+}
+
+/// What `run` gives back: the wall-clock nanoseconds of the whole call and the nanoseconds of
+/// each program, in launch order, with the device waited on after every one.
+pub struct Run {
+    pub total_ns: u64,
+    pub parts: Vec<(str, u64)>,
+}
+
+/// One hyper-connection mixer: the five programs from `x` to `mixed` and `logits`, each timed
+/// into `parts`. The two mixers of a layer differ only in their weights.
+priv fn mix(l: Layer, w: MixerDev, n: u64, mut parts: Vec<(str, u64)>)
+    needs { blood_serve.gpu.Accelerator, std.sys.Clock } fails { blood_serve.gpu.GpuError } {
+    let tp = std.time.wall_ns().to_u64()
+    blood_serve.gpu.Accelerator.start("gmp_part", (1, n), (256, 1), [l.x, l.partials, n])?
+    wait_one(l.x)?
+    let t1 = std.time.wall_ns().to_u64()
+    parts.push(("gmp_part", t1 - tp))
+    blood_serve.gpu.Accelerator.start("gmp_apply", (1, n), (256, 1), [l.x, w.norm, l.partials, l.U, n])?
+    wait_one(l.x)?
+    let t2 = std.time.wall_ns().to_u64()
+    parts.push(("gmp_apply", t2 - t1))
+    blood_serve.gpu.Accelerator.start("gmd_down", (2, n), (256, 1), [l.U, w.down_a, w.down_b, l.sbuf, l.logits, n])?
+    wait_one(l.x)?
+    let t3 = std.time.wall_ns().to_u64()
+    parts.push(("gmd_down", t3 - t2))
+    blood_serve.gpu.Accelerator.start("gmu_up", (32, n), (256, 1), [l.sbuf, w.up, l.gate, n])?
+    wait_one(l.x)?
+    let t4 = std.time.wall_ns().to_u64()
+    parts.push(("gmu_up", t4 - t3))
+    blood_serve.gpu.Accelerator.start("gmo_out", (8, n), (256, 1), [l.U, l.gate, l.mixed, n])?
+    wait_one(l.x)?
+    let t5 = std.time.wall_ns().to_u64()
+    parts.push(("gmo_out", t5 - t4))
+}
+
+/// Runs the layer over the `n` rows of `WIDE` f32 in `l.x`, in place: the residual comes in
+/// and the next block's residual goes out, and between the mixer, the branch and the experts it
+/// never crosses the bus. The two places that still touch the host, and why: layer 1's PLE has
+/// no GPU program yet, and full-attention layers run the CPU attention until the ptx-attn
+/// branch is merged. The MoE route crosses it as `blood_serve.ptx_moe.run_timed_dev` does.
+pub fn run(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, tokens: [u32], n: u64) -> Run
+    needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
+    fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
+    let parts: Vec<(str, u64)> = []
+    let t0 = std.time.wall_ns().to_u64()
+    if l.phys == m.ple_at {
+        let tp = std.time.wall_ns().to_u64()
+        let xh = Vec.filled(n * WIDE, 0.0f32)
+        blood_serve.gpu.Accelerator.read_floats(mut xh, l.x)?
+        blood_serve.ple.apply(files, m.ple.weights, m.ple.table, mut l.ple_state, tokens, mut xh, 1)?
+        blood_serve.gpu.Accelerator.write_floats(l.x, xh)?
+        let t1 = std.time.wall_ns().to_u64()
+        parts.push(("ple_cpu", t1 - tp))
+    }
+    mix(l, l.attn_mix, n, mut parts)?
+    let tp = std.time.wall_ns().to_u64()
+    if l.gdn is .Some(d) {
+        let ts = Vec.filled(6, 0u64)
+        blood_serve.ptxgdn.run_timed_at(d, l.mixed, l.branch, n, mut ts)?
+        let names: [str] = ["gdn_proj", "gdn_conv", "gdn_norm", "gdn_delta", "gdn_gate", "gdn_out"]
+        for i in 0..6 { parts.push((names[i].clone(), ts[i])) }
+    } else {
+        // The CPU attention until the attention PTX programs are merged.
+        let mh = Vec.filled(n * D, 0.0f32)
+        blood_serve.gpu.Accelerator.read_floats(mut mh, l.mixed)?
+        let i = m.indexed[m.blocks[l.phys].at]
+        let w = attention.Weights {
+            q: i.q, k: i.k, v: i.v, output: i.output, q_norm: i.q_norm, k_norm: i.k_norm,
+            indexer: .Some(attention.IndexerWeights { q: i.iq, k: i.ik, q_norm: i.iq_norm, k_norm: i.ik_norm, config: m.indexer }),
+        }
+        let oh = Vec.filled(n * D, 0.0f32)
+        l.attn_cache.eval(0, 0, w, mh, mut oh, 4)?
+        blood_serve.gpu.Accelerator.write_floats(l.branch, oh)?
+        let t1 = std.time.wall_ns().to_u64()
+        parts.push(("attn_cpu", t1 - tp))
+    }
+    let ti = std.time.wall_ns().to_u64()
+    blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?
+    wait_one(l.x)?
+    let t1 = std.time.wall_ns().to_u64()
+    parts.push(("gmi_inject1", t1 - ti))
+    mix(l, l.ffn_mix, n, mut parts)?
+    let ts = Vec.filled(6, 0u64)
+    blood_serve.ptx_moe.run_timed_dev(l.moe, l.mixed, l.branch, n, mut ts)?
+    let mnames: [str] = ["route", "gateup", "down", "shared_gateup", "shared_down", "blend"]
+    for i in 0..6 { parts.push((mnames[i].clone(), ts[i])) }
+    let ti2 = std.time.wall_ns().to_u64()
+    blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?
+    wait_one(l.x)?
+    let t2 = std.time.wall_ns().to_u64()
+    parts.push(("gmi_inject2", t2 - ti2))
+    Run { total_ns: t2 - t0, parts }
+}
+
+/// Reads the layer's residual back: `n * WIDE` floats from the device address `at`.
+pub fn read(at: u64, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.gpu.Accelerator.read_floats(mut out, at)?
+}
+
+/// Releases everything `load` reserved, the GDN state and the MoE weights included.
+pub fn free(l: Layer) needs { blood_serve.gpu.Accelerator } {
+    if l.gdn is .Some(d) { blood_serve.ptxgdn.free(d) }
+    blood_serve.ptx_moe.free(l.moe)
+    for at in l.allocs { blood_serve.gpu.Accelerator.release(at) }
+}

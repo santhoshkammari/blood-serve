@@ -1,0 +1,137 @@
+/// GPU tests of the attention block and the mixer against their CPU versions, on the real
+/// weights of the first full-attention layer (layer 3) and 16 tokens.
+namespace blood_serve.ptx_attn
+
+test "attention block matches attention.blood within 1e-3 on real weights" {
+    provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let ids: [u32] = [760, 6511, 314, 9338, 369, 11751, 13, 198, 32, 13, 220, 96740, 417, 13, 198, 95895]
+        let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
+        let base = "model.language_model.layers.3.self_attn"
+        // CPU weights: owned f32 decodes of the BF16 tensors.
+        let qv = dec(files, "$base.q_proj.weight") catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("dec q failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+        let kv = dec(files, "$base.k_proj.weight")?
+        let vv = dec(files, "$base.v_proj.weight")?
+        let ov = dec(files, "$base.o_proj.weight")?
+        let iqf = dec(files, "$base.indexer.index_qk_proj.weight")?
+        let aw = attention.Weights {
+            q: forward.Dense { w: qv.view_of(), inputs: 2048 },
+            k: forward.Dense { w: kv.view_of(), inputs: 2048 },
+            v: forward.Dense { w: vv.view_of(), inputs: 2048 },
+            output: forward.Dense { w: ov.view_of(), inputs: 4096 },
+            q_norm: dec(files, "$base.q_norm.weight")?,
+            k_norm: dec(files, "$base.k_norm.weight")?,
+            indexer: .Some(attention.IndexerWeights {
+                q: forward.Dense { w: iqf[0..512 * 2048], inputs: 2048 },
+                k: forward.Dense { w: iqf[512 * 2048..640 * 2048], inputs: 2048 },
+                q_norm: dec(files, "$base.indexer.q_layernorm.weight")?,
+                k_norm: dec(files, "$base.indexer.k_layernorm.weight")?,
+                config: attention.Indexer { heads: 4, head_size: 128, top_k: 2048 },
+            }),
+        }
+        let c = attention.Cache.new(attention.Config { embed: 2048, heads: 16, kv_heads: 2, head_size: 256, rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }, 64, 1)?
+        let cpu = Vec.filled(16 * 2048, 0.0f32)
+        attention.Cache.eval(mut c, 0, 0, aw, x.view_of(), mut cpu, 1)?
+        // GPU
+        let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}${blood_serve.ptx_hyper.program()}"
+        let cuda = blood_serve.cuda.Cuda.open(program)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, 64) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("setup failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let cache = blood_serve.ptx_attn.cache_new(64) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("cache_new failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let gpu = Vec.filled(16 * 2048, 0.0f32)
+            blood_serve.ptx_attn.run(w, mut cache, rope, 0, x.view_of(), 16, mut gpu) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("run failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            // 16 tokens in one call must equal 16 calls of one token.
+            let cache2 = blood_serve.ptx_attn.cache_new(64) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("cache2 failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let looped = Vec.filled(16 * 2048, 0.0f32)
+            for t in 0..16 {
+                let one = Vec.filled(2048, 0.0f32)
+                blood_serve.ptx_attn.run(w, mut cache2, rope, t, x[t * 2048..(t + 1) * 2048], 1, mut one) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("loop run t=$t failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+                for j in 0..2048 { looped[t * 2048 + j] = one[j] }
+            }
+            let (rel, maxd) = compare(cpu.view_of(), gpu.view_of())
+            dbg("attn relrms $rel maxdiff $maxd")
+            let (rel2, maxd2) = compare(gpu.view_of(), looped.view_of())
+            dbg("batch vs loop relrms $rel2 maxdiff $maxd2")
+            assert rel < 0.001
+            assert rel2 < 0.0001
+        }
+    }
+}
+
+test "mixer matches q4moe.mix within 1e-3 on real weights" {
+    provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let ids: [u32] = [760, 6511, 314, 9338, 369, 11751, 13, 198, 32, 13, 220, 96740, 417, 13, 198, 95895]
+        let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4)?
+        let base = "model.language_model.layers.3.attn_hyper_connection"
+        let norm = dec(files, "$base.hc_norm.weight")?
+        for i in 0..norm.len() { norm[i] = 1.0 + norm[i] }
+        let hd = bytes(files, "$base.input_mix_weight_down.weight")?
+        let hi = bytes(files, "$base.block_inject_weight.weight")?
+        let hu = bytes(files, "$base.input_mix_weight_up.weight")?
+        let mix = q4moe.Mixer {
+            norm: norm.view_of(),
+            down: blood_serve.mats.AnyMat.Concat(blood_serve.mats.Concat2 {
+                a: blood_serve.mats.BF16 { data: hd.view_of(), inputs: 8192, outputs: 256 },
+                b: blood_serve.mats.BF16 { data: hi.view_of(), inputs: 8192, outputs: 4 },
+            }),
+            up: blood_serve.mats.AnyMat.Dense(blood_serve.mats.BF16 { data: hu.view_of(), inputs: 256, outputs: 8192 }),
+        }
+        let cpu = Vec.filled(16 * 2048, 0.0f32)
+        let clog = Vec.filled(16 * 4, 0.0f32)
+        let s = q4moe.Scratch.new()
+        // The mix calls consume their slice arguments; keep a readable copy of the logits.
+        let clogc = Vec.filled(16 * 4, 0.0f32)
+        for t in 0..16 { q4moe.mix(mix, x[t * 8192..(t + 1) * 8192], mut s, mut cpu[t * 2048..(t + 1) * 2048], mut clog[t * 4..(t + 1) * 4], 1) }
+        for i in 0..16 * 4 { clogc[i] = clog[i] }
+        let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}${blood_serve.ptx_hyper.program()}"
+        let cuda = blood_serve.cuda.Cuda.open(program)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let hw = blood_serve.ptx_hyper.setup(files, 3) catch { blood_serve.ptx_hyper.Error { why } => { let _ = dbg("mix setup failed: $why"); fail blood_serve.ptx_hyper.Error { why } } }
+            let gpu = Vec.filled(16 * 2048, 0.0f32)
+            let glog = Vec.filled(16 * 4, 0.0f32)
+            blood_serve.ptx_hyper.run(hw, x.view_of(), 16, mut gpu, mut glog) catch { blood_serve.ptx_hyper.Error { why } => { let _ = dbg("mix run failed: $why"); fail blood_serve.ptx_hyper.Error { why } } }
+            let (rel, maxd) = compare(cpu.view_of(), gpu.view_of())
+            let (relg, maxdg) = compare(clogc.view_of(), glog.view_of())
+            dbg("mix relrms $rel maxdiff $maxd logits relrms $relg maxdiff $maxdg")
+            assert rel < 0.001
+            assert relg < 0.001
+        }
+    }
+}
+
+/// One tensor decoded to owned f32.
+fn dec(files: blood_serve.st.Files, name: str) -> Vec<f32> fails { blood_serve.ptx_attn.Error } {
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail blood_serve.ptx_attn.Error { why } }
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail blood_serve.ptx_attn.Error { why } }
+    let n = l.len / 2
+    blood_serve.st.f32s(data, l.at, n)
+}
+
+/// One tensor's own bytes, owned.
+fn bytes(files: blood_serve.st.Files, name: str) -> Vec<u8> fails { blood_serve.ptx_attn.Error } {
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail blood_serve.ptx_attn.Error { why } }
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail blood_serve.ptx_attn.Error { why } }
+    let out = Vec.with_capacity<u8>(l.len)
+    for i in 0..l.len { out.push(data[l.at + i]) }
+    out
+}
+
+/// Relative RMS error and the largest absolute difference.
+fn compare(a: [f32], b: [f32]) -> (f32, f32) {
+    let sq: f32 = 0.0
+    let bsq: f32 = 0.0
+    let maxd: f32 = 0.0
+    for i in 0..a.len() {
+        let d = a[i] - b[i]
+        let ad = if d < 0.0 { -d } else { d }
+        if ad > maxd { maxd = ad }
+        sq += d * d
+        bsq += b[i] * b[i]
+    }
+    let rr = (sq / a.len().to_f32()).sqrt()
+    let br = (bsq / a.len().to_f32()).sqrt()
+    if br == 0.0 { (rr, maxd) } else { (rr / br, maxd) }
+}

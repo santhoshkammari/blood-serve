@@ -306,6 +306,9 @@ fn release_dev(dev: Dev) needs { blood_serve.gpu.Accelerator } {
     blood_serve.gpu.Accelerator.release(dev.srouter)
 }
 
+/// Releases the device memory `upload` reserved.
+pub fn free(dev: Dev) needs { blood_serve.gpu.Accelerator } { release_dev(dev) }
+
 /// What `run` gives back: the output rows and the experts each token chose, likeliest first.
 pub struct Result {
     pub out: Vec<f32>,
@@ -345,4 +348,66 @@ pub fn run(m: q4moe.Moe<blood_serve.mats.AnyMat>, dev: Dev, x: [f32], tokens: u6
     let out = Vec.filled(tokens * D, 0.0f32)
     blood_serve.gpu.Accelerator.read_floats(mut out, bufs.out)?
     Result { out, order }
+}
+
+/// Waits until everything started before is done, so a timer read after it sees the true end.
+/// The driver has no event calls here, so one value is read back: the copy waits for the device.
+priv fn wait_one(at: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let one = Vec.filled(1, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut one, at)?
+}
+
+/// Like `run`, but the input rows are already on the device at `x_at` (`tokens * D` f32) and
+/// the output is written to `out_at` (same size); nothing but the route crosses the bus. The
+/// device is waited on after every program and each program's wall-clock nanoseconds go to
+/// `ts[i]`, `i` in launch order: route, gateup, down, shared_gateup, shared_down, blend; `ts`
+/// must have six slots. The host's counting sort sits between route and gateup and is not in
+/// `ts`. Gives back the experts each token chose, likeliest first, as `run` does.
+pub fn run_timed_dev(dev: Dev, x_at: u64, out_at: u64, tokens: u64, mut ts: [u64]) -> Vec<u32>
+    needs { blood_serve.gpu.Accelerator, std.sys.Clock } fails { blood_serve.gpu.GpuError } {
+    let n_pairs = tokens * TOP
+    let bufs = buffers(tokens, n_pairs)?
+    let t0 = std.time.wall_ns().to_u64()
+    blood_serve.gpu.Accelerator.start("route", (tokens, 1), (1, 1), [x_at, dev.router, bufs.logits, bufs.order, bufs.weights, bufs.g, dev.srouter, tokens])?
+    wait_one(out_at)?
+    let t1 = std.time.wall_ns().to_u64()
+    ts[0] = t1 - t0
+    // The order comes back as bits: the driver only reads F32, and a u32's bits survive the copy.
+    let order_bits = Vec.filled(n_pairs, 0.0f32)
+    let got = order_bits
+    blood_serve.gpu.Accelerator.read_floats(mut got, bufs.order)?
+    let order: Vec<u32> = Vec.filled(n_pairs, 0u32)
+    for i in 0..n_pairs { order[i] = std.f32.to_bits(got[i]) }
+    let weights = Vec.filled(n_pairs, 0.0f32)
+    let wgot = weights
+    blood_serve.gpu.Accelerator.read_floats(mut wgot, bufs.weights)?
+    let pairs = group(order.view_of(), wgot.view_of(), tokens)
+    blood_serve.gpu.Accelerator.write_numbers(bufs.pairs_e, pairs.expert)?
+    blood_serve.gpu.Accelerator.write_numbers(bufs.pairs_t, pairs.token)?
+    blood_serve.gpu.Accelerator.write_floats(bufs.pair_w, pairs.weight)?
+    blood_serve.gpu.Accelerator.write_numbers(bufs.tok_list, pairs.tok_list)?
+    let threads: (u64, u64) = (64, 8)
+    let rows = (n_pairs + 63) / 64
+    blood_serve.gpu.Accelerator.start("gateup", (rows, 64), threads, [bufs.pairs_e, bufs.pairs_t, x_at, dev.gu, bufs.act, n_pairs])?
+    wait_one(out_at)?
+    let t2 = std.time.wall_ns().to_u64()
+    ts[1] = t2 - t1
+    blood_serve.gpu.Accelerator.start("down", (rows, 256), threads, [bufs.pairs_e, bufs.act, dev.down, bufs.y, n_pairs])?
+    wait_one(out_at)?
+    let t3 = std.time.wall_ns().to_u64()
+    ts[2] = t3 - t2
+    let trows = (tokens + 63) / 64
+    blood_serve.gpu.Accelerator.start("shared_gateup", (trows, 64), threads, [x_at, dev.sgate, dev.sup, bufs.act_s, tokens])?
+    wait_one(out_at)?
+    let t4 = std.time.wall_ns().to_u64()
+    ts[3] = t4 - t3
+    blood_serve.gpu.Accelerator.start("shared_down", (trows, 256), threads, [bufs.act_s, dev.sdown, bufs.g, bufs.sh, tokens])?
+    wait_one(out_at)?
+    let t5 = std.time.wall_ns().to_u64()
+    ts[4] = t5 - t4
+    blood_serve.gpu.Accelerator.start("blend", (trows, 256), threads, [bufs.tok_list, bufs.pair_w, bufs.y, bufs.sh, out_at, tokens])?
+    wait_one(out_at)?
+    let t6 = std.time.wall_ns().to_u64()
+    ts[5] = t6 - t5
+    order
 }
