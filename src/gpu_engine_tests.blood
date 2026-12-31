@@ -39,3 +39,94 @@ test "gpu engine emits the golden tokens for prompt 0" {
         std.os.print("engine tokens match the golden\n")?
     }
 }
+
+test "gpu engine batch: six sequences in one pass give their solo tokens" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        // Six prompts of different lengths: 5, 1, 2, 7, 3 and 4 tokens.
+        let pids: [u32] = [760, 6511, 314, 9338, 369, 42, 760, 6511, 13, 561, 6511, 314, 9338, 369, 100, 7, 8, 9, 11, 22, 33, 44]
+        let plens: [u64] = [5, 1, 2, 7, 3, 4]
+        let poffs: [u64] = [0, 5, 6, 8, 15, 18]
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let head_prog: str = blood_serve.ptx_head.programs()
+        let model_all: str = blood_serve.gpu_model.programs()?
+        let cut = blood_serve.ptx.HEAD.len()
+        head_prog.push(model_all[cut..])
+        let cuda = blood_serve.cuda.Cuda.open(head_prog)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let eng = open(files, 40, 8)?
+            std.os.print("peak ledger: ${eng.peak / (1024 * 1024)} MiB\n")?
+            // Phase 1: every sequence alone on slot 0, prefill then four decode passes.
+            let solo: Vec<u32> = Vec.with_capacity<u32>(30)
+            for s in 0..6 {
+                reset_slot(mut eng, 0)?
+                let n = plens[s]
+                let sq = Vec.filled(n, 0u32)
+                let (ids, _, _) = pass_batch(mut eng, files, m, sq.view_of(), pids[poffs[s]..poffs[s] + n])?
+                solo.push(ids[0])
+                let cur: [u32] = [ids[0]]
+                let one: [u32] = [0u32]
+                for step in 1..5 {
+                    let (ids2, _, _) = pass_batch(mut eng, files, m, one, cur)?
+                    solo.push(ids2[0])
+                    cur = [ids2[0]]
+                }
+                std.os.print("solo $s: len ${plens[s]}\n")?
+            }
+            // Phase 2: the same six together, sequence s starting at pass s, in one engine.
+            for s in 0..6 { reset_slot(mut eng, s)? }
+            let started: Vec<u64> = Vec.with_capacity<u64>(6)
+            let lasttok: Vec<u32> = Vec.with_capacity<u32>(6)
+            for i in 0..6 { started.push(0); lasttok.push(0) }
+            let batch: Vec<u32> = Vec.with_capacity<u32>(30)
+            for s in 0..6 { for k in 0..5 { batch.push(0) } }
+            for p in 0..10 {
+                let rows: Vec<u32> = Vec.with_capacity<u32>(16)
+                let toks: Vec<u32> = Vec.with_capacity<u32>(16)
+                let act: Vec<u32> = Vec.with_capacity<u32>(6)
+                for s in 0..6 {
+                    if p == s {
+                        for i in 0..plens[s] { rows.push(s.to_u32()); toks.push(pids[poffs[s] + i]) }
+                        act.push(s.to_u32())
+                    } else if started[s] == 1 && p <= s + 4 {
+                        rows.push(s.to_u32()); toks.push(lasttok[s])
+                        act.push(s.to_u32())
+                    }
+                }
+                let (ids, _, _) = pass_batch(mut eng, files, m, rows.view_of(), toks.view_of())?
+                for i in 0..act.len() {
+                    let s = act[i]
+                    lasttok[s] = ids[i]
+                    started[s] = 1
+                    batch[s.to_u64() * 5 + (p - s.to_u64())] = ids[i]
+                }
+                std.os.print("batch pass $p: ${rows.len()} rows\n")?
+            }
+            // Phase 3: slot 2 was used in the batch; free it, take it again with sequence 2's
+            // prompt, and it must give the tokens it gave alone.
+            reset_slot(mut eng, 2)?
+            let two: [u32] = [2u32, 2u32]
+            let (ids, _, _) = pass_batch(mut eng, files, m, two, [760, 6511])?
+            let ok = ids[0] == solo[2 * 5]
+            let cur: [u32] = [ids[0]]
+            let one: [u32] = [2u32]
+            for step in 1..5 {
+                let (ids2, _, _) = pass_batch(mut eng, files, m, one, cur)?
+                ok = ok && ids2[0] == solo[2 * 5 + step]
+                cur = [ids2[0]]
+            }
+            assert ok
+            // Every batch sequence against its solo run.
+            for s in 0..6 {
+                for k in 0..5 {
+                    std.os.print("seq $s token $k: batch ${batch[s * 5 + k]} solo ${solo[s * 5 + k]}\n")?
+                    assert batch[s * 5 + k] == solo[s * 5 + k]
+                }
+            }
+            close(eng)
+        }
+        std.os.print("batch tokens match the solo runs, reused slot starts clean\n")?
+    }
+}
