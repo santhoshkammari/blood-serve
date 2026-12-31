@@ -20,6 +20,8 @@ The last two columns assume 2.53 tokens per pass, the average that vLLM's multi-
 
 No C, C++, CUDA C++, Python or shell code in this repository, and no dependency that contains any. The test fails if such a file is added. Reference answers come from tools outside the repository, and only the recorded answers are kept here.
 
+Text made by another compiler does not count as Blood, even inside a `.blood` file. [REUSE.md](REUSE.md) lists the Blood code we build on.
+
 ## Releases
 
 A release needs only Blood code, a passing test and a measured result in its notes. Speed is measured with the same load as the vLLM baseline.
