@@ -1,0 +1,97 @@
+/// The PLE step on the GPU against `ple.apply` on the CPU, on the real layer 1 weights: prompt
+/// 0's five tokens in one call must match within 1e-3 relative error per token, and one call
+/// must match five calls of one token. Also times how the CPU cost splits between the n-gram
+/// lookup and the arithmetic, and what the GPU call costs. Needs the checkpoint and a GPU; on a
+/// machine without either, `blood test -k` this name fails on purpose, like the ptx-gdn tests.
+namespace blood_serve.ptxple
+
+test "gpu ple matches cpu ple on prompt 0" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        // Prompt 0 of tests/reference/reference.json: "The capital of France is".
+        let ids: [u32] = [760, 6511, 314, 9338, 369]
+        let n = ids.len()
+        let wide: u64 = 8192
+        let m = blood_serve.q4.bind_model(files, 1)?
+        let x0 = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4)?
+        // The CPU reference: a fresh state, the same input, `ple.apply` as the server runs it.
+        let stc = blood_serve.ple.State.new()
+        let want = x0.clone()
+        let ta = std.time.wall_ns().to_u64()
+        blood_serve.ple.apply(files, m.ple.weights, m.ple.table, mut stc, ids, mut want, 4)?
+        let tb = std.time.wall_ns().to_u64()
+        // The server runs `ple.apply` with one worker, the case the 250 ms figure comes from.
+        let stc1 = blood_serve.ple.State.new()
+        let want1 = x0.clone()
+        let tc = std.time.wall_ns().to_u64()
+        blood_serve.ple.apply(files, m.ple.weights, m.ple.table, mut stc1, ids, mut want1, 1)?
+        let td = std.time.wall_ns().to_u64()
+        // The lookup half of the CPU cost on its own: the row indices and the table gathers.
+        let stl = blood_serve.ple.State.new()
+        let rows = Vec.filled(16, 0u64)
+        let emb = Vec.filled(n * 2048, 0.0f32)
+        let tl = std.time.wall_ns().to_u64()
+        for tk in 0..n {
+            blood_serve.ple.indices(m.ple.weights, mut stl, ids[tk], mut rows)
+            blood_serve.ple.gather(files, m.ple.table, rows, mut emb.slice_mut(tk * 2048, (tk + 1) * 2048))?
+        }
+        let tm = std.time.wall_ns().to_u64()
+        let cpu_total = tb - ta
+        let cpu1_total = td - tc
+        let lookup_ns = tm - tl
+        let arith_ns = cpu1_total - lookup_ns
+        dbg("cpu ple: 4 workers total=${cpu_total}ns, 1 worker total=${cpu1_total}ns, lookup=${lookup_ns}ns, arithmetic=${arith_ns}ns")
+        // The GPU path: weights up once, the five programs per token, the ring on the device.
+        let cuda = blood_serve.cuda.Cuda.open(program()) catch { blood_serve.gpu.GpuError { why } => { dbg("open: $why"); fail blood_serve.gpu.GpuError { why } } }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let dev = init(m.ple.weights)?
+            let xbuf = blood_serve.gpu.Accelerator.reserve(n * wide * 4)?
+            blood_serve.gpu.Accelerator.write_floats(xbuf, x0)?
+            let stg = blood_serve.ple.State.new()
+            let res = run(mut dev, files, m.ple.weights, m.ple.table, mut stg, ids, xbuf)?
+            let got = Vec.filled(n * wide, 0.0f32)
+            blood_serve.gpu.Accelerator.read_floats(mut got, xbuf)?
+            dbg("gpu ple: total=${res.total_ns}ns lookup=${res.lookup_ns}ns device=${res.device_ns}ns")
+            // The same step, one token per call, each starting from that token's own residual.
+            let dev1 = init(m.ple.weights)?
+            let st1 = blood_serve.ple.State.new()
+            let step = Vec.filled(n * wide, 0.0f32)
+            for t in 0..n {
+                blood_serve.gpu.Accelerator.write_floats(xbuf, x0[t * wide..(t + 1) * wide])?
+                let _ = run(mut dev1, files, m.ple.weights, m.ple.table, mut st1, ids[t..t + 1], xbuf)?
+                let one = Vec.filled(wide, 0.0f32)
+                blood_serve.gpu.Accelerator.read_floats(mut one, xbuf)?
+                for j in 0..wide { step[t * wide + j] = one[j] }
+            }
+            free(dev)
+            free(dev1)
+            blood_serve.gpu.Accelerator.release(xbuf)
+            // One call against the CPU, per-token relative L2 over the whole wide residual.
+            let worst: f32 = 0.0
+            for t in 0..n {
+                let num: f32 = 0.0
+                let den: f32 = 0.0
+                for j in 0..wide {
+                    let d = got[t * wide + j] - want[t * wide + j]
+                    num += d * d
+                    den += want[t * wide + j] * want[t * wide + j]
+                }
+                let rel = num.sqrt() / den.sqrt()
+                dbg("token $t rel=$rel")
+                if rel > worst { worst = rel }
+            }
+            assert worst < 1.0e-3
+            // One call against five single-token calls.
+            let stepd: f32 = 0.0
+            for i in 0..got.len() {
+                let d = got[i] - step[i]
+                let ad = if d < 0.0 { -d } else { d }
+                if ad > stepd { stepd = ad }
+            }
+            dbg("one call vs $n steps: maxdiff=$stepd worst rel=$worst")
+            assert stepd < 1.0e-6
+        }
+    }
+}
