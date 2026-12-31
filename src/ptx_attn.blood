@@ -689,7 +689,7 @@ pub fn run_seqs(w: Weights, rope: u64, k_at: u64, v_at: u64, raw_at: u64, pooled
     blood_serve.gpu.Accelerator.write_numbers(poss_at, poss) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     let qfull = reserve(tokens * QROWS * 4)?
     let ktmp = reserve(tokens * KROWS * 4)?
-    let iqraw = reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?
+    let iqraw = reserve(tokens * IQKROWS * 4)?
     let qn = reserve(tokens * HEADS * HEAD * 4)?
     let iqbuf = reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?
     let att = reserve(tokens * HEADS * HEAD * 4)?

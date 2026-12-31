@@ -66,8 +66,9 @@ fn cpu_keep(files: blood_serve.st.Files, x: [f32], iqf: [f32], iq_norm: [f32], i
         }
         for j in 0..128 { mean[j] /= 4.0 }
         forward.rms_norm(mean.view_of(), ik_norm, eps, mut pooled[p * 128..(p + 1) * 128])
+        // CPU pool_new ropes at state.len - POOL_SIZE = the pool's first position (4p).
         attention.imrope(mut pooled[p * 128..(p + 1) * 128], 128, r,
-            attention.Position { temporal: p * 4 + 3, height: p * 4 + 3, width: p * 4 + 3 })
+            attention.Position { temporal: p * 4, height: p * 4, width: p * 4 })
     }
     // The query of token `t`, normed and roped.
     let iqr: Vec<f32> = Vec.filled(512, 0.0f32)
