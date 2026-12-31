@@ -88,13 +88,6 @@ fn cpu_keep(files: blood_serve.st.Files, x: [f32], iqf: [f32], iq_norm: [f32], i
     for j in 0..tail { mark[t - j] = true }
 }
 
-test "dump ptx" {
-    provide { std.sys.Host } {
-        let text = "${blood_serve.ptx_attn.program()}"
-        std.sys.Fs.write("/tmp/opencode/ptx_dump.txt", std.bytes.of_str(text)) catch { _ => { let _ = dbg("dump failed") } }
-    }
-}
-
 test "topk: layer 3 with 3000 tokens matches attention.blood within 1e-3 and keeps the same keys" {
     provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
         let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?

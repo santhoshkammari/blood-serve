@@ -300,7 +300,7 @@ fn settle_ptx(sfx: str) -> str {
     s.push("setp.le.f32 %p8, %f1, %f2;\n@%p8 bra done${sfx};\n")
     s.push("mul.wide.u32 %d26, %r25, 4;\nadd.u64 %d27, %d23, %d26;\nst.global.u32 [%d27], %r30;\nmov.u32 %r25, %r29;\n")
     s.push("bra up${sfx};\n")
-    s.push("done${sfx}:\nmul.wide.u32 %d26, %r27, 4;\nadd.u64 %d27, %d23, %d26;\nst.global.u32 [%d27], %r27;\n")
+    s.push("done${sfx}:\nmul.wide.u32 %d26, %r25, 4;\nadd.u64 %d27, %d23, %d26;\nst.global.u32 [%d27], %r27;\n")
     s
 }
 
