@@ -54,40 +54,47 @@ priv fn sigmoid(a: u64, b: u64) -> str {
     "neg.f32 %f$b, %f$a;\nmul.f32 %f$b, %f$b, ${log2e_hex()};\nex2.approx.f32 %f$b, %f$b;\nadd.f32 %f$b, %f$b, $ONE;\nmov.f32 %f36, $ONE;\ndiv.rn.f32 %f$b, %f36, %f$b;\n"
 }
 
-/// The RMS partial sums: one thread per (token, 64-channel group), `%d0` x, `%d1` partials,
-/// `%r2` tokens. `partials[t * 128 + g]` is the sum of squares of x's channels `[t * 8192 +
-/// g * 64, + 64)`, as `forward.rms_norm` sums them (in F32 here; the CPU uses F64, a difference
-/// far below the test tolerance).
+/// The RMS partial sums: one thread per (token, stream, 256-channel chunk), `%d0` x, `%d1`
+/// partials, `%r2` tokens. `%r20` is `stream * 8 + chunk`, and `partials[t * 32 + k]` is the
+/// sum of squares of x's channels `[t * 8192 + (k >> 3) * 2048 + (k & 7) * 256, + 256)`. The
+/// CPU sums the same squares in F64 (`forward.rms_norm`); F32 here differs far below the
+/// test tolerance.
 priv fn part_program() -> str {
-    let body = blood_serve.ptx.place("128", "%r2")
-    body.push("mul.wide.u32 %d30, %r20, 256;\nmul.wide.u32 %d31, %r21, 32768;\nadd.u64 %d30, %d30, %d31;\n")
+    let body = blood_serve.ptx.place("32", "%r2")
+    body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
+    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d31, %r21, 32768;\nadd.u64 %d30, %d30, %d31;\nadd.u64 %d30, %d30, %d0;\n")
     body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngmp_sq:\n")
-    body.push("ld.global.f32 %f31, [%d30];\nfma.rn.f32 %f30, %f31, %f31, %f30;\nadd.u64 %d30, %d30, 4;\n")
-    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 64;\n@%p2 bra gmp_sq;\n")
-    body.push("mul.wide.u32 %d31, %r21, 512;\nmul.wide.u32 %d32, %r20, 4;\nadd.u64 %d31, %d31, %d32;\n")
-    body.push("add.u64 %d31, %d31, %d1;\nst.global.f32 [%d31], %f30;\n")
+    body.push("ld.global.f32 %f31, [%d30];\nfma.rn.f32 %f31, %f31, %f31, %f30;\nadd.u64 %d30, %d30, 4;\n")
+    body.push("mov.f32 %f30, %f31;\nadd.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra gmp_sq;\n")
+    body.push("mul.wide.u32 %d31, %r21, 128;\nmul.wide.u32 %d32, %r20, 4;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d1;\n")
+    body.push("st.global.f32 [%d31], %f30;\n")
     blood_serve.ptx.kernel("gmp_part", 3, body)
 }
 
-/// The RMS scale and the normalised U: one thread per (token, 128-channel group), `%d0` x,
-/// `%d1` norm, `%d2` partials, `%d3` U out, `%r4` tokens. `U = x / sqrt(sum / 2048 + eps) *
-/// norm`, per stream, as `q4moe.mix` does with the gain norm.
+/// The RMS scale and the normalised U: one thread per (token, stream, 256-channel chunk),
+/// `%d0` x, `%d1` norm, `%d2` partials, `%d3` U out, `%r4` tokens. `%r20` is `stream * 8 +
+/// chunk`; the thread adds its stream's eight partials, takes `1 / sqrt(sum / 2048 + eps)` and
+/// writes `U = x * scale * norm` for its 256 channels, as `q4moe.mix` does with the gain norm.
 priv fn apply_program() -> str {
-    let body = blood_serve.ptx.place("64", "%r4")
-    body.push("mul.wide.u32 %d30, %r20, 512;\nmul.wide.u32 %d31, %r21, 32768;\nadd.u64 %d30, %d30, %d31;\n") // x and U offset
-    body.push("shr.u32 %r26, %r20, 4;\nmul.wide.u32 %d31, %r26, 128;\nmul.wide.u32 %d32, %r21, 512;\nadd.u64 %d31, %d31, %d32;\n") // partials offset
+    let body = blood_serve.ptx.place("32", "%r4")
+    body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
+    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d32, %r21, 32768;\nadd.u64 %d30, %d30, %d32;\n") // channel offset
+    body.push("mul.wide.u32 %d31, %r21, 128;\nmul.wide.u32 %d32, %r26, 32;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d2;\n")
     body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngmp_sum:\n")
-    body.push("ld.global.f32 %f31, [%d2 + %d31];\nadd.rn.f32 %f30, %f30, %f31;\nadd.u64 %d31, %d31, 4;\n")
-    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 32;\n@%p2 bra gmp_sum;\n")
+    body.push("ld.global.f32 %f33, [%d31];\nadd.rn.f32 %f30, %f30, %f33;\nadd.u64 %d31, %d31, 4;\n")
+    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 8;\n@%p2 bra gmp_sum;\n")
     body.push("mul.rn.f32 %f30, %f30, ${inv_wide_hex()};\nadd.rn.f32 %f30, %f30, ${eps_hex()};\n")
     body.push("sqrt.rn.f32 %f31, %f30;\nmov.f32 %f32, $ONE;\ndiv.rn.f32 %f32, %f32, %f31;\n") // scale
-    body.push("mul.wide.u32 %d31, %r20, 512;\nadd.u64 %d31, %d31, %d1;\n") // norm offset
+    body.push("add.u64 %d30, %d30, %d0;\nadd.u64 %d33, %d30, %d3;\n") // x and U pointers
+    body.push("mul.wide.u32 %d34, %r20, 1024;\nadd.u64 %d34, %d34, %d1;\n") // norm pointer
     body.push("mov.u32 %r31, 0;\ngmp_sc:\n")
-    body.push("ld.global.f32 %f33, [%d30];\nld.global.f32 %f34, [%d31];\n")
-    body.push("mul.rn.f32 %f33, %f33, %f32;\nmul.rn.f32 %f33, %f33, %f34;\n")
-    body.push("add.u64 %d30, %d30, 4;\nadd.u64 %d31, %d31, 4;\n")
-    body.push("st.global.f32 [%d3], %f33;\nadd.u64 %d3, %d3, 4;\n")
-    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 128;\n@%p2 bra gmp_sc;\n")
+    body.push("ld.global.f32 %f35, [%d30];\nld.global.f32 %f36, [%d34];\n")
+    body.push("mul.rn.f32 %f35, %f35, %f32;\nmul.rn.f32 %f35, %f35, %f36;\n")
+    body.push("st.global.f32 [%d33], %f35;\n")
+    body.push("add.u64 %d30, %d30, 4;\nadd.u64 %d33, %d33, 4;\nadd.u64 %d34, %d34, 4;\n")
+    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra gmp_sc;\n")
     blood_serve.ptx.kernel("gmp_apply", 5, body)
 }
 
