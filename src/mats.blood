@@ -98,3 +98,29 @@ impl forward.Mat for Concat2 {
         }
     }
 }
+
+/// One matrix type for the whole bind: the Qwen4 parts are generic over `forward.Mat`, but a
+/// single block mixes plain, fused-expert and concatenated weights, so every matrix field is stored
+/// as this enum and dispatched. `Copy` because the parts take matrices by value.
+@derive(Copy)
+pub enum AnyMat {
+    Dense(BF16),
+    Fused(ExpertFused),
+    Concat(Concat2),
+}
+
+impl forward.Mat for AnyMat {
+    fn inputs(w: AnyMat) -> u64 {
+        match w { .Dense(m) => m.inputs(), .Fused(m) => m.inputs(), .Concat(m) => m.inputs() }
+    }
+    fn outputs(w: AnyMat) -> u64 {
+        match w { .Dense(m) => m.outputs(), .Fused(m) => m.outputs(), .Concat(m) => m.outputs() }
+    }
+    fn rows(w: AnyMat, x: [f32], first: u64, mut out: [f32]) {
+        match w {
+            .Dense(m) => m.rows(x, first, mut out),
+            .Fused(m) => m.rows(x, first, mut out),
+            .Concat(m) => m.rows(x, first, mut out),
+        }
+    }
+}

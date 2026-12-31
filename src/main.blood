@@ -37,6 +37,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
         return loadcheck(dir)
     }
+    if args.len() > 0 && args[0] == "embedcheck" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        let hidden = if args.len() > 2 { args[2] } else { "/disk2/santhosh/blood-serve-data/reference/hidden_prompt0.bin" }
+        return embedcheck(dir, hidden)
+    }
     provide { std.Unsafe, blood_serve.cuda.Driver, std.os.Libc } {
         let program = "${blood_serve.ptx.HEAD}${hello_program()}"
         let cuda = blood_serve.cuda.Cuda.open(program) catch { e => { say("gpu: ${e.why}"); return 1 } }
@@ -59,4 +64,26 @@ fn loadcheck(dir: str) -> u8 needs { std.sys.Fs, std.os.Libc } {
     for i in 0..8 { say("${vals[i]} ") }
     say("\n")
     0
+}
+
+/// Temporary: compare the start residual (embedding x streams) of prompt 0 against the
+/// reference hidden[0]. Reports the max absolute difference over all 5*8192 values.
+fn embedcheck(dir: str, hidden: str) -> u8 needs { std.sys.Fs, std.os.Libc } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let ids: [u32] = [760, 6511, 314, 9338, 369]
+    let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4) catch { blood_serve.st.Err { why } => { say("start: $why\n"); return 1 } }
+    let bin = std.sys.Fs.read(hidden) catch { std.sys.IoError { .. } => { say("cannot read $hidden\n"); return 1 } }
+    let maxd: f32 = 0.0
+    let maxi: u64 = 0
+    for i in 0..x.len() {
+        let r = blood_serve.st.bf16(bin, i * 2)
+        let d = x[i] - r
+        let ad = if d < 0.0 { -d } else { d }
+        if ad > maxd { maxd = ad; maxi = i }
+    }
+    say("start vs hidden[0]: n=${x.len()} maxdiff=$maxd at $maxi\n")
+    say("x[0..4]: ${x[0]} ${x[1]} ${x[2]} ${x[3]}\n")
+    say("ref[0..4]: ${blood_serve.st.bf16(bin, 0)} ${blood_serve.st.bf16(bin, 2)} ${blood_serve.st.bf16(bin, 4)} ${blood_serve.st.bf16(bin, 6)}\n")
+    if maxd < 0.001 { 0 } else { 1 }
 }
