@@ -19,14 +19,13 @@ fn show(x: f64) -> str {
     "${n / 100}.$zero$rest"
 }
 
-fn line(bits: f64) -> str {
-    let scale = bits / 16.0
+fn line() -> str {
     // One token uses 8 of the 256 experts in each layer. A big batch uses all of them.
-    let one = (EXPERTS * 8.0 / 256.0 + DENSE) * scale / BANDWIDTH
-    let full = (EXPERTS + DENSE) * scale / BANDWIDTH
-    "${show(bits)} bit: one-token pass ${show(one * 1000.0)} ms, full pass ${show(full * 1000.0)} ms, one user ${show(TOKENS_PER_PASS / one)} tok/s, users for the goal ${show(GOAL * full / TOKENS_PER_PASS)}\n"
+    let one = (EXPERTS * 8.0 / 256.0 + DENSE) / BANDWIDTH
+    let full = (EXPERTS + DENSE) / BANDWIDTH
+    "BF16: one-token pass ${show(one * 1000.0)} ms, full pass ${show(full * 1000.0)} ms, one user ${show(TOKENS_PER_PASS / one)} tok/s, users for the goal ${show(GOAL * full / TOKENS_PER_PASS)}\n"
 }
 
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } { std.sys.Stdio.write_out("${line(8.0)}${line(4.0)}")? }
+    provide { std.sys.Host } { std.sys.Stdio.write_out(line())? }
 }
