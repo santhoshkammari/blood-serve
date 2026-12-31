@@ -8,7 +8,7 @@
 ///
 /// Build and run:
 ///   blood build bench/load.blood -o /tmp/bs-load
-///   /tmp/bs-load --port 18321 --users 1 --rounds 5 --max-tokens 128 --out /tmp/r.json
+///   /tmp/bs-load --port 18321 --users 1 --rounds 5 --max-tokens 128 --model Qwen4-35B-A3B --out /tmp/r.json
 namespace bench.load
 
 // ---------------------------------------------------------------------------
@@ -282,9 +282,11 @@ fn json_field(mut out: std.bytes.Bytes, key: str, s: str) {
     out.push_byte(34)
 }
 
-fn request_body(user_msg: str, max_tokens: u64) -> str {
+fn request_body(user_msg: str, max_tokens: u64, model: str) -> str {
     let body = std.bytes.Bytes.with_capacity(SYSTEM_PROMPT.len() + user_msg.len() + 512)
-    body.push_str("{\"model\":\"qwen4\",\"messages\":[{\"role\":\"system\",\"content\":\"")
+    body.push_str("{\"model\":\"")
+    json_escape(mut body, model)
+    body.push_str("\",\"messages\":[{\"role\":\"system\",\"content\":\"")
     json_escape(mut body, SYSTEM_PROMPT)
     body.push_str("\"},{\"role\":\"user\",\"content\":\"")
     json_escape(mut body, user_msg)
@@ -394,7 +396,7 @@ struct RoundData {
 
 /// Runs one round: `prompts.len()` concurrent streams, each a full chat request.
 /// Returns the round's raw figures.
-fn run_round(host_bits: u32, port: u16, prompts: Vec<str>, max_tokens: u64, limit_ns: u64) -> RoundData
+fn run_round(host_bits: u32, port: u16, prompts: Vec<str>, max_tokens: u64, model: str, limit_ns: u64) -> RoundData
     needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let data = RoundData {
         total: 0,
@@ -419,7 +421,7 @@ fn run_round(host_bits: u32, port: u16, prompts: Vec<str>, max_tokens: u64, limi
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
     let a: u64 = 0
     while a < prompts.len() {
-        let body = request_body(prompts[a], max_tokens)
+        let body = request_body(prompts[a], max_tokens, model)
         let outbox = std.bytes.Bytes.with_capacity(body.len() + 256)
         outbox.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
         outbox.push_str(body)
@@ -608,6 +610,7 @@ pub fn main() -> u8 {
         let users: u64 = 1
         let rounds: u64 = 5
         let max_tokens: u64 = 128
+        let model: str = "Qwen4-35B-A3B"
         let out_path: str = "/tmp/bs-load-result.json"
         let i: u64 = 0
         while i < args.len() {
@@ -644,6 +647,11 @@ pub fn main() -> u8 {
                 i += 2
                 continue
             }
+            if a == "--model" && i + 1 < args.len() {
+                model = args[i + 1]
+                i += 2
+                continue
+            }
             if a == "--out" && i + 1 < args.len() {
                 out_path = args[i + 1]
                 i += 2
@@ -651,13 +659,13 @@ pub fn main() -> u8 {
             }
             i += 1
         }
-        let cmd = "/tmp/bs-load --port ${port} --users ${users} --rounds ${rounds} --max-tokens ${max_tokens}"
+        let cmd = "/tmp/bs-load --port ${port} --users ${users} --rounds ${rounds} --max-tokens ${max_tokens} --model ${model}"
         let limit = 120000000000u64 // 120 s per round
 
         // 1. Cold request: one stream, "Say hello.", 8 tokens.
         let cold_q: Vec<str> = Vec.new()
         cold_q.push("Say hello.")
-        let cold = run_round(host_bits, port, cold_q, 8, now_ns() + limit)
+        let cold = run_round(host_bits, port, cold_q, 8, model, now_ns() + limit)
         let cold_ms = if cold.ttfts.len() > 0 { cold.ttfts[0] } else { 0.0 }
         let cs = fmt_num(cold_ms)
         say("cold ttft: ${cs} ms\n")
@@ -669,7 +677,7 @@ pub fn main() -> u8 {
             warm.push(question(w, 0))
             w += 1
         }
-        let _ = run_round(host_bits, port, warm, 16, now_ns() + limit)
+        let _ = run_round(host_bits, port, warm, 16, model, now_ns() + limit)
 
         // 3. Counted rounds.
         let figs: Vec<RoundFig> = Vec.new()
@@ -684,7 +692,7 @@ pub fn main() -> u8 {
                 asks.push(question(a, r + 1))
                 a += 1
             }
-            let d = run_round(host_bits, port, asks, max_tokens, now_ns() + limit)
+            let d = run_round(host_bits, port, asks, max_tokens, model, now_ns() + limit)
             failed += d.failed
             if d.prompt_tokens > prompt_tokens {
                 prompt_tokens = d.prompt_tokens
