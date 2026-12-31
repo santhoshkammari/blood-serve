@@ -46,7 +46,8 @@ pub fn pool_new(n_gdn: u64, n_attn: u64, ctx: u64, slots: u64) -> SeqPool
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     let sb: u64 = seq_bytes(n_gdn, n_attn, ctx)
     let at: u64 = blood_serve.gpu.Accelerator.reserve(sb * slots)?
-    blood_serve.gpu.Accelerator.write_floats(at, Vec.filled(sb / 4, 0.0f32))?
+    let zeros = Vec.filled(sb / 4, 0.0f32)
+    for i in 0..slots { blood_serve.gpu.Accelerator.write_floats(at + i * sb, zeros.view_of())? }
     SeqPool { at, slots, ctx, n_gdn, n_attn, seq_bytes: sb, alloc: at }
 }
 

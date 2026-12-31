@@ -233,14 +233,14 @@ pub struct Carry {
 }
 
 /// The scratch the attention programs share for passes of up to `nmax` tokens, reserved with the
-/// layer and released with it through `allocs`.
-priv fn attn_scratch(mut allocs: Vec<u64>, nmax: u64) -> blood_serve.ptx_attn.Scratch
+/// layer and released with it through `allocs`. `ctx` is the most positions a cache holds.
+priv fn attn_scratch(mut allocs: Vec<u64>, nmax: u64, ctx: u64) -> blood_serve.ptx_attn.Scratch
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     let H = blood_serve.ptx_attn.HEADS
     let HD = blood_serve.ptx_attn.HEAD
     let MK = blood_serve.ptx_attn.MAXKEEP
-    // The most pools one pass can score: the cache holds `nmax` positions.
-    let maxp = (nmax + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
+    // The most pools one pass can score.
+    let maxp = (ctx + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
     blood_serve.ptx_attn.Scratch {
         qfull: take(mut allocs, nmax * blood_serve.ptx_attn.QROWS * 4)?,
         ktmp: take(mut allocs, nmax * blood_serve.ptx_attn.KROWS * 4)?,
@@ -297,7 +297,7 @@ pub struct Layer {
 /// layer must not free: the GDN state lives at `carry.hist`/`carry.mat` (a sequence pool's
 /// slot-0 bases, used with `run_batch`), and the attention cache comes from `carry.cache`
 /// with `carry.attn_len` as its start.
-pub fn load_opt(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nmax: u64, carry: Option<Carry>) -> Layer
+pub fn load_opt(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nmax: u64, ctx: u64, carry: Option<Carry>) -> Layer
     needs { blood_serve.gpu.Accelerator }
     fails { blood_serve.gpu.GpuError, blood_serve.st.Err, attention.Error } {
     let allocs: Vec<u64> = []
@@ -317,13 +317,13 @@ pub fn load_opt(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64,
     let scr: Option<blood_serve.ptx_attn.Scratch> = .None
     let attn_len: u64 = 0
     if !rec {
-        let (w, r) = blood_serve.ptx_attn.setup(files, phys, nmax) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+        let (w, r) = blood_serve.ptx_attn.setup(files, phys, ctx) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         let cch: blood_serve.ptx_attn.Cache = if carry is .Some(c) {
             if c.cache is .Some(k) { k } else { fail blood_serve.gpu.GpuError { why: "a carried attention layer needs a cache" } }
         } else {
-            blood_serve.ptx_attn.cache_new(nmax) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+            blood_serve.ptx_attn.cache_new(ctx) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         }
-        let s = attn_scratch(mut allocs, nmax)?
+        let s = attn_scratch(mut allocs, nmax, ctx)?
         aw = .Some(w)
         rope = r
         gc = .Some(cch)
@@ -383,7 +383,7 @@ pub fn load_opt(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64,
 pub fn load(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nmax: u64) -> Layer
     needs { blood_serve.gpu.Accelerator }
     fails { blood_serve.gpu.GpuError, blood_serve.st.Err, attention.Error } {
-    load_opt(files, m, phys, nmax, .None)?
+    load_opt(files, m, phys, nmax, nmax, .None)?
 }
 
 /// Like `load`, but the per-sequence state is the caller's and survives the layer: the GDN
@@ -394,7 +394,7 @@ pub fn load(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nma
 pub fn load_carry(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nmax: u64, carry: Carry) -> Layer
     needs { blood_serve.gpu.Accelerator }
     fails { blood_serve.gpu.GpuError, blood_serve.st.Err, attention.Error } {
-    load_opt(files, m, phys, nmax, .Some(carry.clone()))?
+    load_opt(files, m, phys, nmax, nmax, .Some(carry.clone()))?
 }
 
 /// Runs just the layer's hyper-connection mixer (`ffn` picks the second one), leaving `l.x`
@@ -559,8 +559,9 @@ pub fn run(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, t
 /// position order, which a scheduler pass guarantees. Mixers, injection and the experts are
 /// per row and carry no state, so they run over all `n` rows as in `run`. Layer 1's PLE is
 /// NOT run here: the engine runs `ptxple.run_seqs` before this call, since its state is
-/// per sequence. `l.attn_len` is left alone; the engine tracks the lengths.
-pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, pool: blood_serve.gpustate.SeqPool) -> Run
+/// per sequence. `l.attn_len` is left alone; the engine tracks the lengths. With `wait` false the
+/// programs are only started, so the next layer can be started behind them.
+pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, pool: blood_serve.gpustate.SeqPool, wait: bool) -> Run
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, attention.Error } {
     let parts: Vec<(str, u64)> = []
@@ -582,7 +583,7 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, pool
     mix_go(l, l.ffn_mix, n)?
     blood_serve.ptx_moe.launch_all(l.moe, l.mixed, l.branch, l.moe_bufs, n)?
     blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?
-    wait_one(l.x)?
+    if wait { wait_one(l.x)? }
     Run { total_ns: std.time.wall_ns().to_u64() - t0, parts }
 }
 

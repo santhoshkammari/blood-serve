@@ -55,6 +55,11 @@ pub struct Engine {
     pub ple_olds: Vec<u64>,
     pub ple_rings: u64,
     pub peak: u64,
+    /// Every layer's weights when they stay loaded, else empty: then a pass loads one at a time.
+    pub layers: Vec<blood_serve.gpu_model.Layer>,
+    /// The most token rows one pass may carry, and the most positions one sequence may hold.
+    pub nmax: u64,
+    pub ctx: u64,
 }
 
 /// The head's reservations, as `ptx_head.load` makes them.
@@ -65,13 +70,13 @@ priv fn head_bytes(nmax: u64) -> u64 {
 
 /// The per-sequence state every layer carries: `slots` pool slots plus the PLE rings, and the
 /// pass buffer. What `open` reserves.
-priv fn state_bytes(n_layers: u64, slots: u64) -> u64 {
+priv fn state_bytes(n_layers: u64, slots: u64, nmax: u64, ctx: u64) -> u64 {
     let n_gdn: u64 = 0
     let n_attn: u64 = 0
     for i in 0..n_layers {
         if i % 4 != 3 { n_gdn += 1 } else { n_attn += 1 }
     }
-    slots * (blood_serve.gpustate.seq_bytes(n_gdn, n_attn, CTX) + PLE_RING) + NMAX * 8
+    slots * (blood_serve.gpustate.seq_bytes(n_gdn, n_attn, ctx) + PLE_RING) + nmax * 8
 }
 
 /// One layer's reservations, the same formulas `gpu_model.load` and its sub-uploads use: the
@@ -122,19 +127,46 @@ priv fn layer_bytes(phys: u64, nmax: u64) -> u64 {
     b
 }
 
+/// Loads layer `phys` on the state of `pool`.
+priv fn load_layer(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, pool: blood_serve.gpustate.SeqPool, nmax: u64, ctx: u64) -> blood_serve.gpu_model.Layer
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err, attention.Error } {
+    let gi = gdn_index(phys)
+    let carry: blood_serve.gpu_model.Carry = if phys % 4 != 3 {
+        blood_serve.gpu_model.Carry {
+            hist: blood_serve.gpustate.gdn_hist_at(pool, gi),
+            mat: blood_serve.gpustate.gdn_mat_at(pool, gi),
+            cache: .None, attn_len: 0,
+        }
+    } else {
+        let ai = phys - gi
+        blood_serve.gpu_model.Carry {
+            hist: 0, mat: 0,
+            cache: .Some(blood_serve.ptx_attn.Cache {
+                k: blood_serve.gpustate.attn_k_at(pool, ai),
+                v: blood_serve.gpustate.attn_v_at(pool, ai),
+                raw: blood_serve.gpustate.attn_raw_at(pool, ai),
+                pooled: blood_serve.gpustate.attn_pooled_at(pool, ai),
+                slots: pool.ctx,
+            }),
+            attn_len: 0,
+        }
+    }
+    blood_serve.gpu_model.load_opt(files, m, phys, nmax, ctx, .Some(carry))?
+}
+
 /// Opens the engine: the head with the embedding table, the shared residual, and the state of
 /// `slots` sequences (`n_layers` layers in the pool, fresh PLE rings). About 2 GB plus the pool
 /// (about 69 MB a slot at ctx 64) plus the one layer a pass loads.
-pub fn open(files: blood_serve.st.Files, n_layers: u64, slots: u64) -> Engine
-    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err, blood_serve.ptx_attn.Error } {
-    let hd = blood_serve.ptx_head.load(files, NMAX, true)?
+pub fn open(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers: u64, slots: u64, ctx: u64, nmax: u64, keep: bool) -> Engine
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err, blood_serve.ptx_attn.Error, attention.Error } {
+    let hd = blood_serve.ptx_head.load(files, nmax, true)?
     let n_gdn: u64 = 0
     let n_attn: u64 = 0
     for i in 0..n_layers {
         if i % 4 != 3 { n_gdn += 1 } else { n_attn += 1 }
     }
-    let pool = blood_serve.gpustate.pool_new(n_gdn, n_attn, CTX, slots)?
-    let pass_buf = blood_serve.gpustate.pass_new(NMAX)?
+    let pool = blood_serve.gpustate.pool_new(n_gdn, n_attn, ctx, slots)?
+    let pass_buf = blood_serve.gpustate.pass_new(nmax)?
     let ple_rings = blood_serve.gpu.Accelerator.reserve(slots * PLE_RING)?
     blood_serve.gpu.Accelerator.write_floats(ple_rings, Vec.filled(slots * PLE_HIST, 0.0f32))?
     let lens: Vec<u64> = Vec.with_capacity<u64>(slots)
@@ -145,17 +177,26 @@ pub fn open(files: blood_serve.st.Files, n_layers: u64, slots: u64) -> Engine
         ple_states.push(blood_serve.ple.State.new())
         ple_olds.push(0u64)
     }
-    let base = head_bytes(NMAX) + state_bytes(n_layers, slots)
+    let base = head_bytes(nmax) + state_bytes(n_layers, slots, nmax, ctx)
     let peak = base
     for phys in 0..n_layers {
-        let lb = layer_bytes(phys, NMAX)
-        if lb > peak - base { peak = base + lb }
+        let lb = layer_bytes(phys, nmax)
+        if keep { peak += lb } else if lb > peak - base { peak = base + lb }
     }
-    Engine { hd, n_layers, pool, pass_buf, lens, ple_states, ple_olds, ple_rings, peak }
+    let layers: Vec<blood_serve.gpu_model.Layer> = []
+    if keep {
+        for phys in 0..n_layers {
+            let l = load_layer(files, m, phys, pool, nmax, ctx)?
+            l.x = hd.x
+            layers.push(l)
+        }
+    }
+    Engine { hd, n_layers, pool, pass_buf, lens, ple_states, ple_olds, ple_rings, peak, layers, nmax, ctx }
 }
 
 /// Releases everything `open` reserved.
 pub fn close(eng: Engine) needs { blood_serve.gpu.Accelerator } {
+    for l in eng.layers { blood_serve.gpu_model.free(l) }
     blood_serve.gpustate.pool_free(eng.pool)
     blood_serve.gpustate.pass_free(eng.pass_buf)
     blood_serve.gpu.Accelerator.release(eng.ple_rings)
@@ -182,6 +223,19 @@ pub fn reset_slot(mut eng: Engine, slot: u64) needs { blood_serve.gpu.Accelerato
     eng.ple_olds[slot] = 0
 }
 
+/// Starts one loaded layer over the pass's rows: layer 1's PLE first, then the layer itself.
+priv fn run_layer(mut eng: Engine, l: blood_serve.gpu_model.Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, seqs: [u32], toks: [u32], poss: [u32], wait: bool)
+    needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
+    fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
+    if l.phys == m.ple_at {
+        if l.ple_dev is .Some(d) {
+            let dv = d.clone()
+            let _ = blood_serve.ptxple.run_seqs(mut dv, files, m.ple.weights, m.ple.table, mut eng.ple_states, eng.ple_rings, PLE_RING, mut eng.ple_olds, seqs, toks, l.x)?
+        }
+    }
+    let _ = blood_serve.gpu_model.run_batch(l, poss, toks.len(), blood_serve.gpustate.seqs_at(eng.pass_buf), blood_serve.gpustate.pos_at(eng.pass_buf), eng.pool, wait)?
+}
+
 /// One pass over many sequences: `seqs[r]` is the slot of token row `r` and `toks[r]` its id,
 /// rows grouped by slot and in token order (a sequence's rows must be consecutive and ordered;
 /// different slots may interleave freely). Positions come from the engine's length table: each
@@ -195,7 +249,7 @@ pub fn pass_batch(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
     let n = toks.len()
     if n == 0 { fail blood_serve.gpu.GpuError { why: "empty pass" } }
-    if n > NMAX { fail blood_serve.gpu.GpuError { why: "pass longer than NMAX" } }
+    if n > eng.nmax { fail blood_serve.gpu.GpuError { why: "more rows than nmax" } }
     if seqs.len() != n { fail blood_serve.gpu.GpuError { why: "rows and slots differ" } }
     let slots_n = eng.lens.len()
     // The positions of the rows, from the length table, and the table grown with them.
@@ -212,47 +266,23 @@ pub fn pass_batch(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q
     if maxlen > eng.pool.ctx { fail blood_serve.gpu.GpuError { why: "context full" } }
     blood_serve.gpustate.pass_write(eng.pass_buf, seqs, poss)?
     blood_serve.ptx_head.start_gpu(eng.hd, toks)?
-    let seqs_at = blood_serve.gpustate.seqs_at(eng.pass_buf)
-    let poss_at = blood_serve.gpustate.pos_at(eng.pass_buf)
     let load_ns: u64 = 0
     let comp_ns: u64 = 0
+    let kept = eng.layers.len() > 0
     for phys in 0..eng.n_layers {
         let tl = std.time.wall_ns().to_u64()
-        let gi = gdn_index(phys)
-        let carry: blood_serve.gpu_model.Carry = if phys % 4 != 3 {
-            blood_serve.gpu_model.Carry {
-                hist: blood_serve.gpustate.gdn_hist_at(eng.pool, gi),
-                mat: blood_serve.gpustate.gdn_mat_at(eng.pool, gi),
-                cache: .None, attn_len: 0,
-            }
-        } else {
-            let ai = phys - gi
-            blood_serve.gpu_model.Carry {
-                hist: 0, mat: 0,
-                cache: .Some(blood_serve.ptx_attn.Cache {
-                    k: blood_serve.gpustate.attn_k_at(eng.pool, ai),
-                    v: blood_serve.gpustate.attn_v_at(eng.pool, ai),
-                    raw: blood_serve.gpustate.attn_raw_at(eng.pool, ai),
-                    pooled: blood_serve.gpustate.attn_pooled_at(eng.pool, ai),
-                    slots: eng.pool.ctx,
-                }),
-                attn_len: 0,
-            }
-        }
-        let l = blood_serve.gpu_model.load_opt(files, m, phys, NMAX, .Some(carry))?
+        let fresh: Option<blood_serve.gpu_model.Layer> = if kept { .None } else { .Some(load_layer(files, m, phys, eng.pool, eng.nmax, eng.ctx)?) }
         load_ns = load_ns + (std.time.wall_ns().to_u64() - tl)
-        l.x = eng.hd.x
-        if phys == m.ple_at {
-            if l.ple_dev is .Some(d) {
-                let dv = d.clone()
-                let _ = blood_serve.ptxple.run_seqs(mut dv, files, m.ple.weights, m.ple.table, mut eng.ple_states, eng.ple_rings, PLE_RING, mut eng.ple_olds, seqs, toks, l.x)?
-            }
+        if fresh is .Some(l) {
+            l.x = eng.hd.x
+            run_layer(mut eng, l, files, m, seqs, toks, poss.view_of(), true)?
+            blood_serve.gpu_model.free(l)
+        } else {
+            run_layer(mut eng, eng.layers[phys].clone(), files, m, seqs, toks, poss.view_of(), false)?
         }
-        let tc = std.time.wall_ns().to_u64()
-        let _ = blood_serve.gpu_model.run_batch(l, poss.view_of(), n, seqs_at, poss_at, eng.pool)?
-        blood_serve.gpu_model.free(l)
-        comp_ns = comp_ns + (std.time.wall_ns().to_u64() - tc)
+        comp_ns = comp_ns + (std.time.wall_ns().to_u64() - tl)
     }
+    comp_ns = comp_ns - load_ns
     let th = std.time.wall_ns().to_u64()
     blood_serve.ptx_head.head(eng.hd, n)?
     let ids = Vec.filled(n, 0.0f32)
@@ -300,7 +330,7 @@ pub fn gpugen(dir: str, ids_arg: str, n_new: u64) -> u8
     let ids = parse_ids(ids_arg)
     if ids.len() == 0 { say("no ids\n"); return 1 }
     let m = blood_serve.q4.bind_model(files, 40) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
-    let eng = try { open(files, 40, 8)? } catch {
+    let eng = try { open(files, m, 40, 8, CTX, NMAX, true)? } catch {
         blood_serve.gpu.GpuError { why } => { say("engine: $why\n"); return 1 }
         blood_serve.st.Err { why } => { say("engine: $why\n"); return 1 }
         _ => { say("engine: attention\n"); return 1 }
@@ -330,6 +360,74 @@ pub fn gpugen(dir: str, ids_arg: str, n_new: u64) -> u8
     for t in gen { say("$t ") }
     say("\n")
     0
+}
+
+/// The value at the middle of `v`, sorted in place.
+priv fn median(mut v: Vec<u64>) -> u64 { v.sort(); v[v.len() / 2] }
+
+/// Speed with every layer loaded: `users` sequences of five prompt tokens each, then `n_new`
+/// passes that give every user one token. User 0 has the prompt whose tokens are known, so a fast
+/// but wrong engine shows. Prints the first-token time of one user alone and the decode speed.
+pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let ok: bool = try {
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let nmax: u64 = if users < 64 { 64 } else { users }
+        let t0 = std.time.wall_ns().to_u64()
+        let eng = open(files, m, 40, users, ctx, nmax, true)?
+        say("loaded 40 layers in ${(std.time.wall_ns().to_u64() - t0) / 1000000} ms, ledger ${eng.peak / 1048576} MiB\n")
+        let prompt: [u32] = [760, 6511, 314, 9338, 369]
+        // One user alone, five times on a clean slot; the first run warms up.
+        let firsts: Vec<u64> = []
+        for i in 0..6 {
+            reset_slot(mut eng, 0)?
+            let t = std.time.wall_ns().to_u64()
+            let _ = pass(mut eng, files, m, prompt)?
+            if i > 0 { firsts.push(std.time.wall_ns().to_u64() - t) }
+        }
+        reset_slot(mut eng, 0)?
+        say("first token, one user, 5 prompt tokens: ${median(mut firsts) / 1000} us\n")
+        let cur: Vec<u32> = []
+        let u: u64 = 0
+        while u < users {
+            let rows: Vec<u32> = []
+            let toks: Vec<u32> = []
+            while u < users && rows.len() + 5 <= nmax {
+                for i in 0..5 {
+                    rows.push(u.to_u32())
+                    toks.push(if i == 0 && u > 0 { (1000 + u * 37).to_u32() } else { prompt[i] })
+                }
+                u += 1
+            }
+            let (ids, _, _) = pass_batch(mut eng, files, m, rows.view_of(), toks.view_of())?
+            for id in ids { cur.push(id) }
+        }
+        let who: Vec<u32> = []
+        for i in 0..users { who.push(i.to_u32()) }
+        let line = "${cur[0]}"
+        let times: Vec<u64> = []
+        let ts = std.time.wall_ns().to_u64()
+        for step in 1..n_new {
+            let t = std.time.wall_ns().to_u64()
+            let (ids, _, _) = pass_batch(mut eng, files, m, who.view_of(), cur.view_of())?
+            times.push(std.time.wall_ns().to_u64() - t)
+            cur = ids
+            line.push(" ${cur[0]}")
+        }
+        let all = std.time.wall_ns().to_u64() - ts
+        let tokens = users * (n_new - 1)
+        say("user 0: $line\n")
+        say("users=$users passes=${n_new - 1} median_pass_us=${median(mut times) / 1000} total_tok_s=${tokens * 1000000000 / all}\n")
+        close(eng)
+        true
+    } catch {
+        blood_serve.gpu.GpuError { why } => { say("bench: $why\n"); false }
+        blood_serve.st.Err { why } => { say("bench: $why\n"); false }
+        _ => { say("bench: a layer failed\n"); false }
+    }
+    if ok { 0 } else { 1 }
 }
 
 /// Comma-separated u32 list, as `main.parse_ids`.

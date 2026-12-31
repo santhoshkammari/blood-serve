@@ -19,7 +19,7 @@ test "gpu engine emits the golden tokens for prompt 0" {
         head_prog.push(model_all[cut..])
         let cuda = blood_serve.cuda.Cuda.open(head_prog)?
         provide { blood_serve.cuda.Nvidia(cuda) } {
-            let eng = open(files, 40, 8)?
+            let eng = open(files, m, 40, 8, CTX, NMAX, true)?
             std.os.print("peak ledger: ${eng.peak / (1024 * 1024)} MiB\n")?
             // Golden: captured 2026-12-31 from the CPU engine (serve_tests.blood), corrected
             // stepping, no re-feed.
@@ -56,7 +56,7 @@ test "gpu engine batch: six sequences in one pass give their solo tokens" {
         head_prog.push(model_all[cut..])
         let cuda = blood_serve.cuda.Cuda.open(head_prog)?
         provide { blood_serve.cuda.Nvidia(cuda) } {
-            let eng = open(files, 40, 8)?
+            let eng = open(files, m, 40, 8, CTX, NMAX, true)?
             std.os.print("peak ledger: ${eng.peak / (1024 * 1024)} MiB\n")?
             // Phase 1: every sequence alone on slot 0, prefill then four decode passes.
             let solo: Vec<u32> = Vec.with_capacity<u32>(30)
