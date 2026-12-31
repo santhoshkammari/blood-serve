@@ -19,10 +19,11 @@ pub const STREAMS: u64 = 4
 pub const WIDE: u64 = 8192
 pub const RANK: u64 = 256
 pub const VOCAB: u64 = 248320
+/// The parts of the logits that `gh_max1` searches on their own, 97 values a thread.
+pub const PARTS: u64 = 10
+priv const PART: u64 = VOCAB / PARTS
 
-priv fn eps_hex() -> str { blood_serve.ptx.float(1.0e-6f32) }
 priv fn quarter_hex() -> str { blood_serve.ptx.float(0.25f32) }
-priv fn inv_d_hex() -> str { blood_serve.ptx.float(1.0f32 / D.to_f32()) }
 priv fn log2e_hex() -> str { blood_serve.ptx.float(1.4426950408889634f32) }
 priv const ONE: str = "0f3F800000"
 
@@ -54,44 +55,6 @@ priv fn gather_program() -> str {
     blood_serve.ptx.kernel("gh_gather", 4, body)
 }
 
-/// The RMS partial sums: one thread per (token, stream, 256-channel chunk), `%d0` x, `%d1`
-/// partials, `%r2` tokens. As `gpu_model.part_program` does.
-priv fn part_program() -> str {
-    let body = blood_serve.ptx.place("32", "%r2")
-    body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
-    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
-    body.push("mul.wide.u32 %d31, %r21, 32768;\nadd.u64 %d30, %d30, %d31;\nadd.u64 %d30, %d30, %d0;\n")
-    body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\nghp_sq:\n")
-    body.push("ld.global.f32 %f31, [%d30];\nfma.rn.f32 %f31, %f31, %f31, %f30;\nadd.u64 %d30, %d30, 4;\n")
-    body.push("mov.f32 %f30, %f31;\nadd.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra ghp_sq;\n")
-    body.push("mul.wide.u32 %d31, %r21, 128;\nmul.wide.u32 %d32, %r20, 4;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d1;\n")
-    body.push("st.global.f32 [%d31], %f30;\n")
-    blood_serve.ptx.kernel("gh_part", 3, body)
-}
-
-/// The RMS scale and the normalised U, as `gpu_model.apply_program` does, with the gain norm.
-priv fn apply_program() -> str {
-    let body = blood_serve.ptx.place("32", "%r4")
-    body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
-    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
-    body.push("mul.wide.u32 %d32, %r21, 32768;\nadd.u64 %d30, %d30, %d32;\n")
-    body.push("mul.wide.u32 %d31, %r21, 128;\nmul.wide.u32 %d32, %r26, 32;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d2;\n")
-    body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngha_sum:\n")
-    body.push("ld.global.f32 %f33, [%d31];\nadd.rn.f32 %f30, %f30, %f33;\nadd.u64 %d31, %d31, 4;\n")
-    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 8;\n@%p2 bra gha_sum;\n")
-    body.push("mul.rn.f32 %f30, %f30, ${inv_d_hex()};\nadd.rn.f32 %f30, %f30, ${eps_hex()};\n")
-    body.push("sqrt.rn.f32 %f31, %f30;\nmov.f32 %f32, $ONE;\ndiv.rn.f32 %f32, %f32, %f31;\n")
-    body.push("add.u64 %d33, %d30, %d3;\nadd.u64 %d30, %d30, %d0;\n")
-    body.push("mul.wide.u32 %d34, %r20, 1024;\nadd.u64 %d34, %d34, %d1;\n")
-    body.push("mov.u32 %r31, 0;\ngha_sc:\n")
-    body.push("ld.global.f32 %f35, [%d30];\nld.global.f32 %f36, [%d34];\n")
-    body.push("mul.rn.f32 %f35, %f35, %f32;\nmul.rn.f32 %f35, %f35, %f36;\n")
-    body.push("st.global.f32 [%d33], %f35;\n")
-    body.push("add.u64 %d30, %d30, 4;\nadd.u64 %d33, %d33, 4;\nadd.u64 %d34, %d34, 4;\n")
-    body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 256;\n@%p2 bra gha_sc;\n")
-    blood_serve.ptx.kernel("gh_apply", 5, body)
-}
-
 /// The head mixer's mean over streams: one thread per (token, channel), `%d0` U, `%d1` gate,
 /// `%d2` h out, `%r3` tokens. `h = sum_k U[k] * sigmoid(gate[k]) / 4`, as `q4moe.mix`.
 priv fn out_program() -> str {
@@ -109,54 +72,50 @@ priv fn out_program() -> str {
     blood_serve.ptx.kernel("gh_out", 4, body)
 }
 
-/// The largest logit, first part: one thread per (token, 970-value slice of the 248320 logits),
-/// `%d0` logits, `%d1` the partial bests out (an f32 and a u32 index a slice), `%r2` tokens.
-/// Strictly greater keeps the first of equal values, as `qwen4.greedy` does.
-priv fn max1_program() -> str {
-    let body = blood_serve.ptx.place("${RANK}", "%r2")
-    body.push("mul.wide.u32 %d30, %r20, 3880;\nadd.u64 %d30, %d30, %d0;\n")
-    body.push("mul.wide.u32 %d31, %r21, 993280;\nadd.u64 %d30, %d30, %d31;\n")
-    body.push("ld.global.f32 %f30, [%d30];\n")
-    body.push("mul.lo.u32 %r26, %r20, 970;\nmov.u32 %r27, %r26;\nmov.u32 %r28, 1;\n")
-    body.push("ghm1_l:\n")
-    body.push("ld.global.f32 %f31, [%d30];\n")
-    body.push("setp.gt.f32 %p3, %f31, %f30;\n@%p3 bra ghm1_u;\n")
-    body.push("ghm1_c:\n")
-    body.push("add.u64 %d30, %d30, 4;\nadd.u32 %r27, %r27, 1;\nadd.u32 %r28, %r28, 1;\n")
-    body.push("setp.ne.u32 %p2, %r28, 970;\n@%p2 bra ghm1_l;\nbra ghm1_e;\n")
-    body.push("ghm1_u:\nmov.f32 %f30, %f31;\nmov.u32 %r26, %r27;\nbra ghm1_c;\n")
-    body.push("ghm1_e:\n")
-    body.push("mul.wide.u32 %d31, %r21, 2048;\nmul.wide.u32 %d32, %r20, 8;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d1;\n")
-    body.push("st.global.f32 [%d31], %f30;\nst.global.u32 [%d31+4], %r26;\n")
-    blood_serve.ptx.kernel("gh_max1", 3, body)
+/// `%p3`: the value and index in `%f<v>` and `%r<i>` beat the best, `%f30` and `%r26`. Of equal
+/// values the first wins, as in `qwen4.greedy`.
+priv fn beats(v: u64, i: u64) -> str {
+    "setp.lt.u32 %p4, %r$i, %r26;\nsetp.eq.and.f32 %p4, %f$v, %f30, %p4;\nsetp.gt.f32 %p3, %f$v, %f30;\nor.pred %p3, %p3, %p4;\n@%p3 mov.f32 %f30, %f$v;\n@%p3 mov.u32 %r26, %r$i;\n"
 }
 
-/// The largest logit, second part: one thread per token reduces the 256 partial bests. A later
-/// slice wins only on a greater value, or an equal value at a lower index, so the choice is the
-/// first largest, as `qwen4.greedy` does. `%d0` partials, `%d1` ids out (u32), `%r2` tokens.
+/// The best of the 32 lanes of the warp, in every lane.
+priv fn best_lane() -> str {
+    let out = ""
+    for far in [16u64, 8, 4, 2, 1] { out.push("shfl.sync.bfly.b32 %f31, %f30, $far, 31, 4294967295;\nshfl.sync.bfly.b32 %r27, %r26, $far, 31, 4294967295;\n${beats(31, 27)}") }
+    out
+}
+
+/// The largest logit, first part: a group of 256 threads searches one of the `PARTS` parts of a
+/// token's logits, a thread every 256th value. `%d0` logits, `%d1` the parts' bests out, an F32 and
+/// a u32 index each.
+priv fn max1_program() -> str {
+    let steps = PART / 256
+    let b = ".shared .align 8 .b8 sh[64];\nmov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.x;\nmov.u32 %r22, %ctaid.y;\nmov.u32 %r23, sh;\n"
+    b.push("mad.lo.u32 %r26, %r21, $PART, %r20;\nmul.wide.u32 %d20, %r26, 4;\nadd.u64 %d20, %d20, %d0;\nmul.wide.u32 %d21, %r22, ${VOCAB * 4};\nadd.u64 %d20, %d20, %d21;\nld.global.f32 %f30, [%d20];\nmov.u32 %r24, %r26;\nmov.u32 %r25, ${(steps - 1) / 8};\nsteps:\n")
+    for i in 0..8u64 { b.push("ld.global.f32 %f${40 + i}, [%d20+${(i + 1) * 1024}];\n") }
+    for i in 0..8u64 { b.push("add.u32 %r24, %r24, 256;\nsetp.gt.f32 %p3, %f${40 + i}, %f30;\n@%p3 mov.f32 %f30, %f${40 + i};\n@%p3 mov.u32 %r26, %r24;\n") }
+    b.push("add.u64 %d20, %d20, 8192;\nsub.u32 %r25, %r25, 1;\nsetp.ne.u32 %p2, %r25, 0;\n@%p2 bra steps;\n${best_lane()}")
+    // The eight warps' bests go to the first warp, and those of its other lanes can't win.
+    b.push("and.b32 %r28, %r20, 31;\nsetp.eq.u32 %p5, %r28, 0;\nshr.u32 %r29, %r20, 2;\nadd.u32 %r29, %r29, %r23;\n@%p5 st.shared.f32 [%r29], %f30;\n@%p5 st.shared.u32 [%r29+4], %r26;\nbar.sync 0;\n")
+    b.push("setp.gt.u32 %p0, %r20, 31;\n@%p0 ret;\nsetp.lt.u32 %p6, %r20, 8;\nshl.b32 %r29, %r20, 3;\nadd.u32 %r29, %r29, %r23;\n@%p6 ld.shared.f32 %f30, [%r29];\n@%p6 ld.shared.u32 %r26, [%r29+4];\n${best_lane()}")
+    b.push("setp.ne.u32 %p0, %r20, 0;\n@%p0 ret;\nmad.lo.u32 %r28, %r22, $PARTS, %r21;\nmul.wide.u32 %d21, %r28, 8;\nadd.u64 %d21, %d21, %d1;\nst.global.f32 [%d21], %f30;\nst.global.u32 [%d21+4], %r26;\n")
+    blood_serve.ptx.kernel("gh_max1", 2, b)
+}
+
+/// The largest logit, second part: one thread a token picks the best part. `%d0` the parts' bests,
+/// `%d1` ids out (u32), `%r2` tokens.
 priv fn max2_program() -> str {
-    let body = blood_serve.ptx.place("1", "%r2")
-    body.push("mul.wide.u32 %d30, %r21, 2048;\nadd.u64 %d30, %d30, %d0;\n")
-    body.push("ld.global.f32 %f30, [%d30];\nld.global.u32 %r26, [%d30+4];\nmov.u32 %r28, 1;\n")
-    body.push("ghm2_l:\n")
-    body.push("ld.global.f32 %f31, [%d30];\nld.global.u32 %r27, [%d30+4];\n")
-    body.push("setp.gt.f32 %p3, %f31, %f30;\nsetp.eq.f32 %p4, %f31, %f30;\nsetp.lt.u32 %p5, %r27, %r26;\n")
-    body.push("and.pred %p4, %p4, %p5;\nor.pred %p3, %p3, %p4;\n@%p3 bra ghm2_u;\n")
-    body.push("ghm2_c:\n")
-    body.push("add.u64 %d30, %d30, 8;\nadd.u32 %r28, %r28, 1;\n")
-    body.push("setp.ne.u32 %p2, %r28, 256;\n@%p2 bra ghm2_l;\nbra ghm2_e;\n")
-    body.push("ghm2_u:\nmov.f32 %f30, %f31;\nmov.u32 %r26, %r27;\nbra ghm2_c;\n")
-    body.push("ghm2_e:\n")
-    body.push("mul.wide.u32 %d31, %r21, 4;\nadd.u64 %d31, %d31, %d1;\nst.global.u32 [%d31], %r26;\n")
-    blood_serve.ptx.kernel("gh_max2", 3, body)
+    let b = "${blood_serve.ptx.place("1", "%r2")}mul.wide.u32 %d30, %r21, ${PARTS * 8};\nadd.u64 %d30, %d30, %d0;\nld.global.f32 %f30, [%d30];\nld.global.u32 %r26, [%d30+4];\n"
+    for i in 1..PARTS { b.push("ld.global.f32 %f31, [%d30+${i * 8}];\nld.global.u32 %r27, [%d30+${i * 8 + 4}];\n${beats(31, 27)}") }
+    b.push("mul.wide.u32 %d31, %r21, 4;\nadd.u64 %d31, %d31, %d1;\nst.global.u32 [%d31], %r26;\n")
+    blood_serve.ptx.kernel("gh_max2", 3, b)
 }
 
 /// Every program of the two ends, ready for `blood_serve.cuda.Cuda.open`.
 pub fn programs() -> str {
     let out = blood_serve.ptx.HEAD
     out.push(gather_program())
-    out.push(part_program())
-    out.push(apply_program())
+    out.push(blood_serve.ptx.stream_norm("gh_norm"))
     out.push(blood_serve.ptx_split.programs("gh_down", WIDE, true))
     out.push(blood_serve.ptx_split.programs("gh_up", RANK, false))
     out.push(out_program())
@@ -201,7 +160,6 @@ pub struct Head {
     pub lm: u64,
     pub emb: u64,
     pub x: u64,
-    pub partials: u64,
     pub U: u64,
     pub sbuf: u64,
     pub gate: u64,
@@ -234,13 +192,12 @@ pub fn load(files: blood_serve.st.Files, nmax: u64, with_emb: bool) -> Head
     Head {
         norm, down, up, lm, emb,
         x: take(mut allocs, nmax * WIDE * 4)?,
-        partials: take(mut allocs, nmax * 128 * 4)?,
         U: take(mut allocs, nmax * WIDE * 4)?,
         sbuf: take(mut allocs, nmax * RANK * 4)?,
         gate: take(mut allocs, nmax * WIDE * 4)?,
         h: take(mut allocs, nmax * D * 4)?,
         logits: take(mut allocs, nmax * VOCAB * 4)?,
-        maxp: take(mut allocs, nmax * RANK * 8)?,
+        maxp: take(mut allocs, nmax * PARTS * 8)?,
         ids: take(mut allocs, nmax * 4)?,
         tokbuf: take(mut allocs, nmax * 4)?,
         nmax, allocs,
@@ -275,13 +232,12 @@ pub fn start_cpu(files: blood_serve.st.Files, hd: Head, tokens: [u32])
 pub fn head(hd: Head, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     if n > hd.nmax { fail blood_serve.gpu.GpuError { why: "more sequences than nmax" } }
     let nn = n
-    blood_serve.gpu.Accelerator.start("gh_part", (1, nn), (256, 1), [hd.x, hd.partials, nn])?
-    blood_serve.gpu.Accelerator.start("gh_apply", (1, nn), (256, 1), [hd.x, hd.norm, hd.partials, hd.U, nn])?
+    blood_serve.gpu.Accelerator.start("gh_norm", (STREAMS, nn), (256, 1), [hd.x, hd.norm, hd.U])?
     blood_serve.ptx_split.start("gh_down", hd.U, WIDE * 4, hd.down, RANK, nn, blood_serve.ptx_split.to(hd.sbuf, RANK * 4))?
     blood_serve.ptx_split.start("gh_up", hd.sbuf, RANK * 4, hd.up, WIDE, nn, blood_serve.ptx_split.to(hd.gate, WIDE * 4))?
     blood_serve.gpu.Accelerator.start("gh_out", (8, nn), (256, 1), [hd.U, hd.gate, hd.h, nn])?
     blood_serve.ptx_split.start("gh_logits", hd.h, D * 4, hd.lm, VOCAB, nn, blood_serve.ptx_split.to(hd.logits, VOCAB * 4))?
-    blood_serve.gpu.Accelerator.start("gh_max1", (1, nn), (256, 1), [hd.logits, hd.maxp, nn])?
+    blood_serve.gpu.Accelerator.start("gh_max1", (PARTS, nn), (256, 1), [hd.logits, hd.maxp])?
     blood_serve.gpu.Accelerator.start("gh_max2", (1, nn), (256, 1), [hd.maxp, hd.ids, nn])?
 }
 

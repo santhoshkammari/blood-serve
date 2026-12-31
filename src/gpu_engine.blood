@@ -65,7 +65,7 @@ pub struct Engine {
 /// The head's reservations, as `ptx_head.load` makes them.
 priv fn head_bytes(nmax: u64) -> u64 {
     VOCAB * D * 2 * 2 + WIDE * 4 + RANK * WIDE * 2 + WIDE * RANK * 2
-        + nmax * (WIDE * 4 + 128 * 4 + WIDE * 4 + RANK * 4 + WIDE * 4 + D * 4 + VOCAB * 4 + RANK * 8 + 8)
+        + nmax * (WIDE * 4 + WIDE * 4 + RANK * 4 + WIDE * 4 + D * 4 + VOCAB * 4 + blood_serve.ptx_head.PARTS * 8 + 8)
 }
 
 /// The per-sequence state every layer carries: `slots` pool slots plus the PLE rings, and the
@@ -85,26 +85,11 @@ priv fn state_bytes(n_layers: u64, slots: u64, nmax: u64, ctx: u64) -> u64 {
 priv fn layer_bytes(phys: u64, nmax: u64) -> u64 {
     let rec = phys % 4 != 3
     let b: u64 = 0
-    // The MoE: router, the fused gate_up view, the down, the shared expert.
-    b += 256 * 2048 * 2
-    b += 256 * 1024 * 2048 * 2
-    b += 256 * 2048 * 512 * 2
-    b += 2048 * 512 * 2 * 2 + 512 * 2048 * 2 + 2048 * 4
+    b += blood_serve.ptx_moe.WEIGHT_BYTES + nmax * blood_serve.ptx_moe.TOKEN_BYTES
     // The two hyper-connection mixers.
     b += 2 * (RANK * WIDE * 2 + STREAMS * WIDE * 2 + WIDE * RANK * 2 + WIDE * 4)
     // The layer's activation buffers.
-    b += nmax * (WIDE * 4 + WIDE * 4 + 128 * 4 + RANK * 4 + WIDE * 4 + D * 4 + STREAMS * 4 + D * 4)
-    // The MoE buffers, as `ptx_moe.buffers(nmax, nmax * TOP)` reserves them.
-    let tokens = nmax
-    let np = nmax * 8
-    let wide = tokens * 8192
-    let lists = np * 4
-    let act = np * 2048
-    let y = np * 8192
-    let head = wide + tokens * 1024 + tokens * 68
-    let base = head + 1024
-    let act_at = base + lists * 3 + tokens * 32
-    b += act_at + act + y + tokens * 2048 + tokens * 8192 * 2
+    b += nmax * (WIDE * 4 + WIDE * 4 + RANK * 4 + WIDE * 4 + D * 4 + STREAMS * 4 + D * 4)
     if rec {
         // The GDN weights: qkv, z, beta, alpha, the conv as f32, a, dt, the norm, the out.
         b += 8192 * 2048 * 2 + 4096 * 2048 * 2 + 32 * 2048 * 2 * 2 + 4 * 8192 * 4 + 32 * 4 * 2 + 128 * 4 + 2048 * 4096 * 2

@@ -76,6 +76,22 @@ pub fn silu(x: u64, spare: u64) -> str {
 /// `%f<to> = 1 / sqrt(%f<x>)`. `to` can be `x`.
 pub fn inverse_root(to: u64, x: u64) -> str { "sqrt.rn.f32 %f$to, %f$x;\nrcp.rn.f32 %f$to, %f$to;\n" }
 
+/// The norm of the residual's four streams of 2048 channels: `out = x * norm / rms(x)`, each stream
+/// on its own. A group is one stream (`ctaid.x`) of one token (`ctaid.y`), and a thread has eight
+/// channels. `%d0` x, `%d1` the norm's gains, 8192 F32, `%d2` out.
+pub fn stream_norm(name: str) -> str {
+    let b = ".shared .align 16 .b8 sh[32];\nmov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.x;\nmov.u32 %r22, %ctaid.y;\nmov.u32 %r23, sh;\n"
+    b.push("mul.wide.u32 %d20, %r21, 8192;\nmul.wide.u32 %d21, %r20, 32;\nadd.u64 %d20, %d20, %d21;\nadd.u64 %d1, %d1, %d20;\nmul.wide.u32 %d21, %r22, 32768;\nadd.u64 %d20, %d20, %d21;\nadd.u64 %d0, %d0, %d20;\nadd.u64 %d2, %d2, %d20;\n")
+    b.push("${load_floats(10, 8, "%d0", 0)}${load_floats(20, 8, "%d1", 0)}mov.f32 %f0, 0f00000000;\n")
+    for i in 0..8u64 { b.push("fma.rn.f32 %f0, %f${10 + i}, %f${10 + i}, %f0;\n") }
+    b.push("${sum_lanes([0], 1)}and.b32 %r24, %r20, 31;\nsetp.eq.u32 %p1, %r24, 0;\nshr.u32 %r25, %r20, 3;\nadd.u32 %r25, %r25, %r23;\n@%p1 st.shared.f32 [%r25], %f0;\nbar.sync 0;\n")
+    b.push("ld.shared.v4.f32 {%f2, %f3, %f4, %f5}, [%r23];\nld.shared.v4.f32 {%f6, %f7, %f8, %f9}, [%r23+16];\n${sum8(2)}")
+    b.push("mul.rn.f32 %f2, %f2, ${float(1.0f32 / 2048.0f32)};\nadd.rn.f32 %f2, %f2, ${float(1.0e-6f32)};\n${inverse_root(2, 2)}")
+    for i in 0..8u64 { b.push("mul.rn.f32 %f${10 + i}, %f${10 + i}, %f2;\nmul.rn.f32 %f${10 + i}, %f${10 + i}, %f${20 + i};\n") }
+    b.push("${store4(10, "%d2", 0)}${store4(14, "%d2", 16)}")
+    kernel(name, 3, b)
+}
+
 /// Runs `body` for the token rows of one sequence, in order. The rows of a sequence are next to
 /// each other in a pass, and the group whose `ctaid.y` is the first of them works on all of them;
 /// the other groups have nothing to do. `seqs` is a register with the address of the rows' sequence

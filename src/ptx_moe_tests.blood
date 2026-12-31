@@ -33,8 +33,8 @@ priv fn gpu_matches_cpu() needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, 
     }
     // The GPU: the same block through the PTX programs.
     let dev = upload(experts)?
-    let res = run(experts, dev, x.view_of(), tokens)?
-    release_dev(dev)
+    let res = run(dev, x, tokens)?
+    free(dev)
     let worst: f32 = 0.0
     let worst_abs: f32 = 0.0
     let same = true
@@ -92,110 +92,3 @@ test "moe block 0 on the GPU matches the CPU" {
         }
     }
 }
-
-/// The timing test: where the MoE block's time goes, per program, for 1, 16 and 128 tokens.
-/// CUDA events mark every step without a wait between the launches; 21 runs a size, cold run
-/// first, and the min and median of each program's GPU time are printed, with the host wall
-/// of the ten launches and the cost of one start alone. The GPU is shared with vLLM on 8094,
-/// so only the medians count and the caller writes the GPU utilisation next to the table.
-/// Needs the checkpoint and a GPU; on a machine without either it fails like the other ptx tests.
-fn bench_moe(t: blood_serve.cuda.Timer) needs { blood_serve.gpu.Accelerator, blood_serve.cuda.Driver, std.sys.Fs, std.tasks.Tasks, std.os.Libc, std.sys.Clock } fails { blood_serve.st.Err, blood_serve.gpu.GpuError } {
-    let dir = "/disk1/models/Qwen4-35B-A3B"
-    let files = blood_serve.st.open(dir)?
-    defer { files.close() }
-    let ids: [u32] = [760, 6511, 314, 9338, 369, 727, 884, 2784, 11, 292, 1590, 198, 262, 460, 264, 478, 292, 271, 1302, 25078, 7, 17, 11, 220]
-    let wide = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
-    let maxtok: u64 = 128
-    let x = Vec.filled(maxtok * D, 0.0f32)
-    for tk in 0..maxtok {
-        let s = tk % ids.len()
-        for j in 0..D { x[tk * D + j] = wide[s * D + j] }
-    }
-    let m = blood_serve.q4.bind_model(files, 1)?
-    let b = m.blocks[0]
-    let experts = q4moe.Moe {
-        router: b.router, gate: b.gate, up: b.up, down: b.down,
-        shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
-    }
-    let dev = upload(experts)?
-    let names: [str] = ["route_scores", "route_top", "histo", "scan", "scatter", "gateup", "down", "shared_gateup", "shared_down", "blend"]
-    let evs: Vec<u64> = []
-    for i in 0..11 { evs.push(blood_serve.cuda.timer_new(t)?) }
-    let runs: u64 = 21
-    for tokens in [1u64, 16, 128] {
-        let bufs = buffers(tokens, tokens * TOP)?
-        blood_serve.gpu.Accelerator.write_floats(bufs.x, x.slice(0, tokens * D))?
-        // One cold run, then the timed ones. `per[r * 10 + i]` is run `r`, program `i` in ms.
-        let per = Vec.filled(runs * 10, 0.0f32)
-        launch_all_events(t, dev, bufs.x, bufs.out, bufs, tokens, mut evs)?
-        blood_serve.cuda.timer_sync(t)?
-        let host = Vec.filled(runs, 0u64)
-        for r in 0..runs {
-            let w0 = std.time.wall_ns().to_u64()
-            launch_all_events(t, dev, bufs.x, bufs.out, bufs, tokens, mut evs)?
-            let w1 = std.time.wall_ns().to_u64()
-            host[r] = w1 - w0
-            blood_serve.cuda.timer_sync(t)?
-            for i in 0..10 { per[r * 10 + i] = blood_serve.cuda.timer_ms(t, evs[i], evs[i + 1])? }
-        }
-        say("moe bench tokens=$tokens runs=$runs\n")
-        for i in 0..10 {
-            let nm = names[i]
-            let vals: Vec<f32> = []
-            for r in 0..runs { vals.push(per[r * 10 + i]) }
-            vals.sort()
-            say(" $nm min=${fmt(vals[0])} med=${fmt(vals[runs / 2])}\n")
-        }
-        let tot: Vec<f32> = []
-        for r in 0..runs {
-            let s: f32 = 0.0
-            for i in 0..10 { s = s + per[r * 10 + i] }
-            tot.push(s)
-        }
-        tot.sort()
-        let hw: Vec<u64> = host.clone()
-        hw.sort()
-        say(" total min=${fmt(tot[0])} med=${fmt(tot[runs / 2])} host_launch med=${fmt((hw[runs / 2].to_f64() / 1000000.0).to_f32())}\n")
-    }
-    // One start alone, no waits: the host cost of a launch. `scan` is the smallest program.
-    let bufs = buffers(1, TOP)?
-    let w0 = std.time.wall_ns().to_u64()
-    for i in 0..50 { blood_serve.gpu.Accelerator.start("scan", (1, 1), (1, 1), [bufs.counts])? }
-    let w1 = std.time.wall_ns().to_u64()
-    blood_serve.cuda.timer_sync(t)?
-    let per_start = ((w1 - w0) / 50).to_f64() / 1000000.0
-    say(" one start (host, no wait) med=${fmt(per_start.to_f32())}\n")
-    for ev in evs { blood_serve.cuda.timer_free(t, ev) }
-    release_dev(dev)
-}
-
-/// A number with three decimals, so the table lines up.
-fn fmt(x: f32) -> str {
-    let v = if x < 0.0 { -x } else { x } * 1000.0
-    let whole = v.to_u64() / 1000
-    let frac = v.to_u64() % 1000
-    let sign = if x < 0.0 { "-" } else { "" }
-    "$sign$whole.${pad3(frac)}"
-}
-
-fn pad3(n: u64) -> str {
-    if n < 10 { return "00$n" }
-    if n < 100 { return "0$n" }
-    "$n"
-}
-
-test "moe block timing on the GPU" {
-    provide { std.Unsafe, std.tasks.PoolTasks, blood_serve.cuda.Driver, std.os.Libc, std.sys.Host } {
-        let cuda = try { blood_serve.cuda.Cuda.open(programs())? } catch {
-            blood_serve.gpu.GpuError { why } => { say("open: $why\n"); fail blood_serve.gpu.GpuError { why } },
-        }
-        let timer = blood_serve.cuda.timer_of(cuda)
-        provide { blood_serve.cuda.Nvidia(cuda) } {
-            try { bench_moe(timer)? } catch {
-                blood_serve.gpu.GpuError { why } => { say("bench: $why\n"); fail blood_serve.gpu.GpuError { why } },
-                blood_serve.st.Err { why } => { say("load: $why\n"); fail blood_serve.st.Err { why } },
-            }
-        }
-    }
-}
-

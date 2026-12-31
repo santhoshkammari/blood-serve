@@ -153,8 +153,6 @@ test "gpu mixer alone matches cpu mix on layer 0" {
             read(l.logits, mut logg)?
             let ug = Vec.filled(n * 8192, 0.0f32)
             read(l.U, mut ug)?
-            let pg = Vec.filled(n * 32, 0.0f32)
-            read(l.partials, mut pg)?
             free(l)
             // The expected U: each stream RMS-normalised on its own with the gain norm.
             let want_u = Vec.filled(n * 8192, 0.0f32)
@@ -172,15 +170,6 @@ test "gpu mixer alone matches cpu mix on layer 0" {
             }
             std.os.print("U relrms=${(wsum / (n * 8192).to_f32()).sqrt() / (gsum / (n * 8192).to_f32()).sqrt()}\n")?
             for i in 0..6 { std.os.print("U t0ch$i: gpu=${ug[i]} cpu=${want_u[i]}\n")? }
-            // The per-stream sum of squares both sides use for the scale.
-            for t in 0..n {
-                for k in 0..4 {
-                    let s: f32 = 0.0
-                    for j in 0..2048 { let v = x0[t * 8192 + k * 2048 + j]; s += v * v }
-                    std.os.print("t$t s$k: cpu_sum=$s gpu_part0=${pg[t * 32 + k * 8]} part1=${pg[t * 32 + k * 8 + 1]}\n")?
-                }
-                if t > 0 { break }
-            }
             let worst: f32 = 0.0
             for i in 0..n * 2048 {
                 let d = outg[i] - outc[i]
