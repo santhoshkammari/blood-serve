@@ -1,0 +1,172 @@
+/// The real engine: CPU forward through the committed qwen4 maths (`bind_model`/`bind.start`/
+/// `block`/`logits`), one decode pass per `Engine.next`, so the HTTP loop stays free between
+/// tokens and `/health` is answered in that gap.
+///
+/// Stepping (corrected): the whole prompt is prefilled once, and the FIRST new token is the
+/// argmax of the prefill's own last-position logits — the last prompt token is fed once, not
+/// twice. Every later step decodes the token just generated. The recorded answers in
+/// tests/reference/reference.json and `qwen4.generate` (commit d842b35) re-feed the last prompt
+/// token first, which double-counts it; the v0.1 worker fixes those and remakes the reference.
+/// Until then this engine must NOT copy that pattern, and the tests compare the server stream
+/// with this engine called directly instead of with the recorded answers. `qwen4.greedy` is
+/// private, so the argmax is local (same first-max tie-break).
+///
+/// State layout — what the rules allow.
+/// 1. Session caches ride in ONE `Mutex<Vec<Running>>`: blood only lets forked workers reach
+///    state behind a `Mutex`/`Atomic`, and `qwen4.block`'s matmul forks while reading the
+///    mmap'd weights.
+/// 2. The checkpoint mappings are NOT stored: `st.Files` is linear and the checker refuses a
+///    linear value held in layer state at scope exit (`linear_not_consumed`, no forget escape);
+///    the committed pattern (main.blood's `load`, ptx_moe_tests) is open, use, `defer close`
+///    inside ONE function. So each pass re-opens the checkpoint and rebinds the model:
+///    `st.open` lists the shards, mmaps them read-only and parses the headers, and the bind
+///    only resolves tensor names to views — both far cheaper than the forward pass they feed,
+///    and the weight pages stay in the OS page cache between passes. A bound `Model` also
+///    cannot ride in the mutex: it is a `from { files }` view type (every `BF16` carries a
+///    `[u8]` slice into the mapping), and a `with` block that reads a view-carrying value and
+///    lets a failure cross the boundary is refused (`block_expand`).
+/// 3. One lock per forward pass serialises sessions, which is fine at `workers = 1` — the
+///    width every v0.1 check runs.
+namespace blood_serve.engine
+
+/// One running generation: its decode cache plus bookkeeping. `feed` is the token the next
+/// decode pass feeds (after `start`, the first generated token); `first` is that first token,
+/// computed from the prefill logits and held until the first `next`; `done` is the
+/// cancel/completed tombstone (slots are never reused, so a session index stays valid for the
+/// server's lifetime).
+pub struct Running {
+    pub state: blood_serve.q4.State,
+    pub feed: u32,
+    pub first: u32,
+    pub emitted: u64,
+    pub limit: u64,
+    pub done: bool,
+}
+
+/// First-max argmax, same tie-break as qwen4's private `greedy`.
+priv fn argmax(logits: [f32]) -> u32 requires logits.len() > 0 {
+    let best: u64 = 0
+    for i in 1..logits.len() { if logits[i] > logits[best] { best = i } }
+    best.to_u32()
+}
+
+/// The real engine over the checkpoint. `dir` is the model directory, re-opened per pass (see
+/// file header). `workers` is the parallel matmul width handed to every `qwen4.block`/`logits`
+/// call (`forward.apply` splits by output row, so the result is bit-identical at any width);
+/// 1 is the width the v0.1 checks prove. `layers` is how many GDN blocks to bind (40 for
+/// Qwen4-35B-A3B, the width every v0.1 check binds).
+pub layer CpuEngine(move sessions: std.sync.Mutex<Vec<Running>>, move dir: str, move workers: u64, move layers: u64): Engine
+    needs { std.tasks.Tasks, std.sys.Fs } {
+
+    fn model_id() -> str { "qwen4-35b-a3b" }
+
+    fn start(req: GenRequest) -> Session fails { EngineError } {
+        if req.prompt_ids.len() == 0 { fail .BadInput }
+        if req.max_tokens == 0 { fail .BadInput }
+        // One open + one lock for the whole prefill. The mappings are linear and live only in
+        // this function (`defer` closes them on every exit path); failures inside the lock
+        // propagate with `?` into the `try` and become `.Internal` here.
+        let made: Option<Session> = try {
+            let files = blood_serve.st.open(dir)?
+            defer { files.close() }
+            let s = sessions.with { mut c => {
+                let model = blood_serve.q4.bind_model(files, layers)?
+                let slots = model.blocks.len()
+                let wide = model.embed * model.streams
+                // Prefill the whole prompt into a fresh cache, one pass.
+                let st = blood_serve.q4.State.new(model, slots)?
+                let x = blood_serve.bind.start(files, req.prompt_ids.view_of(), model.embd, model.embed, model.streams)?
+                for i in 0..slots { blood_serve.q4.block(files, model, mut st, i, i, req.prompt_ids.view_of(), mut x, workers)? }
+                // The first new token: argmax of the prefill's own last-position logits. The last
+                // prompt token is NOT fed again (that double-counts it; see the file header).
+                let lg = Vec.filled(model.vocab, 0.0f32)
+                blood_serve.q4.logits(model, mut st, x[x.len() - wide..x.len()], mut lg, workers)
+                let first = argmax(lg.view_of())
+                c.push(Running { state: st, feed: first, first: first, emitted: 0, limit: req.max_tokens, done: blood_serve.tokenizer.is_stop_token(first) })
+                let idx = (c.len() - 1).to_u32()
+                Session { pending: [idx].to_vec(), limit: req.max_tokens, emitted: 0 }
+            } }
+            .Some(s)
+        } catch { _ => .None }
+        made ?? fail .Internal
+    }
+
+    fn next(mut session: Session) -> GenStep fails { EngineError } {
+        if session.pending.len() == 0 { fail .Internal }
+        let idx: u64 = session.pending[0].to_u64()
+        // One open + one lock per step. The with block returns the step plus the session's new
+        // emitted count (it must not touch the caller's `session` inside the lock — a block that
+        // changes the caller's locals is refused next to `from` views); `session.emitted` is
+        // updated after the lock is released. An out-of-range index or a failure yields `.None`,
+        // which becomes `.Internal` here.
+        let made: Option<(GenStep, u64)> = try {
+            let files = blood_serve.st.open(dir)?
+            defer { files.close() }
+            sessions.with { mut c => {
+                if idx >= c.len() { .None }
+                else if c[idx].done {
+                    // Already terminal (a stop/limit on an earlier call, or cancelled): the server
+                    // stops asking after a terminal step, but answer consistently anyway.
+                    if c[idx].emitted >= c[idx].limit { .Some((.Length, c[idx].emitted)) } else { .Some((.Eos, c[idx].emitted)) }
+                }
+                else if c[idx].emitted == 0 {
+                    // The first token was computed at `start` from the prefill logits: emit it,
+                    // no forward pass. `feed` already holds it for the next decode pass.
+                    let id = c[idx].first
+                    if blood_serve.tokenizer.is_stop_token(id) {
+                        c[idx].done = true
+                        .Some((.Eos, c[idx].emitted))
+                    } else {
+                        c[idx].emitted = 1
+                        if c[idx].limit <= 1 { c[idx].done = true }
+                        .Some((.Token { id }, 1u64))
+                    }
+                }
+                else {
+                    // One decode pass on `feed`, exactly one iteration of `qwen4.generate`'s loop.
+                    let model = blood_serve.q4.bind_model(files, layers)?
+                    let slots = model.blocks.len()
+                    let wide = model.embed * model.streams
+                    let cur: [u32] = [c[idx].feed]
+                    let xc = blood_serve.bind.start(files, cur, model.embd, model.embed, model.streams)?
+                    for i in 0..slots { blood_serve.q4.block(files, model, mut c[idx].state, i, i, cur, mut xc, workers)? }
+                    let lg = Vec.filled(model.vocab, 0.0f32)
+                    blood_serve.q4.logits(model, mut c[idx].state, xc[xc.len() - wide..xc.len()], mut lg, workers)
+                    let id = argmax(lg.view_of())
+                    c[idx].feed = id
+                    c[idx].emitted = c[idx].emitted + 1
+                    if blood_serve.tokenizer.is_stop_token(id) {
+                        c[idx].done = true
+                        .Some((.Eos, c[idx].emitted))
+                    } else {
+                        if c[idx].emitted >= c[idx].limit { c[idx].done = true }
+                        .Some((.Token { id }, c[idx].emitted))
+                    }
+                }
+            } }
+        } catch { _ => .None }
+        let (step, emitted) = made ?? fail .Internal
+        session.emitted = emitted
+        step
+    }
+
+    fn cancel(session: Session) {
+        if session.pending.len() == 0 { return }
+        let idx: u64 = session.pending[0].to_u64()
+        sessions.with { mut c => { if idx < c.len() { c[idx].done = true } } }
+    }
+}
+
+/// The real codec: the checkpoint's own Qwen4 tokenizer. Encode is plain BPE over the raw text
+/// (no chat template: the server's `/v1/chat/completions` path runs `openai.chat_text`, which
+/// only concatenates message contents, before encoding). Decode is the incremental UTF-8
+/// decoder, so a token that splits a multi-byte character is held to the next one.
+pub layer CpuCodec(move tok: blood_serve.tokenizer.Tokenizer, move dec: std.sync.Mutex<blood_serve.tokenizer.StreamingDecoder>): Codec {
+    fn encode(text: str) -> Vec<u32> fails { EngineError } {
+        blood_serve.tokenizer.Tokenizer.encode(tok, text, false) catch { _ => fail .Internal }
+    }
+
+    fn decode(id: u32) -> str {
+        dec.with { mut d => blood_serve.tokenizer.StreamingDecoder.push(mut d, tok, id, false) }
+    }
+}

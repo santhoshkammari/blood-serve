@@ -1,0 +1,754 @@
+/// Load test for any OpenAI chat-completions server, in pure Blood: total tok/s,
+/// decode tok/s, TTFT median + worst, and failed requests, written as JSON in the same
+/// form as bench/results/vllm-qwen4-35b-a3b.json. Metric formulas follow the original
+/// benchmark (llama.blood bench/http_bench.py): one cold request, one uncounted warm-up
+/// round, then counted rounds whose figures are medians over rounds. Tokens come from
+/// the server's usage field, never from stream chunks. Concurrency is one event loop
+/// (std.sys.Poll), the same shape as the server itself. No file in src/ is touched.
+///
+/// Build and run:
+///   blood build bench/load.blood -o /tmp/bs-load
+///   /tmp/bs-load --port 18321 --users 1 --rounds 5 --max-tokens 128 --model Qwen4-35B-A3B --out /tmp/r.json
+namespace bench.load
+
+// ---------------------------------------------------------------------------
+// Prompts: the shared system prompt from llama.blood tests/prompts/shared_3072.txt
+// (MIT), exactly as the baseline used it, plus the original per-agent questions.
+// ---------------------------------------------------------------------------
+
+const SYSTEM_PROMPT: str = "You are one of eight coding agents working together on blood.cpp, an LLM inference engine written in the Blood language with Metal compute shaders for Apple M4. All eight agents share this context. Each agent receives its own task after the shared context. Read the code carefully, answer precisely, and refer to real function names.\n\n## Project plan (excerpt from docs/PLAN.md)\n\n### M5: Eight agents\n\n| Ticket | Files | Work |\n|---|---|---|\n| M5-T | `tests/check_agents.py`, `tests/prompts/shared_3072.txt`, `tests/prompts/suffixes.json`, `tests/expected/agents_3b.json` | The shared text is exactly 3,072 tokens with BOS. The 8 suffixes have 8 to 32 tokens, each a different length. Then frozen |\n| M5-1 | `src/scheduler.blood`, `src/scheduler_tests.blood`, `src/main.blood` | `blood_cpp agents MODEL --prefix FILE --suffixes FILE -n N [--json]` |\n\n- Prefill the shared text once. At step `s`, agent `a` receives `suffix[a][s]` while it has suffix tokens left, and its own last output after that.\n- Tokenize the shared text and each suffix separately. Add BOS only to the shared text.\n- Stop an agent on token 128001, 128008, or 128009, or at `-n`. A finished row keeps its slot with a frozen `tail_len`, and its output is ignored. With fewer than 8 agents, idle rows copy row 0.\n- `T` is the longest suffix plus `-n`, rounded up to a multiple of 64.\n- Verify: `bash tests/verify.sh m5`. Each agent's 64 tokens must match `llama-server` running that agent alone on shared plus suffix IDs, under the tie rule, with at most 1 of 8 using the tie path.\n- Verify: 8 agents with the same suffix produce 8 identical streams, and swapping two suffixes swaps exactly those two streams.\n- Speed: target 36 ms per step or less. Above 41.8 ms there is no win over llama.cpp's switch, so write BLOCKED with a per-kernel time table.\n\n\n## File: src/metal.blood\n\n```\n/// Typed wrapper over `metal_bridge.m`. The only file that names a `bc_*` symbol.\nnamespace bcpp\n\npub shareable extern service GpuSys {\n    priv fn bc_last_error(mut buf: [u8]) -> u64 = \"bc_last_error\";\n    priv fn bc_device_open(mut out_dev: u64, mut out_queue: u64) -> i32 = \"bc_device_open\";\n    priv fn bc_device_info(dev: u64, what: u32) -> u64 = \"bc_device_info\";\n    priv fn bc_map_file(dev: u64, path: [u8], mut out_buf: u64, mut out_file_len: u64) -> i32 = \"bc_map_file\";\n    priv fn bc_buffer_new(dev: u64, len: u64, mut out_buf: u64) -> i32 = \"bc_buffer_new\";\n    priv fn bc_buffer_write(buf: u64, off: u64, src: [u8]) -> i32 = \"bc_buffer_write\";\n    priv fn bc_buffer_read(buf: u64, off: u64, mut dst: [u8]) -> i32 = \"bc_buffer_read\";\n    priv fn bc_library_new(dev: u64, mut out_lib: u64) -> i32 = \"bc_library_new\";\n    priv fn bc_pipeline_new(dev: u64, lib: u64, name: [u8], consts: [u32], mut out_pipe: u64) -> i32 = \"bc_pipeline_new\";\n    priv fn bc_pipeline_info(pipe: u64, what: u32) -> u64 = \"bc_pipeline_info\";\n    priv fn bc_residency_new(dev: u64, queue: u64, bufs: [u64], mut out_set: u64) -> i32 = \"bc_residency_new\";\n    priv fn bc_cb_begin(queue: u64, mut out_cb: u64, mut out_enc: u64) -> i32 = \"bc_cb_begin\";\n    priv fn bc_enc_pipeline(enc: u64, pipe: u64) -> i32 = \"bc_enc_pipeline\";\n    priv fn bc_enc_buffer(enc: u64, index: u32, buf: u64, off: u64) -> i32 = \"bc_enc_buffer\";\n    priv fn bc_enc_u32s(enc: u64, index: u32, src: [u32]) -> i32 = \"bc_enc_u32s\";\n    priv fn bc_enc_threadgroup_mem(enc: u64, index: u32, bytes: u64) -> i32 = \"bc_enc_threadgroup_mem\";\n    priv fn bc_enc_dispatch(enc: u64, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) -> i32 = \"bc_enc_dispatch\";\n    priv fn bc_enc_barrier(enc: u64) -> i32 = \"bc_enc_barrier\";\n    priv fn bc_cb_commit(cb: u64, enc: u64) -> i32 = \"bc_cb_commit\";\n    priv fn bc_cb_wait(cb: u64, mut out_t0: u64, mut out_t1: u64) -> i32 = \"bc_cb_wait\";\n    priv fn bc_release(handle: u64) = \"bc_release\";\n}\n\npub struct GpuError { pub message: str }\n\n@derive(Copy)\npub struct Buf { priv raw: u64 }\n\n@derive(Copy)\npub struct Pipe { priv raw: u64 }\n\n@derive(Copy)\npub struct Gpu {\n    priv dev: u64\n    priv queue: u64\n    priv lib: u64\n}\n\n@derive(Copy)\npub struct Enc {\n    priv cb: u64\n    priv enc: u64\n}\n\n@derive(Copy)\npub struct GpuSpan {\n    pub start_ns: u64\n    pub end_ns: u64\n}\n\npriv fn check(rc: i32) needs { GpuSys } fails { GpuError } {\n    if rc != 0 {\n        let raw: [u8; 2048] = [0; 2048]\n        let n = GpuSys.bc_last_error(mut raw)\n        let text = std.text.from_utf8_slice(raw[0..n]) catch { std.Malformed { .. } => \"unreadable Metal error\" }\n        fail GpuError { message: text }\n    }\n}\n\npub fn Gpu.open() -> Gpu needs { GpuSys } fails { GpuError } {\n    let dev: u64 = 0\n    let queue: u64 = 0\n    check(GpuSys.bc_device_open(mut dev, mut queue))?\n    let lib: u64 = 0\n    check(GpuSys.bc_library_new(dev, mut lib))?\n    Gpu { dev: dev, queue: queue, lib: lib }\n}\n\npub fn Gpu.info(g: Gpu, what: u32) -> u64 needs { GpuSys } { GpuSys.bc_device_info(g.dev, what) }\n\npub fn Gpu.map_file(g: Gpu, path: str, mut file_len: u64) -> Buf needs { GpuSys } fails { GpuError } {\n    let raw: u64 = 0\n    check(GpuSys.bc_map_file(g.dev, path, mut raw, mut file_len))?\n    Buf { raw: raw }\n}\n\npub fn Gpu.buffer(g: Gpu, len: u64) -> Buf needs { GpuSys } fails { GpuError } {\n    let raw: u64 = 0\n    check(GpuSys.bc_buffer_new(g.dev, len, mut raw))?\n    Buf { raw: raw }\n}\n\npub fn Gpu.pipeline(g: Gpu, name: str, consts: [u32]) -> Pipe needs { GpuSys } fails { GpuError } {\n    let raw: u64 = 0\n    check(GpuSys.bc_pipeline_new(g.dev, g.lib, name, consts, mut raw))?\n    Pipe { raw: raw }\n}\n\npub fn Gpu.resident(g: Gpu, bufs: [Buf]) needs { GpuSys } fails { GpuError } {\n    let raws: Vec<u64> = [b.raw for b in bufs]\n    let set: u64 = 0\n    check(GpuSys.bc_residency_new(g.dev, g.queue, raws, mut set))?\n}\n\npub fn Gpu.begin(g: Gpu) -> Enc needs { GpuSys } fails { GpuError } {\n    let cb: u64 = 0\n    let enc: u64 = 0\n    check(GpuSys.bc_cb_begin(g.queue, mut cb, mut enc))?\n    Enc { cb: cb, enc: enc }\n}\n\npub fn Buf.write(b: Buf, off: u64, src: [u8]) needs { GpuSys } fails { GpuError } {\n    check(GpuSys.bc_buffer_write(b.raw, off, src))?\n}\n\npub fn Buf.read(b: Buf, off: u64, mut dst: [u8]) needs { GpuSys } fails { GpuError } {\n    check(GpuSys.bc_buffer_read(b.raw, off, mut dst))?\n}\n\npub fn Enc.pipe(e: Enc, p: Pipe) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_enc_pipeline(e.enc, p.raw))? }\n\npub fn Enc.buf(e: Enc, index: u32, b: Buf, off: u64) needs { GpuSys } fails { GpuError } {\n    check(GpuSys.bc_enc_buffer(e.enc, index, b.raw, off))?\n}\n\npub fn Enc.params(e: Enc, index: u32, words: [u32]) needs { GpuSys } fails { GpuError } {\n    check(GpuSys.bc_enc_u32s(e.enc, index, words))?\n}\n\npub fn Enc.dispatch(e: Enc, groups: [u32; 3], threads: [u32; 3]) needs { GpuSys } fails { GpuError } {\n    check(GpuSys.bc_enc_dispatch(e.enc, groups[0], groups[1], groups[2], threads[0], threads[1], threads[2]))?\n}\n\npub fn Enc.barrier(e: Enc) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_enc_barrier(e.enc))? }\n\npub fn Enc.submit(e: Enc) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_cb_commit(e.cb, e.enc))? }\n\npub fn Enc.wait(e: Enc) -> GpuSpan needs { GpuSys } fails { GpuError } {\n    let t0: u64 = 0\n    let t1: u64 = 0\n    check(GpuSys.bc_cb_wait(e.cb, mut t0, mut t1))?\n    GpuSpan { start_ns: t0, end_ns: t1 }\n}\n```\n\n## File: src/graph.blood\n\n```\n/// The model graph: prefill into the shared KV cache, and the decode step for `n_rows` rows.\n/// Every buffer is made once in `Graph.open`; prefill and decode only write small inputs.\nnamespace bcpp\n\n/// Prompt tokens per prefill command buffer, the most `mul_mm_pre` takes.\npub const PREFILL_CHUNK: u32 = 512\n\n/// Engine state for one model. `max_prefix` is the shared KV capacity P, `max_tail` the\n/// private tail capacity T, `max_agents` the agent count A (PLAN.md 4.3).\npub struct Graph {\n    pub config: Config\n    pub max_prefix: u32\n    pub max_tail: u32\n    pub max_agents: u32\n    /// Tokens now in the shared KV cache.\n    pub prefix_len: u32\n    /// GPU time of the last command buffer, in nanoseconds.\n    pub last_gpu_ns: u64\n    priv g: Gpu\n    priv w: Buf\n    priv layers: Vec<Layer>\n    priv token_embd: TensorRef\n    priv output_norm: TensorRef\n    priv output: TensorRef\n    /// Rows of the decode kernels: 1, or 8 when `max_agents > 1`.\n    priv rows: u32\n    /// Capacities as allocated: at least 1.\n    priv cap_p: u32\n    priv cap_t: u32\n    priv shape: Shape\n    priv ops: OpsPipes\n    priv attn: AttnPipes\n    priv tail: AttnTailPipes\n    priv mm: MatmulPipes\n    priv mm_pre: MatmulPrePipes\n    priv inv_freq: Buf\n    priv shared_k: Buf\n    priv shared_v: Buf\n    priv tail_k: Buf\n    priv tail_v: Buf\n    priv x: Buf\n    priv xn: Buf\n    priv q: Buf\n    priv qr: Buf\n    priv k: Buf\n    priv v: Buf\n    priv att: Buf\n    priv o: Buf\n    priv gate: Buf\n    priv up: Buf\n    priv act: Buf\n    priv logits: Buf\n    priv part_o: Buf\n    priv part_ms: Buf\n    priv tokens: Buf\n    priv pos: Buf\n    priv row_base: Buf\n    priv tail_len: Buf\n    priv argmax: Buf\n    /// Reused host bytes for the small input buffers.\n    priv io: Vec<u8>\n}\n\n/// What `Graph.debug_forward` returns for `tokens` of length `n`.\npub struct DebugOut {\n    /// f32 [n, n_embd]: the hidden state after layer 0's second residual add, one row per token.\n    pub layer0: Vec<f32>\n    /// f32 [n_vocab]: logits for the last token.\n    pub logits: Vec<f32>\n}\n\n/// End-of-generation tokens of Llama 3.\npub fn is_eog(t: u32) -> bool { t == 128001 || t == 128008 || t == 128009 }\n\n```\n\nEnd of the shared context.\n"
+
+/// One agent's story topic; a plain chain keeps the strings owned.
+fn topic(agent: u64) -> str {
+    let t = agent % 16
+    if t == 0 { return "the sea" }
+    if t == 1 { return "a fox" }
+    if t == 2 { return "a king" }
+    if t == 3 { return "the moon" }
+    if t == 4 { return "a train" }
+    if t == 5 { return "a bear" }
+    if t == 6 { return "an old map" }
+    if t == 7 { return "winter" }
+    if t == 8 { return "a clock" }
+    if t == 9 { return "a bridge" }
+    if t == 10 { return "the desert" }
+    if t == 11 { return "a violin" }
+    if t == 12 { return "a lighthouse" }
+    if t == 13 { return "a garden" }
+    if t == 14 { return "a comet" }
+    "a library"
+}
+
+/// One agent's question for a round; only the round number changes between rounds, so
+/// the shared system prompt is the only thing that stays warm.
+fn question(agent: u64, rnd: u64) -> str {
+    "You are agent ${agent} in round ${rnd}. Do not summarize the text above. Write a very long story about ${topic(agent)}, with at least ten paragraphs. Describe the place first, then the people, then what goes wrong, and only then how it ends. Use plain words, keep each paragraph short, and do not add a title."
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.time.wall_ns().to_u64()
+}
+
+fn fmt_int(v: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+/// Two decimals, no trailing-zero padding games: 12.5 -> "12.50".
+fn fmt_num(v: f64) -> str {
+    let a = if v < 0.0 { -v } else { v }
+    let i = a.to_u64()
+    let f = ((a - i.to_f64()) * 100.0 + 0.5).to_u64()
+    let f = if f >= 100 { 99 } else { f }
+    let s: str = if v < 0.0 { "-" } else { "" }
+    std.text.push_u64(mut s, i)
+    s.push(".")
+    std.text.push_u64(mut s, f / 10)
+    std.text.push_u64(mut s, f % 10)
+    s
+}
+
+fn sort_f64(mut v: Vec<f64>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let key = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > key {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = key
+        i += 1
+    }
+}
+
+fn median_f(sorted: Vec<f64>) -> f64 {
+    let n = sorted.len()
+    if n == 0 {
+        return 0.0
+    }
+    if n % 2 == 1 {
+        return sorted[n / 2]
+    }
+    (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+}
+
+fn say(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+        ()
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON output, hand-built with std.bytes in the baseline's shape
+// ---------------------------------------------------------------------------
+
+struct RoundFig {
+    tok_s: f64,
+    decode_tok_s: f64,
+    ttft_ms: f64,
+    ttft_max_ms: f64,
+    tokens: u64,
+    prompt_tokens: u64,
+}
+
+fn json_escape(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c < 32 {
+            out.push_str("\\u00")
+            out.push_byte(48 + (c / 16))
+            out.push_byte(48 + (c % 16))
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+}
+
+fn json_round(r: RoundFig) -> str {
+    "{\n      \"tok_s\": ${fmt_num(r.tok_s)},\n      \"decode_tok_s\": ${fmt_num(r.decode_tok_s)},\n      \"ttft_ms\": ${fmt_num(r.ttft_ms)},\n      \"ttft_max_ms\": ${fmt_num(r.ttft_max_ms)},\n      \"tokens\": ${fmt_int(r.tokens)},\n      \"prompt_tokens\": ${fmt_int(r.prompt_tokens)}\n    }"
+}
+
+fn json_agent(users: u64, tok_s: f64, decode: f64, ttft: f64, ttft_max: f64, lo: f64, hi: f64, rounds: Vec<RoundFig>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("  \"${users}\"")
+    out.push_str(": {\n    \"tok_s\": ")
+    out.push_str(fmt_num(tok_s))
+    out.push_str(",\n    \"decode_tok_s\": ")
+    out.push_str(fmt_num(decode))
+    out.push_str(",\n    \"ttft_ms\": ")
+    out.push_str(fmt_num(ttft))
+    out.push_str(",\n    \"ttft_max_ms\": ")
+    out.push_str(fmt_num(ttft_max))
+    out.push_str(",\n    \"tok_s_range\": [")
+    out.push_str(fmt_num(lo))
+    out.push_str(", ")
+    out.push_str(fmt_num(hi))
+    out.push_str("],\n    \"rounds\": [\n    ")
+    let n = rounds.len()
+    let i: u64 = 0
+    while i < n {
+        out.push_str(json_round(rounds[i]))
+        if i + 1 < n {
+            out.push_str(",\n    ")
+        }
+        i += 1
+    }
+    out.push_str("\n    ]\n  }")
+    out
+}
+
+fn json_result(cmd: str, users: u64, fig_bytes: std.bytes.Bytes, cold_ms: f64, failed: u64, prompt_tokens: u64, sample: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16384)
+    out.push_str("{\n  \"cmd\": \"")
+    json_escape(mut out, cmd)
+    out.push_str("\",\n  \"cold_ttft_ms\": ")
+    out.push_str(fmt_num(cold_ms))
+    out.push_str(",\n  \"failed\": ")
+    out.push_str(fmt_int(failed))
+    out.push_str(",\n  \"prompt_tokens\": ")
+    out.push_str(fmt_int(prompt_tokens))
+    out.push_str(",\n  \"agents\": {\n")
+    out.push_bytes(fig_bytes.view_of())
+    out.push_str("\n  },\n  \"sample\": \"")
+    json_escape(mut out, sample)
+    out.push_str("\"\n}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The HTTP/SSE client: one non-blocking socket per user, one Poller for all
+// ---------------------------------------------------------------------------
+
+const ST_SEND: u8 = 0
+const ST_READ: u8 = 1
+
+struct Conn {
+    state: u8,
+    outbox: std.bytes.Bytes,
+    inbox: std.bytes.Bytes,
+    text: std.bytes.Bytes,
+    sent_ns: u64,
+    first_ns: u64,
+    last_ns: u64,
+    tokens: u64,
+    prompt_tokens: u64,
+    failed: bool,
+    done: bool,
+}
+
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 8192)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: fd.to_u64() + 1 }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+/// Escapes `s` for a JSON string value and writes `"key":"value"` into out.
+fn json_field(mut out: std.bytes.Bytes, key: str, s: str) {
+    out.push_str(",\"${key}\":\"")
+    json_escape(mut out, s)
+    out.push_byte(34)
+}
+
+fn request_body(user_msg: str, max_tokens: u64, model: str) -> str {
+    let body = std.bytes.Bytes.with_capacity(SYSTEM_PROMPT.len() + user_msg.len() + 512)
+    body.push_str("{\"model\":\"")
+    json_escape(mut body, model)
+    body.push_str("\",\"messages\":[{\"role\":\"system\",\"content\":\"")
+    json_escape(mut body, SYSTEM_PROMPT)
+    body.push_str("\"},{\"role\":\"user\",\"content\":\"")
+    json_escape(mut body, user_msg)
+    body.push_str("\"}],\"max_tokens\":")
+    body.push_str(fmt_int(max_tokens))
+    body.push_str(",\"temperature\":0,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"chat_template_kwargs\":{\"date_string\":\"26 Jul 2024\",\"enable_thinking\":false}}")
+    body.into_str_lossy()
+}
+
+/// Folds one SSE data payload into the connection.
+fn parse_chunk(mut c: Conn, payload: str, now: u64) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let usage = cur.opt_field("usage")?
+    match usage {
+        .Some(u) => {
+            c.tokens = u.field("completion_tokens")?.as_u64()?
+            c.prompt_tokens = u.field("prompt_tokens")?.as_u64()?
+        },
+        .None => {},
+    }
+    let choices = cur.opt_field("choices")?
+    let .Some(chs) = choices else { return }
+    let .Some(ch) = chs.next_elem()? else { return }
+    let delta = ch.field("delta")?
+    let content = delta.opt_field("content")?
+    let .Some(ct) = content else { return }
+    if ct.kind()? == .Str {
+        let s = ct.as_str()?
+        if !s.is_empty() {
+            if c.first_ns == 0 {
+                c.first_ns = now
+            }
+            c.last_ns = now
+            c.text.push_str(s)
+        }
+    }
+}
+
+/// Processes every whole line in the inbox; returns after consuming them.
+fn fold(mut c: Conn, now: u64) {
+    let n = c.inbox.len()
+    let rest = loop (at: u64 = 0) {
+        let nl = std.bytes.find_byte(c.inbox, at, n, '\n')
+        if nl == n {
+            break at
+        }
+        let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+        let line = try {
+            std.bytes.to_str(c.inbox.view_span(span))?
+        } catch {
+            std.Malformed { at: _ } => "",
+        }
+        if line.starts_with("data: ") {
+            let payload = line[6..line.len()]
+            if payload == "[DONE]" {
+                c.done = true
+            } else if payload.starts_with("{") {
+                let _ = try {
+                    parse_chunk(mut c, payload, now)?
+                    ()
+                } catch {
+                    std.json.Bad => (),
+                }
+            }
+        }
+        continue(nl + 1)
+    }
+    c.inbox.consume(rest)
+}
+
+/// Adds one finished stream's figures to the round.
+fn tally(c: Conn, mut data: RoundData) {
+    if c.tokens > 0 && c.first_ns > 0 && c.sent_ns > 0 {
+        data.total += c.tokens
+        if c.sent_ns < data.first_start {
+            data.first_start = c.sent_ns
+        }
+        if c.last_ns > data.last_end {
+            data.last_end = c.last_ns
+        }
+        if c.prompt_tokens > data.prompt_tokens {
+            data.prompt_tokens = c.prompt_tokens
+        }
+        data.ttfts.push((c.first_ns - c.sent_ns).to_f64() / 1000000.0)
+        if c.last_ns > c.first_ns && c.tokens > 1 {
+            data.decodes.push((c.tokens - 1).to_f64() * 1000000000.0 / (c.last_ns - c.first_ns).to_f64())
+        }
+        if data.sample.is_empty() {
+            data.sample = std.text.from_utf8_lossy(c.text.view_of())
+        }
+    } else {
+        data.failed += 1
+    }
+}
+
+struct RoundData {
+    total: u64,
+    first_start: u64,
+    last_end: u64,
+    prompt_tokens: u64,
+    ttfts: Vec<f64>,
+    decodes: Vec<f64>,
+    failed: u64,
+    sample: str,
+}
+
+/// Runs one round: `prompts.len()` concurrent streams, each a full chat request.
+/// Returns the round's raw figures.
+fn run_round(host_bits: u32, port: u16, prompts: Vec<str>, max_tokens: u64, model: str, limit_ns: u64) -> RoundData
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let data = RoundData {
+        total: 0,
+        first_start: std.u64.MAX,
+        last_end: 0,
+        prompt_tokens: 0,
+        ttfts: Vec.new(),
+        decodes: Vec.new(),
+        failed: 0,
+        sample: "",
+    }
+    let conns: Map<i32, Conn> = Map.new()
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            data.failed = prompts.len()
+            return data
+        }
+    }
+    let poll = poll
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
+    let a: u64 = 0
+    while a < prompts.len() {
+        let body = request_body(prompts[a], max_tokens, model)
+        let outbox = std.bytes.Bytes.with_capacity(body.len() + 256)
+        outbox.push_str("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
+        outbox.push_str(body)
+        let sock = try {
+            std.sys.Net.connect(addr, .None)?
+        } catch {
+            err => {
+                say("connect failed: $err\n")
+                data.failed += 1
+                a += 1
+                continue
+            }
+        }
+        let blocked = try {
+            std.sys.Net.set_nonblocking(sock, true)?
+            ()
+        } catch {
+            err => {
+                say("nonblocking failed: $err\n")
+                close_fd(std.os.into_raw(move sock))
+                data.failed += 1
+                a += 1
+                continue
+            }
+        }
+        let fd = std.os.into_raw(move sock)
+        let c = Conn {
+            state: ST_SEND,
+            outbox: outbox,
+            inbox: std.bytes.Bytes.with_capacity(4096),
+            text: std.bytes.Bytes.with_capacity(1024),
+            sent_ns: 0,
+            first_ns: 0,
+            last_ns: 0,
+            tokens: 0,
+            prompt_tokens: 0,
+            failed: false,
+            done: false,
+        }
+        if !watch(mut poll, fd, std.sys.Interest.of(.Writable)) {
+            say("watch failed for fd ${fd}\n")
+        }
+        conns.insert(fd, move c)
+        a += 1
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let live = conns.len()
+    while live > 0 && now_ns() < limit_ns {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            let now = now_ns()
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                let fd = (ev.token.raw - 1).to_i32()
+                if ev.hangup || ev.error {
+                    let .Some(c) = conns.remove(fd) else {
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
+                        close_fd(fd)
+                        data.failed += 1
+                        live -= 1
+                        continue
+                    }
+                    // The peer closed; read whatever is still buffered before judging it.
+                    let draining = true
+                    while draining {
+                        match read_some(fd, mut c.inbox) {
+                            .Moved(_) => fold(mut c, now),
+                            _ => { draining = false },
+                        }
+                    }
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    close_fd(fd)
+                    live -= 1
+                    tally(c, mut data)
+                    continue
+                }
+                let .Some(c) = conns.remove(fd) else {
+                    continue
+                }
+                if c.state == ST_SEND {
+                    if c.sent_ns == 0 {
+                        c.sent_ns = now
+                    }
+                    let sent: Step = loop (at: u64 = 0) {
+                        if at == c.outbox.len() {
+                            break .Moved(at)
+                        }
+                        match write_some(fd, c.outbox, at) {
+                            .Moved(n) => continue(at + n),
+                            .Blocked => break .Moved(at),
+                            _ => break .Failed,
+                        }
+                    }
+                    match sent {
+                        .Moved(n) => {
+                            c.outbox.consume(n)
+                            if c.outbox.len() > 0 {
+                                let _ = watch(mut poll, fd, std.sys.Interest.of(.Writable))
+                            } else {
+                                c.state = ST_READ
+                                let _ = watch(mut poll, fd, std.sys.Interest.of(.Readable))
+                            }
+                            conns.insert(fd, move c)
+                        },
+                        _ => {
+                            say("write failed fd ${fd}\n")
+                            std.sys.Poll.deregister(mut poll, fd) ?? ()
+                            close_fd(fd)
+                            data.failed += 1
+                            live -= 1
+                        },
+                    }
+                    continue
+                }
+                // ST_READ
+                match read_some(fd, mut c.inbox) {
+                    .Moved(n) => {
+                        fold(mut c, now)
+                        if c.failed {
+                            std.sys.Poll.deregister(mut poll, fd) ?? ()
+                            close_fd(fd)
+                            data.failed += 1
+                            live -= 1
+                            continue
+                        }
+                        conns.insert(fd, move c)
+                    },
+                    .Ended => {
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
+                        close_fd(fd)
+                        live -= 1
+                        tally(c, mut data)
+                    },
+                    _ => {
+                        say("read failed fd ${fd}\n")
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
+                        close_fd(fd)
+                        data.failed += 1
+                        live -= 1
+                    },
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if failed is .Some(err) {
+            say("poll failed: $err\n")
+            break
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    for fd in conns.keys_view() {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+    data
+}
+
+fn round_fig(mut d: RoundData) -> RoundFig {
+    let span = if d.last_end > d.first_start { (d.last_end - d.first_start).to_f64() } else { 1.0 }
+    let dsum = 0.0
+    for x in d.decodes {
+        dsum += x
+    }
+    sort_f64(mut d.ttfts)
+    RoundFig {
+        tok_s: d.total.to_f64() * 1000000000.0 / span,
+        decode_tok_s: dsum,
+        ttft_ms: median_f(d.ttfts),
+        ttft_max_ms: if d.ttfts.len() > 0 { d.ttfts[d.ttfts.len() - 1] } else { 0.0 },
+        tokens: d.total,
+        prompt_tokens: d.prompt_tokens,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let host_bits: u32 = 0x7f000001
+        let port: u16 = 18321
+        let users: u64 = 1
+        let rounds: u64 = 5
+        let max_tokens: u64 = 128
+        let model: str = "Qwen4-35B-A3B"
+        let out_path: str = "/tmp/bs-load-result.json"
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--port" && i + 1 < args.len() {
+                let p = std.num.parse_u64(args[i + 1]) catch { _ => 0 }
+                if p >= 1 && p <= 65535 {
+                    port = p.to_u16()
+                }
+                i += 2
+                continue
+            }
+            if a == "--users" && i + 1 < args.len() {
+                let u = std.num.parse_u64(args[i + 1]) catch { _ => 0 }
+                if u >= 1 && u <= 64 {
+                    users = u
+                }
+                i += 2
+                continue
+            }
+            if a == "--rounds" && i + 1 < args.len() {
+                let r = std.num.parse_u64(args[i + 1]) catch { _ => 0 }
+                if r >= 1 && r <= 50 {
+                    rounds = r
+                }
+                i += 2
+                continue
+            }
+            if a == "--max-tokens" && i + 1 < args.len() {
+                let m = std.num.parse_u64(args[i + 1]) catch { _ => 0 }
+                if m >= 1 && m <= 4096 {
+                    max_tokens = m
+                }
+                i += 2
+                continue
+            }
+            if a == "--model" && i + 1 < args.len() {
+                model = args[i + 1]
+                i += 2
+                continue
+            }
+            if a == "--out" && i + 1 < args.len() {
+                out_path = args[i + 1]
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        let cmd = "/tmp/bs-load --port ${port} --users ${users} --rounds ${rounds} --max-tokens ${max_tokens} --model ${model}"
+        let limit = 120000000000u64 // 120 s per round
+
+        // 1. Cold request: one stream, "Say hello.", 8 tokens.
+        let cold_q: Vec<str> = Vec.new()
+        cold_q.push("Say hello.")
+        let cold = run_round(host_bits, port, cold_q, 8, model, now_ns() + limit)
+        let cold_ms = if cold.ttfts.len() > 0 { cold.ttfts[0] } else { 0.0 }
+        let cs = fmt_num(cold_ms)
+        say("cold ttft: ${cs} ms\n")
+
+        // 2. Warm-up round, not counted: every agent, 16 tokens.
+        let warm: Vec<str> = Vec.new()
+        let w: u64 = 0
+        while w < users {
+            warm.push(question(w, 0))
+            w += 1
+        }
+        let _ = run_round(host_bits, port, warm, 16, model, now_ns() + limit)
+
+        // 3. Counted rounds.
+        let figs: Vec<RoundFig> = Vec.new()
+        let failed: u64 = 0
+        let prompt_tokens: u64 = 0
+        let sample: str = ""
+        let r: u64 = 0
+        while r < rounds {
+            let asks: Vec<str> = Vec.new()
+            let a: u64 = 0
+            while a < users {
+                asks.push(question(a, r + 1))
+                a += 1
+            }
+            let d = run_round(host_bits, port, asks, max_tokens, model, now_ns() + limit)
+            failed += d.failed
+            if d.prompt_tokens > prompt_tokens {
+                prompt_tokens = d.prompt_tokens
+            }
+            if sample.is_empty() {
+                sample = d.sample.clone()
+            }
+            let f = round_fig(mut d)
+            let t1 = fmt_num(f.tok_s)
+            let t2 = fmt_num(f.decode_tok_s)
+            let t3 = fmt_num(f.ttft_ms)
+            let t4 = fmt_int(f.tokens)
+            say("round ${r}: tok_s=${t1} decode=${t2} ttft=${t3}ms tokens=${t4} failed=${fmt_int(d.failed)}\n")
+            figs.push(f)
+            r += 1
+        }
+
+        // Medians over the counted rounds, as in the baseline.
+        let tok_list: Vec<f64> = Vec.new()
+        let dec_list: Vec<f64> = Vec.new()
+        let ttft_list: Vec<f64> = Vec.new()
+        let tmax_list: Vec<f64> = Vec.new()
+        for f in figs {
+            tok_list.push(f.tok_s)
+            dec_list.push(f.decode_tok_s)
+            ttft_list.push(f.ttft_ms)
+            tmax_list.push(f.ttft_max_ms)
+        }
+        sort_f64(mut tok_list)
+        sort_f64(mut dec_list)
+        sort_f64(mut ttft_list)
+        sort_f64(mut tmax_list)
+        let tok_s = median_f(tok_list)
+        let decode = median_f(dec_list)
+        let ttft = median_f(ttft_list)
+        let ttft_max = median_f(tmax_list)
+        let lo = if tok_list.len() > 0 { tok_list[0] } else { 0.0 }
+        let hi = if tok_list.len() > 0 { tok_list[tok_list.len() - 1] } else { 0.0 }
+
+        let agent_bytes = json_agent(users, tok_s, decode, ttft, ttft_max, lo, hi, figs)
+        let json = json_result(cmd, users, agent_bytes, cold_ms, failed, prompt_tokens, sample)
+        let wrote = try {
+            std.sys.Fs.write(out_path, json.into_vec())?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        if wrote {
+            say("wrote ${out_path}\n")
+        } else {
+            say("write failed: ${out_path}\n")
+        }
+        let s1 = fmt_num(tok_s)
+        let s2 = fmt_num(decode)
+        let s3 = fmt_num(ttft)
+        say("users=${users} tok_s=${s1} decode=${s2} ttft=${s3}ms failed=${failed}\n")
+        0
+    }
+}

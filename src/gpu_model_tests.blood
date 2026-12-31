@@ -34,7 +34,7 @@ test "gpu layers match the CPU path on prompt 0" {
                 }
                 let xat = l.x
                 blood_serve.gpu.Accelerator.write_floats(xat, x0)?
-                let res = run(mut l, files, m, ids, n) catch {
+                let res = run_timed(mut l, files, m, ids, n) catch {
                     blood_serve.gpu.GpuError { why } => { std.os.print("run $phys: $why\n")?; fail blood_serve.gpu.GpuError { why } },
                     blood_serve.st.Err { why } => { std.os.print("run $phys: $why\n")?; fail blood_serve.st.Err { why } },
                     _ => { std.os.print("run $phys: host-side error\n")?; fail blood_serve.gpu.GpuError { why: "host-side" } },
@@ -67,6 +67,62 @@ test "gpu layers match the CPU path on prompt 0" {
                 for (name, ns) in res.parts { std.os.print("  $name $ns\n")? }
             }
             std.os.print("all five layers match the CPU within 1e-3\n")?
+        }
+    }
+}
+
+/// The timing bench: layers 0 and 3, one token and 512 tokens, the median of 5 runs of one
+/// layer each time (a fresh load, so the attention state starts clean). Prints one line per
+/// run and one median line per (layer, tokens), for the report next to the best case.
+test "gpu route timing" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let cuda = blood_serve.cuda.Cuda.open(programs())?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            for phys in [0u64, 3] {
+                for n in [1u64, 512] {
+                    let ids = Vec.filled(n, 0u32)
+                    for i in 0..n { ids[i] = ((31 + i * 131) % 151000).to_u32() }
+                    let x0 = blood_serve.bind.start(files, ids.view_of(), "model.language_model.embed_tokens.weight", 2048, 4)?
+                    let runs = Vec.filled(5, 0u64)
+                    let runs2 = Vec.filled(5, 0u64)
+                    for r in 0..5 {
+                        let l = load(files, m, phys, n)?
+                        let xat = l.x
+                        blood_serve.gpu.Accelerator.write_floats(xat, x0)?
+                        let res = run_timed(mut l, files, m, ids.view_of(), n)?
+                        let xg = Vec.filled(n * 8192, 0.0f32)
+                        read(xat, mut xg)?
+                        free(l)
+                        runs[r] = res.total_ns
+                        std.os.print("TIMING layer=$phys n=$n rep=$r total_ns=${runs[r]}\n")?
+                        for (name, ns) in res.parts { std.os.print("  PART layer=$phys n=$n $name $ns\n")? }
+                    }
+                    for r in 0..5 {
+                        let l = load(files, m, phys, n)?
+                        let xat = l.x
+                        blood_serve.gpu.Accelerator.write_floats(xat, x0)?
+                        let res = run(mut l, files, m, ids.view_of(), n)?
+                        let xg = Vec.filled(n * 8192, 0.0f32)
+                        read(xat, mut xg)?
+                        free(l)
+                        runs2[r] = res.total_ns
+                        std.os.print("TIMING2 layer=$phys n=$n rep=$r total_ns=${runs2[r]}\n")?
+                    }
+                    // The median of the five, a small selection sort.
+                    for i in 0..5 {
+                        for j in 0..5 {
+                            if runs[j] < runs[i] { let t = runs[i]; runs[i] = runs[j]; runs[j] = t }
+                            if runs2[j] < runs2[i] { let t = runs2[i]; runs2[i] = runs2[j]; runs2[j] = t }
+                        }
+                    }
+                    std.os.print("BENCH layer=$phys n=$n timed_ms=${(runs[2].to_f32()) / 1.0e6} run_ms=${(runs2[2].to_f32()) / 1.0e6}\n")?
+                }
+            }
+            std.os.print("timing done\n")?
         }
     }
 }
@@ -144,5 +200,142 @@ test "gpu mixer alone matches cpu mix on layer 0" {
             assert worst < 1.0e-5
             assert wl < 1.0e-5
         }
+    }
+}
+/// Layer 3 stage by stage, the device against the host replay of `q4.block`: every stage's
+/// output read back and compared, so a mismatch localizes to one stage. This is the regression
+/// test for the norm-gain patch in `programs()`: the ptx_attn kernels multiply the RMS-norm
+/// gains raw, the CPU path uses `1+w`, and the raw path only shows up from token 1 on (token 0
+/// has a single key, softmax = 1, and hides it).
+test "debug layer 3 stages against host replay" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        let ids: [u32] = [760, 6511, 314, 9338, 369]
+        let n = ids.len()
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let x0 = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4)?
+        let b = m.blocks[3]
+        // The host replay, stage by stage, as `q4.block` runs it. Each stage keeps its own
+        // buffers and a snapshot of the residual, so no later stage overwrites an earlier one.
+        let st = q4moe.Scratch.new()
+        let xc = x0.clone()
+        let mixedc1 = Vec.filled(n * 2048, 0.0f32)
+        let logc1 = Vec.filled(n * 4, 0.0f32)
+        q4moe.mix_all(b.attn.view(), xc, mut st, mut mixedc1, mut logc1, 4)
+        let outc = Vec.filled(n * 2048, 0.0f32)
+        let i = m.indexed[b.at]
+        let aw = attention.Weights {
+            q: i.q, k: i.k, v: i.v, output: i.output, q_norm: i.q_norm, k_norm: i.k_norm,
+            indexer: .Some(attention.IndexerWeights { q: i.iq, k: i.ik, q_norm: i.iq_norm, k_norm: i.ik_norm, config: m.indexer }),
+        }
+        let ac = attention.Cache.new(m.softmax, 1, 1)?
+        ac.eval(0, 0, aw, mixedc1, mut outc, 4)?
+        q4moe.inject_all(mut xc, outc, logc1, n)
+        let xc1 = xc.clone()
+        let mixedc2 = Vec.filled(n * 2048, 0.0f32)
+        let logc2 = Vec.filled(n * 4, 0.0f32)
+        q4moe.mix_all(b.ffn.view(), xc, mut st, mut mixedc2, mut logc2, 4)
+        let outc2 = Vec.filled(n * 2048, 0.0f32)
+        let experts = q4moe.Moe {
+            router: b.router, gate: b.gate, up: b.up, down: b.down,
+            shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
+        }
+        q4moe.moe_all(experts, m.used, mixedc2, mut st, mut outc2, 4)
+        q4moe.inject_all(mut xc, outc2, logc2, n)
+        // The device, the same stages.
+        let cuda = blood_serve.cuda.Cuda.open(programs())?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let l = load(files, m, 3, 32)?
+            blood_serve.gpu.Accelerator.write_floats(l.x, x0)?
+            mix_only(l, false, n)?
+            let mg = Vec.filled(n * 2048, 0.0f32)
+            let lg = Vec.filled(n * 4, 0.0f32)
+            read(l.mixed, mut mg)?
+            read(l.logits, mut lg)?
+            std.os.print("stage mix1 rel=${rel_of(mg, mixedc1)} logits rel=${rel_of(lg, logc1)}\n")?
+            if l.attn_w is .Some(w) {
+                if l.attn_gcache is .Some(cch) {
+                    if l.attn_scr is .Some(s) {
+                        attn_dev(w, cch, l.attn_rope, 0, l.mixed, l.branch, n, s)?
+                        wait_one(l.x)?
+                    }
+                }
+            }
+            let br = Vec.filled(n * 2048, 0.0f32)
+            read(l.branch, mut br)?
+            std.os.print("stage attn rel=${rel_of(br, outc)}\n")?
+            blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?
+            wait_one(l.x)?
+            let x1 = Vec.filled(n * 8192, 0.0f32)
+            read(l.x, mut x1)?
+            std.os.print("stage inject1 rel=${rel_of(x1, xc1)}\n")?
+            mix_only(l, true, n)?
+            let mg2 = Vec.filled(n * 2048, 0.0f32)
+            let lg2 = Vec.filled(n * 4, 0.0f32)
+            read(l.mixed, mut mg2)?
+            read(l.logits, mut lg2)?
+            std.os.print("stage mix2 rel=${rel_of(mg2, mixedc2)} logits rel=${rel_of(lg2, logc2)}\n")?
+            blood_serve.ptx_moe.launch_all(l.moe, l.mixed, l.branch, l.moe_bufs, n)?
+            wait_one(l.x)?
+            let br2 = Vec.filled(n * 2048, 0.0f32)
+            read(l.branch, mut br2)?
+            std.os.print("stage moe rel=${rel_of(br2, outc2)}\n")?
+            blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?
+            wait_one(l.x)?
+            let xg = Vec.filled(n * 8192, 0.0f32)
+            read(l.x, mut xg)?
+            std.os.print("stage inject2 rel=${rel_of(xg, xc)}\n")?
+            free(l)
+        }
+        std.os.print("stages done\n")?
+    }
+}
+
+/// One relative L2 over two host buffers.
+priv fn rel_of(a: [f32], b: [f32]) -> f32 {
+    let num: f32 = 0.0
+    let den: f32 = 0.0
+    for i in 0..b.len() {
+        let d = a[i] - b[i]
+        num += d * d
+        den += b[i] * b[i]
+    }
+    num.sqrt() / den.sqrt()
+}
+
+
+/// The no-wait `run` against the profiled `run_timed`: the same layer, the same input, one
+/// wait at the end instead of one after every program. The results must be the same numbers.
+test "gpu no-wait run equals timed run on layer 3" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        let ids: [u32] = [760, 6511, 314, 9338, 369]
+        let n = ids.len()
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let x0 = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4)?
+        let cuda = blood_serve.cuda.Cuda.open(programs())?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let outs: Vec<Vec<f32>> = []
+            for timed in [false, true] {
+                let l = load(files, m, 3, 32)?
+                blood_serve.gpu.Accelerator.write_floats(l.x, x0)?
+                if timed {
+                    let _ = run_timed(mut l, files, m, ids, n)?
+                } else {
+                    let _ = run(mut l, files, m, ids, n)?
+                }
+                let out = Vec.filled(n * 8192, 0.0f32)
+                read(l.x, mut out)?
+                outs.push(out)
+                free(l)
+            }
+            std.os.print("run-vs-timed rel=${rel_of(outs[0], outs[1])}\n")?
+            assert rel_of(outs[0], outs[1]) < 1.0e-6
+        }
+        std.os.print("equal done\n")?
     }
 }

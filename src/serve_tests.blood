@@ -1,0 +1,99 @@
+/// Serve tests: the real codec and engine. The recorded answers in tests/reference are known
+/// wrong — their script fed the last prompt token twice, and `qwen4.generate` (d842b35) copies
+/// it until the v0.1 worker fixes both — so these tests pin THIS engine's corrected stepping
+/// (first token from the prefill's last-position logits) against captured goldens instead of
+/// the recorded ids, and print the token ids and their decoded text: the live server check
+/// compares the HTTP stream against exactly that. Run natively (`blood test -k <name>`); each
+/// engine test binds the real checkpoint (original BF16 weights) and runs prefill plus seven
+/// decode passes, so it takes minutes on CPU.
+namespace blood_serve.engine
+
+const TEST_MODEL_DIR: str = "/disk1/models/Qwen4-35B-A3B"
+
+/// Prints `s`, ignoring a failed write (same helper as ptx_moe_tests).
+fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { .. } => {} } }
+
+/// Decodes `ids` with a fresh incremental decoder and prints them plus the text, the way the
+/// server's stream would show them.
+fn report(tag: str, ids: Vec<u32>) needs { std.sys.Fs, std.os.Libc } fails { blood_serve.tokenizer.Error } {
+    let tok = blood_serve.tokenizer.Tokenizer.load_dir(TEST_MODEL_DIR) ?
+    say("$tag ids: ")
+    for i in 0..ids.len() { say("${ids[i]} ") }
+    say("\n")
+    let dec = blood_serve.tokenizer.StreamingDecoder.new()
+    let text = ""
+    for i in 0..ids.len() {
+        text = "${text}${blood_serve.tokenizer.StreamingDecoder.push(mut dec, tok, ids[i], false)}"
+    }
+    say("$tag text: $text\n")
+}
+
+/// Drives the engine to `n` tokens (or the end of the sequence) and returns what came out.
+fn drive(mut sess: Session, n: u64) -> Vec<u32> needs { blood_serve.engine.Engine } fails { EngineError } {
+    let ids: Vec<u32> = Vec.new()
+    loop {
+        match blood_serve.engine.Engine.next(mut sess) ? {
+            blood_serve.engine.GenStep.Token { id } => {
+                ids.push(id)
+                if ids.len() >= n { break }
+            },
+            blood_serve.engine.GenStep.Eos => break,
+            blood_serve.engine.GenStep.Length => break,
+        }
+    }
+    ids
+}
+
+test "codec encodes prompt 0 to the recorded reference ids" {
+    provide { std.sys.Host } {
+        let tok = blood_serve.tokenizer.Tokenizer.load_dir(TEST_MODEL_DIR) ?
+        provide { blood_serve.engine.CpuCodec(tok, std.sync.Mutex.new(blood_serve.tokenizer.StreamingDecoder.new())) } {
+            let ids = blood_serve.engine.Codec.encode("The capital of France is") ?
+            assert ids.len() == 5
+            assert ids[0] == 760
+            assert ids[1] == 6511
+            assert ids[2] == 314
+            assert ids[3] == 9338
+            assert ids[4] == 369
+        }
+    }
+}
+
+test "cpu engine emits the corrected first tokens for prompt 0" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        provide { blood_serve.engine.CpuEngine(std.sync.Mutex.new(Vec.new()), TEST_MODEL_DIR.clone(), 1, 40) } {
+            let sess = blood_serve.engine.Engine.start(blood_serve.engine.GenRequest { prompt_ids: [760u32, 6511u32, 314u32, 9338u32, 369u32].to_vec(), max_tokens: 8, temperature: 0.0 }) ?
+            let ids = drive(mut sess, 8)?
+            report("raw", ids)?
+            // Golden: captured 2026-12-31 from this engine on the original BF16 checkpoint;
+            // first token 11751 is the seqcheck anchor (corrected stepping, no re-feed).
+            let gold: [u32] = [11751u32, 13u32, 561u32, 6511u32, 314u32, 9338u32, 369u32, 524u32]
+            assert ids.len() == gold.len()
+            for i in 0..gold.len() { assert ids[i] == gold[i] }
+        }
+    }
+}
+
+test "chat prompt runs through parse_chat, chat_text and the same engine" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        // The exact body the server receives on /v1/chat/completions.
+        let body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France?\"}],\"max_tokens\":8,\"stream\":true}"
+        let r = blood_serve.openai.parse_chat(body) ?
+        let chat = blood_serve.openai.chat_text(r.messages)
+        assert chat == "What is the capital of France?"
+        provide { blood_serve.engine.CpuEngine(std.sync.Mutex.new(Vec.new()), TEST_MODEL_DIR.clone(), 1, 40) } {
+            let tok = blood_serve.tokenizer.Tokenizer.load_dir(TEST_MODEL_DIR) ?
+            provide { blood_serve.engine.CpuCodec(tok, std.sync.Mutex.new(blood_serve.tokenizer.StreamingDecoder.new())) } {
+                let prompt_ids = blood_serve.engine.Codec.encode(chat) ?
+                report("chat prompt", prompt_ids)?
+                let sess = blood_serve.engine.Engine.start(blood_serve.engine.GenRequest { prompt_ids: prompt_ids, max_tokens: 8, temperature: 0.0 }) ?
+                let ids = drive(mut sess, 8)?
+                report("chat", ids)?
+                // Golden: captured 2026-12-31; chat path emits a leading newline token (271).
+                let gold: [u32] = [271u32, 760u32, 6511u32, 314u32, 9338u32, 369u32, 11751u32, 13u32]
+                assert ids.len() == gold.len()
+                for i in 0..gold.len() { assert ids[i] == gold[i] }
+            }
+        }
+    }
+}
