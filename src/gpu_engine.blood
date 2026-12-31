@@ -63,9 +63,15 @@ pub struct Engine {
     /// to repeat must be in the next pass, for the pass after that overwrites them.
     priv turns: Vec<u32>,
     priv turns_at: u64,
-    /// Changes with every pass; see `ptxgdn.run_seqs_at`.
-    priv odd: bool,
+    /// The rows that passes leave for the next one to repeat, one set more than there are recurrent
+    /// layers. A layer reads the set it wrote in the pass before, and then the next layer can write
+    /// there, so each pass uses the sets one place further; `passes` counts them. Empty without drafts.
+    priv kept: Vec<blood_serve.ptxgdn.Rows>,
+    priv passes: u64,
     pub drafter: Option<Drafter>,
+    /// The tokens to draft for a sequence between two passes, 1 to `DRAFTS`. Each draft is a row
+    /// more in the pass, and the later ones are right less often, so many sequences want fewer.
+    pub drafts: u64,
     /// Per slot, how many positions the draft layer's cache holds, and the tokens it drafted.
     priv draft_lens: Vec<u64>,
     pub guesses: Vec<u32>,
@@ -81,7 +87,7 @@ pub struct Drafter {
     priv steps: Vec<blood_serve.gpustate.Pass>,
 }
 
-/// The tokens drafted for a sequence between two passes.
+/// The most tokens drafted for a sequence between two passes.
 pub const DRAFTS: u64 = blood_serve.ptxdraft.DRAFTS
 /// The parts of the logits a draft is picked from, of `ptx_head.PARTS`.
 priv const DRAFT_PARTS: u64 = 3
@@ -105,9 +111,8 @@ priv fn state_bytes(n_layers: u64, slots: u64, nmax: u64, ctx: u64) -> u64 {
 
 /// One layer's reservations, the same formulas `gpu_model.load` and its sub-uploads use: the
 /// weights, the scratch and the MoE buffers. Weights dominate; the ledger is exact for what
-/// `load` reserves today. With `shared` the scratch is that of the layers before, and with `drafts`
-/// a recurrent layer has two sets of the rows it may have to repeat.
-priv fn layer_bytes(phys: u64, rows: u64, ctx: u64, shared: bool, drafts: bool) -> u64 {
+/// `load` reserves today. With `shared` the scratch is that of the layers before.
+priv fn layer_bytes(phys: u64, rows: u64, ctx: u64, shared: bool) -> u64 {
     let rec = phys % 4 != 3
     let b: u64 = 0
     let nmax = if shared && phys > 0 { 0 } else { rows }
@@ -121,7 +126,7 @@ priv fn layer_bytes(phys: u64, rows: u64, ctx: u64, shared: bool, drafts: bool) 
         b += 8192 * 2048 * 2 + 4096 * 2048 * 2 + 32 * 2048 * 2 * 2 + 4 * 8192 * 4 + 32 * 4 * 2 + 128 * 4 + 2048 * 4096 * 2
         // The GDN scratch: x, qkvz, conv, ba, head, gated, out, seq0.
         b += nmax * (8192 * 4 + 4096 * 4 * 2 + 8192 * 4 + 16)
-        b += (if drafts { rows * 2 } else { nmax }) * (12288 * 4 + 8192 * 4 + 2 * 32 * 4)
+        b += nmax * blood_serve.ptxgdn.ROW_BYTES
     } else {
         // The attention weights: q, k, v, o, the two norms, the fused indexer, its two norms, rope.
         b += 8192 * 2048 * 2 + 512 * 2048 * 2 * 2 + 4096 * 2048 * 2 + 256 * 2 * 2 + 640 * 2048 * 2 + 128 * 2 * 2 + ctx * 64 * 4
@@ -151,19 +156,19 @@ priv fn attn_carry(pool: blood_serve.gpustate.SeqPool, ai: u64) -> blood_serve.g
             pooled: blood_serve.gpustate.attn_pooled_at(pool, ai),
             slots: pool.ctx,
         }),
-        attn_len: 0, drafts: false,
+        attn_len: 0,
     }
 }
 
 /// Loads layer `phys` on the state of `pool`, with the scratch of the layers `before`.
-priv fn load_layer(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, pool: blood_serve.gpustate.SeqPool, nmax: u64, ctx: u64, before: [blood_serve.gpu_model.Layer], drafts: bool) -> blood_serve.gpu_model.Layer
+priv fn load_layer(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, pool: blood_serve.gpustate.SeqPool, nmax: u64, ctx: u64, before: [blood_serve.gpu_model.Layer]) -> blood_serve.gpu_model.Layer
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err, attention.Error } {
     let gi = gdn_index(phys)
     let carry: blood_serve.gpu_model.Carry = if phys % 4 != 3 {
         blood_serve.gpu_model.Carry {
             hist: blood_serve.gpustate.gdn_hist_at(pool, gi),
             mat: blood_serve.gpustate.gdn_mat_at(pool, gi),
-            cache: .None, attn_len: 0, drafts,
+            cache: .None, attn_len: 0,
         }
     } else { attn_carry(pool, phys - gi) }
     blood_serve.gpu_model.load_opt(files, m, phys, nmax, ctx, .Some(carry), before)?
@@ -202,19 +207,23 @@ pub fn open_with(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers:
     let base = head_bytes(nmax) + state_bytes(n_layers, slots, nmax, ctx)
     let peak = base
     for phys in 0..n_layers {
-        let lb = layer_bytes(phys, rows, ctx, keep, drafts)
+        let lb = layer_bytes(phys, rows, ctx, keep)
         if keep { peak += lb } else if lb > peak - base { peak = base + lb }
     }
     let layers: Vec<blood_serve.gpu_model.Layer> = []
     if keep {
         for phys in 0..n_layers {
-            let l = load_layer(files, m, phys, pool, rows, ctx, layers.view_of(), drafts)?
+            let l = load_layer(files, m, phys, pool, rows, ctx, layers.view_of())?
             l.x = hd.x
             layers.push(l)
         }
     }
     let drafter: Option<Drafter> = .None
+    let kept: Vec<blood_serve.ptxgdn.Rows> = []
     if drafts {
+        if layers[0].gdn is .Some(d) { kept.push(blood_serve.ptxgdn.own_rows(d)) }
+        for _ in 0..n_gdn { kept.push(blood_serve.ptxgdn.new_rows(rows)?) }
+        peak += n_gdn * rows * blood_serve.ptxgdn.ROW_BYTES
         let w = blood_serve.q4.bind_mtp(files)?
         let input = blood_serve.ptxdraft.init(w, rows, slots)?
         // Any number that makes it an attention layer.
@@ -223,7 +232,7 @@ pub fn open_with(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers:
         let steps: Vec<blood_serve.gpustate.Pass> = []
         for i in 0..DRAFTS { steps.push(blood_serve.gpustate.pass_new(if i == 0 { rows } else { slots })?) }
         drafter = .Some(Drafter { input, layer: l, hd: blood_serve.ptx_head.second(files, hd, "mtp.hyper_connection_mixer", input.last, DRAFT_PARTS)?, steps })
-        peak += layer_bytes(43, rows, ctx, true, true) + rows * (blood_serve.ptxdraft.ROW_BYTES + 8) + slots * (WIDE * 4 + 36 + blood_serve.gpustate.attn_seq_bytes(ctx))
+        peak += layer_bytes(43, rows, ctx, true) + rows * (blood_serve.ptxdraft.ROW_BYTES + 8) + slots * (WIDE * 4 + 36 + blood_serve.gpustate.attn_seq_bytes(ctx))
     }
     let turns_at = blood_serve.gpu.Accelerator.reserve(slots * 16)?
     blood_serve.gpu.Accelerator.write_numbers(turns_at, Vec.filled(slots * 4, 0u32))?
@@ -231,7 +240,7 @@ pub fn open_with(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers:
     blood_serve.ptxple.scattered(files, m.ple.table)?
     Engine {
         hd, n_layers, pool, pass_buf, lens, ple_states, ple_rings, peak, layers, nmax, ctx,
-        turns: Vec.filled(slots * 4, 0u32), turns_at, odd: false, drafter,
+        turns: Vec.filled(slots * 4, 0u32), turns_at, kept, passes: 0, drafter, drafts: DRAFTS,
         draft_lens: Vec.filled(slots, 0u64), guesses: Vec.filled(slots * DRAFTS, 0u32),
     }
 }
@@ -245,6 +254,8 @@ pub fn close(eng: Engine) needs { blood_serve.gpu.Accelerator } {
         for p in d.steps { blood_serve.gpustate.pass_free(p) }
     }
     blood_serve.gpu.Accelerator.release(eng.turns_at)
+    // The first is the first layer's own.
+    for i in 1..eng.kept.len() { blood_serve.ptxgdn.free_rows(eng.kept[i]) }
     for l in eng.layers { blood_serve.gpu_model.free(l) }
     blood_serve.gpustate.pool_free(eng.pool)
     blood_serve.gpustate.pass_free(eng.pass_buf)
@@ -282,7 +293,13 @@ priv fn run_layer(mut eng: Engine, l: blood_serve.gpu_model.Layer, files: blood_
             blood_serve.ptxple.run_seqs(d, files, m.ple.weights, m.ple.table, mut eng.ple_states, eng.ple_rings, PLE_RING, seqs, toks, l.x)?
         }
     }
-    let _ = blood_serve.gpu_model.run_batch(l, poss, toks.len(), blood_serve.gpustate.seqs_at(eng.pass_buf), blood_serve.gpustate.pos_at(eng.pass_buf), eng.turns_at, eng.odd, eng.pool, wait)?
+    let here = l.clone()
+    let sets = eng.kept.len()
+    if sets > 0 { if l.gdn is .Some(d) {
+        let now = gdn_index(l.phys) + sets - eng.passes % sets
+        here.gdn = .Some(blood_serve.ptxgdn.on_rows(d, eng.kept[now % sets], eng.kept[(now + 1) % sets]))
+    } }
+    let _ = blood_serve.gpu_model.run_batch(here, poss, toks.len(), blood_serve.gpustate.seqs_at(eng.pass_buf), blood_serve.gpustate.pos_at(eng.pass_buf), eng.turns_at, eng.pool, wait)?
 }
 
 /// One pass over many sequences: `seqs[r]` is the slot of token row `r` and `toks[r]` its id,
@@ -325,7 +342,7 @@ priv fn pass_rows(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q
         }
         blood_serve.gpu.Accelerator.write_numbers(eng.turns_at, eng.turns)?
         for s in 0..slots_n { eng.turns[s * 4 + 1] = 0 }
-        eng.odd = !eng.odd
+        eng.passes += 1
     } else if sure.len() > 0 { fail blood_serve.gpu.GpuError { why: "the engine was opened without drafts" } }
     blood_serve.gpustate.pass_write(eng.pass_buf, seqs, poss)?
     blood_serve.ptx_head.start_gpu(eng.hd, toks)?
@@ -334,7 +351,7 @@ priv fn pass_rows(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q
     let kept = eng.layers.len() > 0
     for phys in 0..eng.n_layers {
         let tl = std.time.wall_ns().to_u64()
-        let fresh: Option<blood_serve.gpu_model.Layer> = if kept { .None } else { .Some(load_layer(files, m, phys, eng.pool, eng.nmax, eng.ctx, [], false)?) }
+        let fresh: Option<blood_serve.gpu_model.Layer> = if kept { .None } else { .Some(load_layer(files, m, phys, eng.pool, eng.nmax, eng.ctx, [])?) }
         load_ns = load_ns + (std.time.wall_ns().to_u64() - tl)
         if fresh is .Some(l) {
             l.x = eng.hd.x
@@ -367,7 +384,7 @@ pub fn pass_batch(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q
     (out, load_ns, comp_ns)
 }
 
-/// Drafts `DRAFTS` tokens for each sequence of a pass that just ended, into `eng.guesses`. The rows
+/// Drafts `eng.drafts` tokens for each sequence of a pass that just ended, into `eng.guesses`. The rows
 /// are the tokens the draft layer has not seen yet, up to the one the pass chose: row `r` is token
 /// `toks[r]` of slot `seqs[r]`, and `from[r]` the pass's row before it. The first step runs them all,
 /// and each next step the token drafted last, on the draft layer's own residual. The steps follow each other
@@ -391,30 +408,30 @@ priv fn draft(mut eng: Engine, seqs: [u32], toks: [u32], from: [u32])
     let users = who.len()
     // Everything goes up before the first program starts.
     let places: Vec<Vec<u32>> = [poss]
-    for i in 1..DRAFTS {
+    for i in 1..eng.drafts {
         let next: Vec<u32> = []
         for s in who { next.push((eng.draft_lens[s] + i - 1).to_u32()) }
         places.push(next)
     }
-    for i in 0..DRAFTS { blood_serve.gpustate.pass_write(d.steps[i], if i == 0 { seqs } else { who.view_of() }, places[i].view_of())? }
+    for i in 0..eng.drafts { blood_serve.gpustate.pass_write(d.steps[i], if i == 0 { seqs } else { who.view_of() }, places[i].view_of())? }
     blood_serve.gpu.Accelerator.write_numbers(d.input.toks, toks)?
     blood_serve.gpu.Accelerator.write_numbers(d.input.from, from)?
     blood_serve.gpu.Accelerator.write_numbers(d.input.picks, picks)?
-    for i in 0..DRAFTS {
+    for i in 0..eng.drafts {
         let rows = if i == 0 { n } else { users }
         let step_ids = d.input.ids + i * users * 4
         if i == 0 { blood_serve.ptxdraft.start(d.input, eng.hd.emb, d.input.toks, eng.hd.x, d.input.from, rows)? }
         else { blood_serve.ptxdraft.start(d.input, eng.hd.emb, step_ids - users * 4, d.input.last, d.input.each, rows)? }
-        let _ = blood_serve.gpu_model.run_batch(d.layer, places[i].view_of(), rows, blood_serve.gpustate.seqs_at(d.steps[i]), blood_serve.gpustate.pos_at(d.steps[i]), eng.turns_at, false, eng.pool, false)?
+        let _ = blood_serve.gpu_model.run_batch(d.layer, places[i].view_of(), rows, blood_serve.gpustate.seqs_at(d.steps[i]), blood_serve.gpustate.pos_at(d.steps[i]), eng.turns_at, eng.pool, false)?
         // After the first step the rows are the sequences.
         let hd = d.hd.clone()
         hd.ids = step_ids
         blood_serve.ptxdraft.pick(d.input, if i == 0 { d.input.picks } else { d.input.each }, users)?
         blood_serve.ptx_head.head(hd, users)?
     }
-    let ids = Vec.filled(DRAFTS * users, 0.0f32)
+    let ids = Vec.filled(eng.drafts * users, 0.0f32)
     blood_serve.gpu.Accelerator.read_floats(mut ids, d.input.ids)?
-    for u in 0..users { for i in 0..DRAFTS { eng.guesses[who[u].to_u64() * DRAFTS + i] = ids[i * users + u].to_bits() } }
+    for u in 0..users { for i in 0..eng.drafts { eng.guesses[who[u].to_u64() * DRAFTS + i] = ids[i * users + u].to_bits() } }
 }
 
 /// The first pass of new sequences, each with its whole prompt, on an engine with drafts. Gives the
@@ -444,16 +461,16 @@ pub fn prefill(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.M
 }
 
 /// If a slot has room for a round: its last token, the drafts, and the drafts after those.
-pub fn has_room(eng: Engine, slot: u64) -> bool { eng.lens[slot] + 2 * DRAFTS + 1 <= eng.ctx }
+pub fn has_room(eng: Engine, slot: u64) -> bool { eng.lens[slot] + 2 * eng.drafts + 1 <= eng.ctx }
 
 /// One round of an engine with drafts, after `prefill`: a pass over the last token `last[i]` of each
-/// slot `who[i]` and its drafts, which gives 1 to `DRAFTS + 1` new tokens a sequence, the same that
+/// slot `who[i]` and its drafts, which gives 1 to `eng.drafts + 1` new tokens a sequence, the same that
 /// passes of one token would. Each sequence keeps the drafts that are right and, after them, the
 /// model's own choice; its state goes back to there. Every slot needs `has_room`.
 pub fn round(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, who: [u32], last: [u32]) -> Vec<Vec<u32>>
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
-    let each = DRAFTS + 1
+    let each = eng.drafts + 1
     let seqs: Vec<u32> = []
     let toks: Vec<u32> = []
     let sure = Vec.filled(eng.lens.len(), 0u32)
@@ -477,9 +494,9 @@ pub fn round(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Mod
         let s: u64 = who[i].to_u64()
         let first = i * each
         let right: u64 = 0
-        while right < DRAFTS && toks[first + right + 1] == ids[first + right] { right += 1 }
+        while right < eng.drafts && toks[first + right + 1] == ids[first + right] { right += 1 }
         // The rows after the right drafts did not happen.
-        eng.lens[s] -= DRAFTS - right
+        eng.lens[s] -= eng.drafts - right
         eng.ple_states[s] = blood_serve.ptxple.moved(before[i], toks[first..first + right + 1])
         eng.turns[s * 4] = (first + 1).to_u32()
         eng.turns[s * 4 + 1] = right.to_u32()
@@ -557,17 +574,20 @@ priv fn median(mut v: Vec<u64>) -> u64 { v.sort(); v[v.len() / 2] }
 
 /// Speed with every layer loaded: `users` sequences of five prompt tokens each, then `n_new`
 /// passes that give every user one token. User 0 has the prompt whose tokens are known, so a fast
-/// but wrong engine shows. With `drafts`, `n_new` rounds instead of passes. Prints the first-token time of one user alone and the decode speed.
-pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64, watched: bool, drafts: bool) -> u8
+/// but wrong engine shows. With `drafts` above 0, `n_new` rounds with that many drafts instead of passes.
+/// Prints the first-token time of one user alone and the decode speed.
+pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64, watched: bool, drafts: u64) -> u8
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator } {
     let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
     defer { files.close() }
     let ok: bool = try {
         let m = blood_serve.q4.bind_model(files, 40)?
-        let least = if drafts { users * (DRAFTS + 1) } else { users }
+        if drafts > DRAFTS { fail blood_serve.gpu.GpuError { why: "at most $DRAFTS drafts" } }
+        let least = users * (drafts + 1)
         let nmax: u64 = if least < 64 { 64 } else { least }
         let t0 = std.time.wall_ns().to_u64()
-        let eng = open_with(files, m, 40, users, ctx, nmax, true, drafts)?
+        let eng = open_with(files, m, 40, users, ctx, nmax, true, drafts > 0)?
+        eng.drafts = drafts
         say("loaded 40 layers in ${(std.time.wall_ns().to_u64() - t0) / 1000000} ms, ledger ${eng.peak / 1048576} MiB\n")
         let prompt: [u32] = [760, 6511, 314, 9338, 369]
         // One user alone, five times on a clean slot; the first run warms up.
@@ -592,7 +612,7 @@ pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64, watched: bool, draft
                 }
                 u += 1
             }
-            let ids = if drafts { prefill(mut eng, files, m, rows, toks)? } else { pass_batch(mut eng, files, m, rows.view_of(), toks.view_of())?.0 }
+            let ids = if drafts > 0 { prefill(mut eng, files, m, rows, toks)? } else { pass_batch(mut eng, files, m, rows.view_of(), toks.view_of())?.0 }
             for id in ids { cur.push(id) }
         }
         let who: Vec<u32> = []
@@ -604,7 +624,7 @@ pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64, watched: bool, draft
         for step in 1..n_new {
             let t = std.time.wall_ns().to_u64()
             let ids: Vec<u32> = []
-            if drafts {
+            if drafts > 0 {
                 for new in round(mut eng, files, m, who, cur)? {
                     if ids.len() == 0 { for i in 0..new.len() - 1 { line.push(" ${new[i]}") } }
                     tokens += new.len()
@@ -624,7 +644,7 @@ pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64, watched: bool, draft
         if watched {
             // One more pass, program by program; see `blood_serve.cuda.Watched`.
             blood_serve.gpu.Accelerator.start("report", (1, 1), (1, 1), [])?
-            if drafts { let _ = round(mut eng, files, m, who, cur)? } else { let _ = pass_batch(mut eng, files, m, who.view_of(), cur.view_of())? }
+            if drafts > 0 { let _ = round(mut eng, files, m, who, cur)? } else { let _ = pass_batch(mut eng, files, m, who.view_of(), cur.view_of())? }
             blood_serve.gpu.Accelerator.start("report", (1, 1), (1, 1), [])?
         }
         close(eng)

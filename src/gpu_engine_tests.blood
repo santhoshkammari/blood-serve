@@ -244,7 +244,9 @@ test "gpu drafts: rounds give the tokens of plain passes" {
             }
             let wrong: u64 = 0
             let ties: u64 = 0
-            for forced in [false, true] {
+            // Two sizes of a round: the most drafts, and one.
+            for (forced, drafts) in [(false, DRAFTS), (true, DRAFTS), (true, 1)] {
+                eng.drafts = drafts
                 for u in 0..users { reset_slot(mut eng, u)? }
                 let got: Vec<Vec<u32>> = []
                 for id in prefill(mut eng, files, m, seqs, toks)? { got.push([id]) }
@@ -259,9 +261,9 @@ test "gpu drafts: rounds give the tokens of plain passes" {
                         if have >= steps { continue }
                         busy.push(u.to_u32())
                         last.push(got[u][have - 1])
-                        if forced { for k in 0..DRAFTS {
+                        if forced { for k in 0..drafts {
                             let right = plain[u][have + k]
-                            eng.guesses[u * DRAFTS + k] = if k < (u + rounds) % 4 { right } else { right + 1 }
+                            eng.guesses[u * DRAFTS + k] = if k < (u + rounds) % (drafts + 1) { right } else { right + 1 }
                         } }
                     }
                     if busy.len() == 0 { break }
@@ -279,17 +281,17 @@ test "gpu drafts: rounds give the tokens of plain passes" {
                     // After a tie that falls the other way the texts are not the same any more.
                     for k in 0..steps {
                         if got[u][k] == plain[u][k] { continue }
-                        std.os.print("forced=$forced sequence $u token $k: ${got[u][k]}, plain ${plain[u][k]}, ${leads[u][k]} ahead\n")?
+                        std.os.print("forced=$forced drafts=$drafts sequence $u token $k: ${got[u][k]}, plain ${plain[u][k]}, ${leads[u][k]} ahead\n")?
                         if leads[u][k] < TIE { ties += 1 } else { wrong += 1 }
                         break
                     }
                 }
-                std.os.print("forced=$forced: $given tokens in $turns turns, $rounds rounds\n")?
+                std.os.print("forced=$forced drafts=$drafts: $given tokens in $turns turns, $rounds rounds\n")?
             }
             close(eng)
-            std.os.print("$wrong of ${2 * users} texts differ, and $ties after a tie\n")?
+            std.os.print("$wrong of ${3 * users} texts differ, and $ties after a tie\n")?
             assert wrong == 0
-            assert ties * 4 < 2 * users
+            assert ties * 4 < 3 * users
         }
     }
 }

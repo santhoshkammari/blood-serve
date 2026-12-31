@@ -101,10 +101,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
             let cuda = blood_serve.cuda.Cuda.open(head_prog) catch {
                 blood_serve.gpu.GpuError { why } => { say("gpu: $why\n"); return 1 }
             }
-            let drafts = args.len() > 5 && args[5] == "drafts"
+            let drafts: u64 = if args.len() > 5 { parse_num(args[5]) } else { 0 }
             provide { blood_serve.cuda.Nvidia(cuda) } {
                 if args[0] == "gpubench" {
-                    // gpubench DIR USERS NEW_TOKENS CONTEXT [drafts]
+                    // gpubench DIR USERS NEW_TOKENS CONTEXT [DRAFTS]
                     let users: u64 = if args.len() > 2 { parse_num(args[2]) } else { 1 }
                     blood_serve.gpu_engine.gpubench(dir, users, n_new, if args.len() > 4 { parse_num(args[4]) } else { 256 }, false, drafts)
                 } else if args[0] == "gpuprofile" {

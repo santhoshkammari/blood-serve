@@ -84,10 +84,10 @@ test "gdn layer 0: one pass of 8 sequences equals solo runs, reused slot starts 
             let pool = pool_new(1, 0, 8, 8)?
             let pass = pass_new(TOTAL)?
             pass_write(pass, seqs.view_of(), zeros.view_of())?
-            let dev = blood_serve.ptxgdn.init_with_state(files, 0, TOTAL, gdn_hist_at(pool, 0), gdn_mat_at(pool, 0), .None, false)?
+            let dev = blood_serve.ptxgdn.init_with_state(files, 0, TOTAL, gdn_hist_at(pool, 0), gdn_mat_at(pool, 0), .None)?
             let got = Vec.filled(TOTAL * 2048, 0.0f32)
             blood_serve.gpu.Accelerator.write_floats(dev.xbuf, x.view_of())?
-            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, TOTAL, seqs_at(pass), pool.seq_bytes, dev.seq0, false)?
+            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, TOTAL, seqs_at(pass), pool.seq_bytes, dev.seq0)?
             blood_serve.gpu.Accelerator.read_floats(mut got, dev.out)?
             // Each sequence against its solo run.
             let worst: f32 = 0.0
@@ -115,7 +115,7 @@ test "gdn layer 0: one pass of 8 sequences equals solo runs, reused slot starts 
             pass_write(rpass, rseqs.view_of(), rpos.view_of())?
             blood_serve.gpu.Accelerator.write_floats(dev.xbuf, rx.view_of())?
             let rgot = Vec.filled(5 * 2048, 0.0f32)
-            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, 5, seqs_at(rpass), pool.seq_bytes, dev.seq0, false)?
+            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, 5, seqs_at(rpass), pool.seq_bytes, dev.seq0)?
             blood_serve.gpu.Accelerator.read_floats(mut rgot, dev.out)?
             let (reld, maxd) = relerr(rgot.view_of(), rsolo.view_of())
             dbg("reused slot 3 vs fresh: relrms $reld maxdiff $maxd")

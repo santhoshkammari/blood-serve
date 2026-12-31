@@ -126,8 +126,6 @@ pub struct Carry {
     pub mat: u64,
     pub cache: Option<blood_serve.ptx_attn.Cache>,
     pub attn_len: u64,
-    /// Passes can end in draft rows; see `ptxgdn.take_turn`.
-    pub drafts: bool,
 }
 
 /// The scratch the attention programs share for passes of up to `nmax` tokens, reserved with the
@@ -219,7 +217,7 @@ pub fn load_block(files: blood_serve.st.Files, b: blood_serve.q4.Block, base: st
         if l.attn_scr is .Some(s) { scr_before = .Some(s.clone()) }
     }
     let gdn: Option<blood_serve.ptxgdn.Dev> = if rec {
-        if carry is .Some(c) { .Some(blood_serve.ptxgdn.init_with_state(files, phys, nmax, c.hist, c.mat, gdn_before, c.drafts)?) }
+        if carry is .Some(c) { .Some(blood_serve.ptxgdn.init_with_state(files, phys, nmax, c.hist, c.mat, gdn_before)?) }
         else { .Some(blood_serve.ptxgdn.init(files, phys, nmax)?) }
     } else { .None }
     // The full-attention half: weights, rope table, the cache (fresh, or the caller's from a
@@ -488,16 +486,16 @@ pub fn run(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, t
 /// position order, which a scheduler pass guarantees. Mixers, injection and the experts are
 /// per row and carry no state, so they run over all `n` rows as in `run`. Layer 1's PLE is
 /// NOT run here: the engine runs `ptxple.run_seqs` before this call, since its state is
-/// per sequence. `turns` and `odd` are those of `ptxgdn.run_seqs_at`. `l.attn_len` is left alone; the engine tracks the lengths. With `wait` false the
+/// per sequence. `turns` is that of `ptxgdn.run_seqs_at`. `l.attn_len` is left alone; the engine tracks the lengths. With `wait` false the
 /// programs are only started, so the next layer can be started behind them.
-pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turns: u64, odd: bool, pool: blood_serve.gpustate.SeqPool, wait: bool) -> Run
+pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turns: u64, pool: blood_serve.gpustate.SeqPool, wait: bool) -> Run
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, attention.Error } {
     let parts: Vec<(str, u64)> = []
     let t0 = std.time.wall_ns().to_u64()
     mix_go(l, l.attn_mix, n)?
     if l.gdn is .Some(d) {
-        blood_serve.ptxgdn.run_seqs_at(d, l.mixed, l.branch, n, seqs_at, pool.seq_bytes, turns, odd)?
+        blood_serve.ptxgdn.run_seqs_at(d, l.mixed, l.branch, n, seqs_at, pool.seq_bytes, turns)?
     } else if l.attn_w is .Some(w) {
         if l.attn_gcache is .Some(cch) { if l.attn_scr is .Some(s) {
             let maxlen: u64 = 0

@@ -250,12 +250,40 @@ pub struct Dev {
     /// Zeroes: the sequence numbers a single-sequence pass feeds the kernels, and a `take_turn`
     /// table without drafts for up to `nmax` sequences.
     pub seq0: u64,
-    /// `qkvz`, `conv` and `ba` of the pass before, if the block can repeat its rows; else those
-    /// of this pass.
+    /// `qkvz`, `conv` and `ba` of the pass before, if `on_rows` gave them; else those of this pass.
     pub old_qkvz: u64,
     pub old_conv: u64,
     pub old_ba: u64,
     priv allocs: Vec<u64>,
+}
+
+/// The rows a pass leaves for `take_turn`: the addresses of `qkvz`, `conv` and `ba`.
+pub struct Rows { priv qkvz: u64, priv conv: u64, priv ba: u64 }
+
+/// The bytes `new_rows` reserves for a token.
+pub const ROW_BYTES: u64 = (QKVZ + CH + 2 * VH) * 4
+
+/// Reserves the rows of `nmax` tokens, in one reservation that starts at `qkvz`.
+pub fn new_rows(nmax: u64) -> Rows needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let at = blood_serve.gpu.Accelerator.reserve(nmax * ROW_BYTES)?
+    Rows { qkvz: at, conv: at + nmax * QKVZ_BYTES, ba: at + nmax * (QKVZ + CH) * 4 }
+}
+
+pub fn free_rows(r: Rows) needs { blood_serve.gpu.Accelerator } { blood_serve.gpu.Accelerator.release(r.qkvz) }
+
+/// The rows the block has of its own.
+pub fn own_rows(d: Dev) -> Rows { Rows { qkvz: d.qkvz, conv: d.conv, ba: d.ba } }
+
+/// The block with other rows to write, and the rows that its pass before wrote.
+pub fn on_rows(d: Dev, now: Rows, before: Rows) -> Dev {
+    let e = d.clone()
+    e.qkvz = now.qkvz
+    e.conv = now.conv
+    e.ba = now.ba
+    e.old_qkvz = before.qkvz
+    e.old_conv = before.conv
+    e.old_ba = before.ba
+    e
 }
 
 /// Uploads the layer's weights and zeroes the state. `nmax` is the largest token count one call
@@ -264,7 +292,7 @@ pub fn init(files: blood_serve.st.Files, layer: u64, nmax: u64) -> Dev needs { b
     let allocs: Vec<u64> = []
     let hist: u64 = take(mut allocs, 3 * CH * 4)?
     let mat: u64 = take(mut allocs, VH * D * D * 4)?
-    let d = init_with(files, layer, nmax, hist, mat, .None, false)?
+    let d = init_with(files, layer, nmax, hist, mat, .None)?
     d.allocs.push(hist)
     d.allocs.push(mat)
     // The state starts at zero, like a fresh `recurrent.Cache`.
@@ -276,17 +304,17 @@ pub fn init(files: blood_serve.st.Files, layer: u64, nmax: u64) -> Dev needs { b
 /// Like `init`, but the recurrent state is the caller's: `hist_at` and `mat_at` are slot-0
 /// bases of a `blood_serve.gpustate.SeqPool`, and `run_seqs_at` runs many sequences at once
 /// with the pool's bytes-per-slot stride. `free` releases only this block's own allocations.
-/// A block that runs after `other` can use its scratch. `drafts` keeps the rows of the pass before.
-pub fn init_with_state(files: blood_serve.st.Files, layer: u64, nmax: u64, hist_at: u64, mat_at: u64, other: Option<Dev>, drafts: bool) -> Dev
+/// A block that runs after `other` can use its scratch.
+pub fn init_with_state(files: blood_serve.st.Files, layer: u64, nmax: u64, hist_at: u64, mat_at: u64, other: Option<Dev>) -> Dev
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    init_with(files, layer, nmax, hist_at, mat_at, other, drafts)?
+    init_with(files, layer, nmax, hist_at, mat_at, other)?
 }
 
 /// The shared part of the two inits: weights up, scratch sized, state assumed already zeroed.
-priv fn init_with(files: blood_serve.st.Files, layer: u64, nmax: u64, hist: u64, mat: u64, other: Option<Dev>, drafts: bool) -> Dev
+priv fn init_with(files: blood_serve.st.Files, layer: u64, nmax: u64, hist: u64, mat: u64, other: Option<Dev>) -> Dev
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     let allocs: Vec<u64> = []
-    let own = drafts || other is .None
+    let own = other is .None
     let shared: Dev = if other is .Some(o) { o } else {
         Dev {
             win: 0, wconv: 0, wa: 0, wdt: 0, wnorm: 0, wout: 0, hist, mat,
@@ -313,9 +341,7 @@ priv fn init_with(files: blood_serve.st.Files, layer: u64, nmax: u64, hist: u64,
         hist,
         mat,
         xbuf: shared.xbuf, qkvz, conv, ba, head: shared.head, gated: shared.gated, out: shared.out, seq0: shared.seq0,
-        old_qkvz: if drafts { take(mut allocs, nmax * QKVZ * 4)? } else { qkvz },
-        old_conv: if drafts { take(mut allocs, nmax * CH * 4)? } else { conv },
-        old_ba: if drafts { take(mut allocs, nmax * 2 * VH * 4)? } else { ba },
+        old_qkvz: qkvz, old_conv: conv, old_ba: ba,
         nmax, allocs,
     }
     blood_serve.gpu.Accelerator.write(d.win, raw(files, la("in_proj_qkv.weight", layer))?)?
@@ -383,25 +409,15 @@ pub fn run_at(d: Dev, x_at: u64, out_at: u64, n: u64) needs { blood_serve.gpu.Ac
 /// numbers (one per token row of `x_at`), and `stride` the bytes per slot of the sequence pool the
 /// state lives in. Each token reads and writes the state of its own sequence; tokens of one
 /// sequence must be next to each other and in order, which a scheduler pass guarantees. `turns` is
-/// the table of `take_turn`. A block with drafts writes two sets of buffers in turn, and `odd`
-/// says which one; it changes with every pass.
-pub fn run_seqs_at(d: Dev, x_at: u64, out_at: u64, n: u64, seqs_at: u64, stride: u64, turns: u64, odd: bool)
+/// the table of `take_turn`; a block that has rows to repeat gets them from `on_rows`.
+pub fn run_seqs_at(d: Dev, x_at: u64, out_at: u64, n: u64, seqs_at: u64, stride: u64, turns: u64)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     if n > d.nmax { fail gpu_err("bad token count for the block") }
-    let e = d.clone()
-    if odd {
-        e.qkvz = d.old_qkvz
-        e.conv = d.old_conv
-        e.ba = d.old_ba
-        e.old_qkvz = d.qkvz
-        e.old_conv = d.conv
-        e.old_ba = d.ba
-    }
-    project(e, x_at, n)?
-    convolve(e, n, seqs_at, stride, turns)?
-    update(e, n, seqs_at, stride, turns)?
-    gate(e, n)?
-    project_out(e, out_at, n)?
+    project(d, x_at, n)?
+    convolve(d, n, seqs_at, stride, turns)?
+    update(d, n, seqs_at, stride, turns)?
+    gate(d, n)?
+    project_out(d, out_at, n)?
 }
 
 /// Waits until everything started before is done, so a timer read after it sees the true end.
