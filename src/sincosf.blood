@@ -1,0 +1,71 @@
+// Copied from github.com/jesposito/hemogoblin (MIT, Copyright (c) 2026 Jed Esposito, commit af2e957), engine/eng-forward/sincosf.blood.
+// See THIRD_PARTY.md. Changes for blood-serve are marked "blood-serve".
+// Single-precision sine and cosine, ported from Arm Optimized Routines
+// (https://github.com/ARM-software/optimized-routines, commit
+// bf55a9a4002b30ff1b74ecfd13133704c72cda58: math/scalar/sincosf.h, math/scalar/sincosf_data.c,
+// math/scalar/ha/sinf.c, math/scalar/ha/cosf.c).
+// Copyright (c) 2018-2026, Arm Limited.
+// SPDX-License-Identifier: MIT OR Apache-2.0 WITH LLVM-exception
+// Used here under the MIT licence: see LICENSE.arm-optimized-routines in this directory.
+namespace forward
+
+/// 4 / pi to 192 bits, eight new bits an entry.
+priv const INV_PIO4: [u32; 24] = [
+    0xa2, 0xa2f9, 0xa2f983, 0xa2f9836e, 0xf9836e4e, 0x836e4e44, 0x6e4e4415, 0x4e441529,
+    0x441529fc, 0x1529fc27, 0x29fc2757, 0xfc2757d1, 0x2757d1f5, 0x57d1f534, 0xd1f534dd, 0xf534ddc0,
+    0x34ddc0db, 0xddc0db62, 0xc0db6295, 0xdb629599, 0x6295993c, 0x95993c43, 0x993c4390, 0x3c439041,
+]
+
+/// The sine polynomial of `x` (with `x2` its square), or the cosine one, negated when `neg`.
+priv fn sincos_poly(x: f64, x2: f64, neg: bool, cosine: bool) -> f32 {
+    if !cosine {
+        let x3 = x * x2
+        let s1 = std.f64.from_bits(0x3f81107605230bc4) + x2 * std.f64.from_bits(0xbf2994eb3774cf24)
+        let x7 = x3 * x2
+        let s = x + x3 * std.f64.from_bits(0xbfc555545995a603)
+        return (s + x7 * s1).to_f32()
+    }
+    let x4 = x2 * x2
+    let c2 = std.f64.from_bits(0xbf56c087e89a359d) + x2 * std.f64.from_bits(0x3ef99343027bf8c3)
+    let c1 = 1.0f64 + x2 * std.f64.from_bits(0xbfdffffffd0c621c)
+    let x6 = x4 * x2
+    let c = c1 + x4 * std.f64.from_bits(0x3fa55553e1068f19)
+    let r = c + x6 * c2
+    (if neg { -r } else { r }).to_f32()
+}
+
+/// `(sin y, cos y)` with the bits of Arm's `sinf` and `cosf`, which glibc's are. Blood's own
+/// `sin` and `cos` round a few of these the other way.
+pub fn sincos_arm(y: f32) -> (f32, f32) {
+    let bits = y.to_bits()
+    let top = (bits >> 20) & 0x7ff
+    let x = y.to_f64()
+    if top < 0x3f4 {
+        // Below pi / 4; below 2^-12 the answers are y and 1.
+        if top < 0x398 { return (y, 1.0) }
+        return (sincos_poly(x, x * x, false, false), sincos_poly(x, x * x, false, true))
+    }
+    if top >= 0x7f8 { return (y - y, y - y) }
+    let n: u64 = 0
+    let sign: u64 = 0
+    if top < 0x42f {
+        // Below 120: one multiply and subtract, the quarter turn rounded in bits 24 and up.
+        let turn = ((x * std.f64.from_bits(0x41645f306dc9c883)).to_i32() + 0x800000) >> 24
+        x = x - turn.to_f64() * std.f64.from_bits(0x3ff921fb54442d18)
+        n = (turn & 3).to_u64()
+    } else {
+        // Exact fixed-point remainder from a 32 by 96 bit product with 4 / pi.
+        let at = ((bits >> 26) & 15).to_u64()
+        let xi = ((bits & 0xffffff) | 0x800000) << ((bits >> 23) & 7)
+        let low = xi.to_u64() * INV_PIO4[at + 8].to_u64()
+        let res = ((low >> 32) | (xi.wrapping_mul(INV_PIO4[at]).to_u64() << 32)).wrapping_add(xi.to_u64() * INV_PIO4[at + 4].to_u64())
+        n = res.wrapping_add(1 << 61) >> 62
+        let rest = res.wrapping_sub(n << 62)
+        let whole = if rest >> 63 == 1 { -(0u64.wrapping_sub(rest).to_f64()) } else { rest.to_f64() }
+        x = whole * std.f64.from_bits(0x3c1921fb54442d18)
+        sign = (bits >> 31).to_u64()
+    }
+    let m = (n + sign) & 3
+    let xs = if m == 1 || m == 2 { -x } else { x }
+    (sincos_poly(xs, x * x, m >= 2, n % 2 == 1), sincos_poly(xs, x * x, m >= 2, n % 2 == 0))
+}

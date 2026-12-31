@@ -1,0 +1,668 @@
+// Copied from github.com/jesposito/hemogoblin (MIT, Copyright (c) 2026 Jed Esposito, commit af2e957), engine/eng-forward/forward.blood.
+// See THIRD_PARTY.md. Changes for blood-serve are marked "blood-serve".
+/// The forward pass: `load` a `Model` from any `Weights`, then `eval` token ids against a `Cache`
+/// to get logits. Matrices are row-major, one row per output, as GGUF stores them.
+namespace forward
+
+@derive(Copy)
+pub struct Config {
+    pub layers: u64,
+    pub heads: u64,
+    /// Key/value heads; each serves `heads / kv_heads` query heads.
+    pub kv_heads: u64,
+    pub embed: u64,
+    pub ff: u64,
+    pub vocab: u64,
+    pub rope_base: f32,
+    pub norm_eps: f32,
+    /// The query, key and value projections each add a bias (`blk.N.attn_q.bias`), as Qwen2 does.
+    pub attn_bias: bool = false,
+    /// RoPE turns element `i` of a head with element `i + head / 2` (`rope_split`), as Qwen2
+    /// does, where LLaMA turns neighbours (`rope`).
+    pub rope_split: bool = false,
+    /// Attention, RoPE and SiLU round as llama.cpp's CPU build does (`ggml.blood`), to compare
+    /// logits with it bit for bit. The model computed is the same either way.
+    pub attn_ggml: bool = false,
+    /// Channels per attention head. Zero derives the width from embed / heads.
+    pub head_size: u32 = 0,
+    /// Each query and key head has a separate RMS reduction before rotation.
+    pub qk_norm: bool = false,
+}
+
+priv fn width(c: Config) -> u64 { if c.head_size == 0 { c.embed / c.heads } else { c.head_size.to_u64() } }
+
+/// The two loaders share the same grouped-query shape checks.
+pub fn Config.head_width(c: Config) -> u64 fails { LoadError } {
+    if c.embed == 0 || c.heads == 0 || c.kv_heads == 0 || c.heads % c.kv_heads != 0 { fail .BadConfig }
+    if c.head_size == 0 && c.embed % c.heads != 0 { fail .BadConfig }
+    let head = width(c)
+    if head == 0 || head % 2 != 0 || head > std.u64.MAX / c.heads { fail .BadConfig }
+    head
+}
+
+/// One tensor as GGUF describes it: `shape` in GGUF order (a matrix is `[inputs, outputs]`, a
+/// vector `[n]`) and `data` with the first dimension varying fastest.
+pub struct Tensor {
+    pub shape: Vec<u64>,
+    pub data: Vec<f32>,
+}
+
+/// Where a model's tensors come from, by GGUF name (`token_embd.weight`, `blk.0.attn_q.weight`).
+pub trait Weights {
+    /// The tensor called `name` as `f32`, or `.None` when the model has none.
+    fn tensor(w: Self, name: str) -> Option<Tensor>
+}
+
+@derive(Show)
+pub enum LoadError {
+    /// `heads` must divide `embed`, `kv_heads` must divide `heads`, and a head needs an even size.
+    BadConfig,
+    Missing { name: str },
+    BadShape { name: str },
+}
+
+@derive(Copy, Show)
+pub struct BadToken { pub token: u32 }
+
+pub struct Layer {
+    pub attn_norm: Vec<f32>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub o: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+    /// Biases of `q`, `k` and `v`; empty unless `Config.attn_bias`.
+    pub q_bias: Vec<f32> = [],
+    pub k_bias: Vec<f32> = [],
+    pub v_bias: Vec<f32> = [],
+    /// A single gain vector per projection, shared by all its heads.
+    pub q_norm: Vec<f32> = [],
+    pub k_norm: Vec<f32> = [],
+    pub post_attn_norm: Vec<f32> = [],
+    pub post_ffn_norm: Vec<f32> = [],
+}
+
+pub struct Model {
+    pub config: Config,
+    pub variant: Variant = Variant {},
+    pub embd: Vec<f32>,
+    pub layers: Vec<Layer>,
+    pub out_norm: Vec<f32>,
+    /// `.None` ties the output head to `embd`.
+    pub output: Option<Vec<f32>>,
+    /// Threads a pass may use, capped at `MAX_WORKERS`. `load` sets `MAX_WORKERS`.
+    pub workers: u64,
+    /// `rope_freqs.weight`: what each RoPE pair's angle is divided by; empty for none.
+    pub rope_factors: Vec<f32> = [],
+}
+
+/// The matrices of a block, and the output head.
+@derive(Copy)
+pub enum Part { Q, K, V, O, Gate, Up, Down, Head }
+
+@derive(Copy)
+pub enum Norm { Attn, Ffn, Out, Query, Key, PostAttn, PostFfn }
+
+/// Matrix products with a model's weights, whatever form they are stored in.
+pub trait Rows {
+    /// `out[j] = row (first + j) . x` for the matrix `part` of block `layer` (no block for
+    /// `.Head`), plus that row's bias when the model has `Config.attn_bias` and `part` is `.Q`,
+    /// `.K` or `.V`.
+    fn rows(m: Self, layer: u64, part: Part, x: [f32], first: u64, mut out: [f32])
+}
+
+/// What the pass needs from a model besides its products. `Model` is the `f32` one; a model
+/// that keeps its weights quantised implements these two traits and runs through `eval`.
+pub trait Weighted {
+    fn config(m: Self) -> Config
+    fn variant(m: Self) -> Variant
+    /// Threads a pass may use; capped at `MAX_WORKERS`.
+    fn workers(m: Self) -> u64
+    /// Copies the embedding of `token` into `out`.
+    fn embedding(m: Self, token: u64, mut out: [f32])
+    /// Copies a norm's weight into `out` (no block for `.Out`).
+    fn norm(m: Self, layer: u64, which: Norm, mut out: [f32])
+    /// Fills `factors` (half a head long) with what each RoPE pair's angle is divided by, ones
+    /// when the model has none, and returns what the turned values are multiplied by.
+    fn rope(m: Self, mut factors: [f32]) -> f32
+}
+
+priv fn dense_rows(w: [f32], x: [f32], first: u64, mut out: [f32]) {
+    let n = x.len()
+    for j in 0..out.len() { out[j] = dot(w[(first + j) * n..(first + j + 1) * n], x) }
+}
+
+/// Adds `bias[first + j]` to `out[j]`; an empty `bias` adds nothing.
+pub fn add_bias(bias: [f32], first: u64, mut out: [f32]) {
+    if bias.is_empty() { return }
+    for j in 0..out.len() { out[j] += bias[first + j] }
+}
+
+priv fn copy(from: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = from[i] }
+}
+
+impl Rows for Model {
+    fn rows(m: Model, layer: u64, part: Part, x: [f32], first: u64, mut out: [f32]) {
+        match part {
+            .Q => {
+                dense_rows(m.layers[layer].q, x, first, mut out)
+                add_bias(m.layers[layer].q_bias, first, mut out)
+            },
+            .K => {
+                dense_rows(m.layers[layer].k, x, first, mut out)
+                add_bias(m.layers[layer].k_bias, first, mut out)
+            },
+            .V => {
+                dense_rows(m.layers[layer].v, x, first, mut out)
+                add_bias(m.layers[layer].v_bias, first, mut out)
+            },
+            .O => dense_rows(m.layers[layer].o, x, first, mut out),
+            .Gate => dense_rows(m.layers[layer].gate, x, first, mut out),
+            .Up => dense_rows(m.layers[layer].up, x, first, mut out),
+            .Down => dense_rows(m.layers[layer].down, x, first, mut out),
+            .Head => if m.output is .Some(w) { dense_rows(w, x, first, mut out) } else { dense_rows(m.embd, x, first, mut out) },
+        }
+    }
+}
+
+impl Weighted for Model {
+    fn config(m: Model) -> Config { m.config }
+    fn variant(m: Model) -> Variant { m.variant }
+    fn workers(m: Model) -> u64 { m.workers }
+    fn embedding(m: Model, token: u64, mut out: [f32]) {
+        copy(m.embd.view_of()[token * m.config.embed..(token + 1) * m.config.embed], mut out)
+    }
+    fn norm(m: Model, layer: u64, which: Norm, mut out: [f32]) {
+        match which {
+            .Attn => copy(m.layers[layer].attn_norm, mut out),
+            .PostAttn => copy(m.layers[layer].post_attn_norm, mut out),
+            .PostFfn => copy(m.layers[layer].post_ffn_norm, mut out),
+            .Query => copy(m.layers[layer].q_norm, mut out),
+            .Key => copy(m.layers[layer].k_norm, mut out),
+            .Ffn => copy(m.layers[layer].ffn_norm, mut out),
+            .Out => copy(m.out_norm, mut out),
+        }
+    }
+    fn rope(m: Model, mut factors: [f32]) -> f32 {
+        for i in 0..factors.len() { factors[i] = if m.rope_factors.is_empty() { 1.0 } else { m.rope_factors[i] } }
+        1.0
+    }
+}
+
+/// A bare matrix, for `matmul`.
+@derive(Copy)
+priv struct Slice { w: [f32] }
+
+impl Rows for Slice {
+    fn rows(m: Slice, _layer: u64, _part: Part, x: [f32], first: u64, mut out: [f32]) { dense_rows(m.w, x, first, mut out) }
+}
+
+/// Keys and values of every token seen so far, per layer, `kv_heads * head_size` floats a token.
+pub struct Cache {
+    pub len: u64,
+    pub k: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+}
+
+pub fn Cache.new(layers: u64) -> Cache {
+    Cache { len: 0, k: Vec.filled(layers, []), v: Vec.filled(layers, []) }
+}
+
+/// Forgets every token after the first `n`.
+pub fn Cache.keep(mut cache: Cache, n: u64) requires n <= cache.len {
+    if cache.len == 0 { return }
+    for l in 0..cache.k.len() {
+        cache.k[l].truncate(cache.k[l].len() / cache.len * n)
+        cache.v[l].truncate(cache.v[l].len() / cache.len * n)
+    }
+    cache.len = n
+}
+
+priv fn need<W: Weights + ?Discard>(w: W, name: str, shape: [u64]) -> Vec<f32> fails { LoadError } {
+    let .Some(t) = w.tensor(name) else { fail .Missing { name: name.clone() } }
+    let n: u64 = 1
+    for d in shape { n *= d }
+    if t.shape.view_of() != shape || t.data.len() != n { fail .BadShape { name: name.clone() } }
+    t.data
+}
+
+pub fn load<W: Weights + ?Discard>(w: W, c: Config) -> Model fails { LoadError } {
+    load_variant(w, c, Variant {})?
+}
+
+/// Load the optional gains that the block variant requests.
+pub fn load_variant<W: Weights + ?Discard>(w: W, c: Config, variant: Variant) -> Model fails { LoadError } {
+    let head = c.head_width()?
+    let query = head * c.heads
+    let kv = head * c.kv_heads
+    let layers: Vec<Layer> = []
+    for i in 0..c.layers {
+        layers.push(Layer {
+            attn_norm: need(w, "blk.$i.attn_norm.weight", [c.embed])?,
+            q: need(w, "blk.$i.attn_q.weight", [c.embed, query])?,
+            k: need(w, "blk.$i.attn_k.weight", [c.embed, kv])?,
+            v: need(w, "blk.$i.attn_v.weight", [c.embed, kv])?,
+            o: need(w, "blk.$i.attn_output.weight", [query, c.embed])?,
+            ffn_norm: need(w, "blk.$i.ffn_norm.weight", [c.embed])?,
+            gate: need(w, "blk.$i.ffn_gate.weight", [c.embed, c.ff])?,
+            up: need(w, "blk.$i.ffn_up.weight", [c.embed, c.ff])?,
+            down: need(w, "blk.$i.ffn_down.weight", [c.ff, c.embed])?,
+            post_attn_norm: if variant.post_attn_norm { need(w, "blk.$i.post_attention_norm.weight", [c.embed])? } else { [] },
+            post_ffn_norm: if variant.post_ffn_norm { need(w, "blk.$i.post_ffw_norm.weight", [c.embed])? } else { [] },
+            q_norm: if c.qk_norm { need(w, "blk.$i.attn_q_norm.weight", [head])? } else { [] },
+            k_norm: if c.qk_norm { need(w, "blk.$i.attn_k_norm.weight", [head])? } else { [] },
+            q_bias: if c.attn_bias { need(w, "blk.$i.attn_q.bias", [query])? } else { [] },
+            k_bias: if c.attn_bias { need(w, "blk.$i.attn_k.bias", [kv])? } else { [] },
+            v_bias: if c.attn_bias { need(w, "blk.$i.attn_v.bias", [kv])? } else { [] },
+        })
+    }
+    let output: Option<Vec<f32>> = try { .Some(need(w, "output.weight", [c.embed, c.vocab])?) } catch {
+        LoadError.Missing { .. } => .None,
+        e => fail e,
+    }
+    let rope_factors: Vec<f32> = try { need(w, "rope_freqs.weight", [head / 2])? } catch {
+        LoadError.Missing { .. } => [],
+        e => fail e,
+    }
+    Model {
+        config: c,
+        variant,
+        embd: need(w, "token_embd.weight", [c.embed, c.vocab])?,
+        layers,
+        out_norm: need(w, "output_norm.weight", [c.embed])?,
+        output,
+        workers: MAX_WORKERS,
+        rope_factors,
+    }
+}
+
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let n = a.len()
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = std.simd.f32x8.load_slice(a, i).fma(std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.load_slice(a, i + 8).fma(std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.load_slice(a, i + 16).fma(std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.load_slice(a, i + 24).fma(std.simd.f32x8.load_slice(b, i + 24), s3)
+        i += 32
+    }
+    while i + 8 <= n {
+        s0 = std.simd.f32x8.load_slice(a, i).fma(std.simd.f32x8.load_slice(b, i), s0)
+        i += 8
+    }
+    let s = ((s0 + s1) + (s2 + s3)).reduce_add()
+    while i < n {
+        s += a[i] * b[i]
+        i += 1
+    }
+    s
+}
+
+/// Multiply-adds a thread should have to itself; smaller products use fewer threads or one.
+priv const PAR_MIN: u64 = 200000
+
+/// The most workers a product or attention pass is split across.
+pub const MAX_WORKERS: u64 = 8
+
+/// `out[r * t + c] = row (first + r) . x row c` for the rows `out` holds.
+priv fn fill<W: Rows>(m: W, layer: u64, part: Part, x: [f32], n: u64, t: u64, first: u64, mut out: [f32]) {
+    if t == 1 {
+        m.rows(layer, part, x, first, mut out)
+        return
+    }
+    let rows = out.len() / t
+    let col: Vec<f32> = Vec.filled(rows, 0.0f32)
+    for c in 0..t {
+        m.rows(layer, part, x[c * n..(c + 1) * n], first, mut col)
+        for r in 0..rows { out[r * t + c] = col[r] }
+    }
+}
+
+/// Multiplies every `n`-wide row of `x` by one of a model's matrices:
+/// `out[c * rows + r] = row r . x row c`, split by weight row across at most `workers` threads.
+pub fn product<W: Rows>(m: W, layer: u64, part: Part, x: [f32], n: u64, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires n > 0 && x.len() > 0 && x.len() % n == 0 && out.len() % (x.len() / n) == 0 {
+    if out.len() == 0 { return }
+    let t = x.len() / n
+    let rows = out.len() / t
+    let tmp: Vec<f32> = Vec.filled(if t == 1 { 0 } else { out.len() }, 0.0f32)
+    let split = std.num.min(workers, out.len() * n / PAR_MIN)
+    let per = if split <= 1 { rows } else { (rows + split - 1) / split }
+    if t == 1 {
+        if split <= 1 { fill(m, layer, part, x, n, 1, 0, mut out) } else {
+            std.tasks.par_for_chunks_mut(mut out, per, |i: u64, mut ch: [f32]| -> () { fill(m, layer, part, x, n, 1, i * per, mut ch) })
+        }
+        return
+    }
+    if split <= 1 { fill(m, layer, part, x, n, t, 0, mut tmp) } else {
+        std.tasks.par_for_chunks_mut(mut tmp, per * t, |i: u64, mut ch: [f32]| -> () { fill(m, layer, part, x, n, t, i * per, mut ch) })
+    }
+    for r in 0..rows {
+        for c in 0..t { out[c * rows + r] = tmp[r * t + c] }
+    }
+}
+
+/// A weight matrix with one row per output, in whatever form it is stored.
+pub trait Mat {
+    fn inputs(w: Self) -> u64
+    fn outputs(w: Self) -> u64
+    /// `out[j] = row (first + j) . x`. Callers may split `out` across threads.
+    fn rows(w: Self, x: [f32], first: u64, mut out: [f32])
+}
+
+/// Row-major `f32` rows, each `inputs` wide.
+@derive(Copy)
+pub struct Dense {
+    pub w: [f32],
+    pub inputs: u64,
+}
+
+impl Mat for Dense {
+    fn inputs(w: Dense) -> u64 { w.inputs }
+    fn outputs(w: Dense) -> u64 { w.w.len() / w.inputs }
+    fn rows(w: Dense, x: [f32], first: u64, mut out: [f32]) {
+        for j in 0..out.len() { out[j] = dot(w.w[(first + j) * w.inputs..(first + j + 1) * w.inputs], x) }
+    }
+}
+
+/// `out[j] = row (first + j) of m . x`, split by row across at most `workers` threads when the
+/// work is worth a thread each.
+pub fn apply<M: Mat>(m: M, x: [f32], first: u64, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires x.len() == m.inputs() && first + out.len() <= m.outputs() {
+    let split = std.num.min(std.num.min(workers, MAX_WORKERS), out.len() * x.len() / PAR_MIN)
+    if split <= 1 {
+        m.rows(x, first, mut out)
+        return
+    }
+    let per = (out.len() + split - 1) / split
+    std.tasks.par_for_chunks_mut(mut out, per, |i: u64, mut ch: [f32]| -> () { m.rows(x, first + i * per, mut ch) })
+}
+
+/// `product` for a bare row-major matrix `w` with `n` columns.
+pub fn matmul(w: [f32], x: [f32], n: u64, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires n > 0 && x.len() > 0 && x.len() % n == 0 && out.len() * n * n == w.len() * x.len() {
+    product(Slice { w }, 0, .Head, x, n, mut out, workers)
+}
+
+/// `out = x / sqrt(mean(x^2) + eps) * weight`.
+pub fn rms_norm(x: [f32], weight: [f32], eps: f32, mut out: [f32]) requires x.len() == weight.len() && x.len() == out.len() {
+    let sum: f64 = 0.0
+    for i in 0..x.len() { sum += (x[i] * x[i]).to_f64() }
+    let scale = 1.0f32 / ((sum / x.len().to_f64()).to_f32() + eps).sqrt()
+    for i in 0..x.len() { out[i] = x[i] * scale * weight[i] }
+}
+
+/// Rotates each `head`-sized run of `x` for position `pos`: pair `i` of a head turns by
+/// `pos * base^(-2i / head)`.
+pub fn rope(mut x: [f32], head: u64, pos: u64, base: f32) requires head > 0 && head % 2 == 0 && x.len() % head == 0 {
+    let step = base.pow(-2.0f32 / head.to_f32())
+    let h: u64 = 0
+    while h < x.len() {
+        let theta = pos.to_f32()
+        let i: u64 = 0
+        while i < head {
+            let c = theta.cos()
+            let s = theta.sin()
+            let a = x[h + i]
+            let b = x[h + i + 1]
+            x[h + i] = a * c - b * s
+            x[h + i + 1] = a * s + b * c
+            theta *= step
+            i += 2
+        }
+        h += head
+    }
+}
+
+/// `rope` with pair `i` made of elements `i` and `i + head / 2` of a head.
+pub fn rope_split(mut x: [f32], head: u64, pos: u64, base: f32) requires head > 0 && head % 2 == 0 && x.len() % head == 0 {
+    let step = base.pow(-2.0f32 / head.to_f32())
+    let half = head / 2
+    let h: u64 = 0
+    while h < x.len() {
+        let theta = pos.to_f32()
+        for i in 0..half {
+            let c = theta.cos()
+            let s = theta.sin()
+            let a = x[h + i]
+            let b = x[h + i + half]
+            x[h + i] = a * c - b * s
+            x[h + i + half] = a * s + b * c
+            theta *= step
+        }
+        h += head
+    }
+}
+
+pub fn softmax(mut x: [f32]) {
+    let max = std.f32.NEG_INFINITY
+    for i in 0..x.len() { if x[i] > max { max = x[i] } }
+    let sum: f64 = 0.0
+    for i in 0..x.len() {
+        x[i] = (x[i] - max).exp()
+        sum += x[i].to_f64()
+    }
+    let inv = (1.0 / sum).to_f32()
+    for i in 0..x.len() { x[i] *= inv }
+}
+
+pub fn silu(x: f32) -> f32 {
+    x / (1.0f32 + (-x).exp())
+}
+
+priv fn norm_rows(x: [f32], weight: [f32], eps: f32, mut out: [f32]) {
+    let n = weight.len()
+    for t in 0..x.len() / n { rms_norm(x[t * n..(t + 1) * n], weight, eps, mut out[t * n..(t + 1) * n]) }
+}
+
+/// Normalise each head or residual row in place using a single row of scratch space.
+priv fn norm_heads(mut rows: [f32], gain: [f32], eps: f32, mut scratch: [f32]) {
+    let width = gain.len()
+    for i in 0..rows.len() / width {
+        let start = i * width
+        rms_norm(rows[start..start + width], gain, eps, mut scratch)
+        for j in 0..width { rows[start+j] = scratch[j] }
+    }
+}
+
+/// `rope` or `rope_split` with pair `i`'s angle divided by `factors[i]` and the turned values
+/// multiplied by `scale`, as ggml does with frequency factors and an attention factor.
+pub fn rope_scaled(mut x: [f32], head: u64, pos: u64, base: f32, split: bool, factors: [f32], scale: f32)
+    requires head > 0 && head % 2 == 0 && x.len() % head == 0 && factors.len() == head / 2 {
+    let step = base.pow(-2.0f32 / head.to_f32())
+    let half = head / 2
+    let h: u64 = 0
+    while h < x.len() {
+        let theta = pos.to_f32()
+        for i in 0..half {
+            let c = (theta / factors[i]).cos() * scale
+            let s = (theta / factors[i]).sin() * scale
+            let at = if split { h + i } else { h + 2 * i }
+            let to = if split { h + i + half } else { h + 2 * i + 1 }
+            let a = x[at]
+            let b = x[to]
+            x[at] = a * c - b * s
+            x[to] = a * s + b * c
+            theta *= step
+        }
+        h += head
+    }
+}
+
+/// `factors` empty means no factors and no scale: the plain rotations.
+priv fn rope_rows(mut x: [f32], n: u64, head: u64, first: u64, c: Config, factors: [f32], scale: f32) {
+    for t in 0..x.len() / n {
+        if c.attn_ggml {
+            rope_ggml(mut x[t * n..(t + 1) * n], head, first + t, c.rope_base, c.rope_split, factors, scale)
+        } else if !factors.is_empty() {
+            rope_scaled(mut x[t * n..(t + 1) * n], head, first + t, c.rope_base, c.rope_split, factors, scale)
+        } else if c.rope_split { rope_split(mut x[t * n..(t + 1) * n], head, first + t, c.rope_base) } else {
+            rope(mut x[t * n..(t + 1) * n], head, first + t, c.rope_base)
+        }
+    }
+}
+
+/// One query head over the first `seen` cached tokens; `at` is its key/value head's offset in a
+/// cached row of `kv` floats.
+priv fn attend_head(q: [f32], k: [f32], v: [f32], kv: u64, at: u64, seen: u64, mut out: [f32], prescaled: bool = false) {
+    let head = q.len()
+    let scale = if prescaled { 1.0f32 } else { 1.0f32 / head.to_f32().sqrt() }
+    let p: Vec<f32> = Vec.filled(seen, 0.0f32)
+    for t in 0..seen { p[t] = dot(q, k[t * kv + at..t * kv + at + head]) * scale }
+    softmax(mut p)
+    for j in 0..head { out[j] = 0.0 }
+    for t in 0..seen {
+        for j in 0..head { out[j] += p[t] * v[t * kv + at + j] }
+    }
+}
+
+/// Scaled dot-product attention for the newest `q.len() / embed` tokens, whose keys and values
+/// are already the last rows of `k` and `v` (`kv_heads` heads a token). Each token attends to
+/// itself and everything before it; query head `h` reads key/value head `h / (heads / kv_heads)`.
+pub fn attend(q: [f32], k: [f32], v: [f32], embed: u64, heads: u64, kv_heads: u64, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires heads > 0 && kv_heads > 0 && embed > 0 && embed % heads == 0 && q.len() % embed == 0 && q.len() == out.len() {
+    let head = embed / heads
+    let kv = head * kv_heads
+    let total = k.len() / kv
+    let new = q.len() / embed
+    if workers <= 1 || q.len() * total < PAR_MIN {
+        for i in 0..new * heads {
+            attend_head(q[i * head..(i + 1) * head], k, v, kv, i % heads / (heads / kv_heads) * head, total - new + i / heads + 1, mut out[i * head..(i + 1) * head])
+        }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, head, |i: u64, mut ch: [f32]| -> () {
+        attend_head(q[i * head..(i + 1) * head], k, v, kv, i % heads / (heads / kv_heads) * head, total - new + i / heads + 1, mut ch)
+    })
+}
+
+/// Feeds `tokens` in one pass and returns the last block's output for the last of them, before
+/// the output norm.
+pub fn advance<W: Rows + Weighted>(m: W, mut cache: Cache, tokens: [u32]) -> Vec<f32> needs { std.tasks.Tasks } fails { BadToken } requires tokens.len() > 0 {
+    let c = m.config()
+    let variant = m.variant()
+    let d = c.embed
+    let n = tokens.len()
+    let head = width(c)
+    let query = head * c.heads
+    let gain = Vec.filled(if c.qk_norm { head } else { 0 }, 0.0f32)
+    let tmp = Vec.filled(gain.len(), 0.0f32)
+    let kv = head * c.kv_heads
+    let workers = std.num.clamp(m.workers(), 1, MAX_WORKERS)
+    let factors: Vec<f32> = Vec.filled(head / 2, 1.0f32)
+    let scale = m.rope(mut factors)
+    let turn: Vec<f32> = if scale == 1.0 && (factors.view_of().all { f => f == 1.0 }) { [] } else { factors }
+    let x: Vec<f32> = Vec.filled(n * d, 0.0f32)
+    for t in 0..n {
+        if tokens[t].to_u64() >= c.vocab { fail BadToken { token: tokens[t] } }
+        m.embedding(tokens[t].to_u64(), mut x.slice_mut(t * d, (t + 1) * d))
+    }
+    if variant.embedding_scale != 1.0 {
+        for i in 0..x.len() { x[i] *= variant.embedding_scale }
+    }
+    let w: Vec<f32> = Vec.filled(d, 0.0f32)
+    let post = Vec.filled(if variant.post_attn_norm || variant.post_ffn_norm { d } else { 0 }, 0.0f32)
+    let h: Vec<f32> = Vec.filled(n * d, 0.0f32)
+    let q: Vec<f32> = Vec.filled(n * query, 0.0f32)
+    let a: Vec<f32> = Vec.filled(n * query, 0.0f32)
+    let kt: Vec<f32> = Vec.filled(n * kv, 0.0f32)
+    let g: Vec<f32> = Vec.filled(n * c.ff, 0.0f32)
+    let u: Vec<f32> = Vec.filled(n * c.ff, 0.0f32)
+    for l in 0..c.layers {
+        let local = local_layer(variant, l)
+        let rotation = c
+        if local && variant.window_rope_base > 0.0 { rotation.rope_base = variant.window_rope_base }
+        m.norm(l, .Attn, mut w)
+        norm_rows(x, w, c.norm_eps, mut h)
+        product(m, l, .Q, h, d, mut q, workers)
+        if c.qk_norm {
+            m.norm(l, .Query, mut gain)
+            norm_heads(mut q, gain, c.norm_eps, mut tmp)
+        }
+        rope_rows(mut q, query, head, cache.len, rotation, turn, scale)
+        product(m, l, .K, h, d, mut kt, workers)
+        if c.qk_norm {
+            m.norm(l, .Key, mut gain)
+            norm_heads(mut kt, gain, c.norm_eps, mut tmp)
+        }
+        rope_rows(mut kt, kv, head, cache.len, rotation, turn, scale)
+        cache.k[l].append_copy(kt)
+        product(m, l, .V, h, d, mut kt, workers)
+        cache.v[l].append_copy(kt)
+        if local || variant.query_scale > 0.0 {
+            if variant.query_scale > 0.0 {
+                for i in 0..q.len() { q[i] *= variant.query_scale }
+            }
+            let window = if local { variant.sliding_window } else { 0 }
+            restricted_attention(q, cache.k[l], cache.v[l], c, window, variant.query_scale > 0.0, mut a, workers)
+        } else if c.attn_ggml {
+            attend_ggml(q, cache.k[l], cache.v[l], query, c.heads, c.kv_heads, mut a, workers)
+        } else {
+            attend(q, cache.k[l], cache.v[l], query, c.heads, c.kv_heads, mut a, workers)
+        }
+        product(m, l, .O, a, query, mut h, workers)
+        if variant.post_attn_norm {
+            m.norm(l, .PostAttn, mut w)
+            norm_heads(mut h, w, c.norm_eps, mut post)
+        }
+        for i in 0..n * d { x[i] += h[i] }
+        m.norm(l, .Ffn, mut w)
+        norm_rows(x, w, c.norm_eps, mut h)
+        product(m, l, .Gate, h, d, mut g, workers)
+        product(m, l, .Up, h, d, mut u, workers)
+        if variant.gelu {
+            for i in 0..n * c.ff { g[i] = gelu(g[i]) * u[i] }
+        } else {
+            // ggml's vector SiLU covers a row's whole groups of eight; the tail uses the plain one.
+            for i in 0..n * c.ff { g[i] = (if c.attn_ggml && i % c.ff < c.ff / 8 * 8 { silu_ggml(g[i]) } else { silu(g[i]) }) * u[i] }
+        }
+        product(m, l, .Down, g, c.ff, mut h, workers)
+        if variant.post_ffn_norm {
+            m.norm(l, .PostFfn, mut w)
+            norm_heads(mut h, w, c.norm_eps, mut post)
+        }
+        for i in 0..n * d { x[i] += h[i] }
+    }
+    cache.len += n
+    x.view_of()[(n - 1) * d..n * d].to_vec()
+}
+
+/// Logits over the vocabulary for a block output from `advance`.
+pub fn logits<W: Rows + Weighted>(m: W, hidden: [f32]) -> Vec<f32> needs { std.tasks.Tasks } requires hidden.len() == m.config().embed {
+    let c = m.config()
+    let w: Vec<f32> = Vec.filled(c.embed, 0.0f32)
+    m.norm(0, .Out, mut w)
+    let h: Vec<f32> = Vec.filled(c.embed, 0.0f32)
+    rms_norm(hidden, w, c.norm_eps, mut h)
+    let out: Vec<f32> = Vec.filled(c.vocab, 0.0f32)
+    product(m, 0, .Head, h, c.embed, mut out, std.num.clamp(m.workers(), 1, MAX_WORKERS))
+    let cap = m.variant().logit_softcap
+    if cap > 0.0 { softcap(mut out, cap) }
+    out
+}
+
+/// Feeds `tokens` in one pass and returns the logits for the token after the last one.
+pub fn eval<W: Rows + Weighted>(m: W, mut cache: Cache, tokens: [u32]) -> Vec<f32> needs { std.tasks.Tasks } fails { BadToken } requires tokens.len() > 0 {
+    logits(m, advance(m, mut cache, tokens)?)
+}
+
+/// `advance`, `logits` and `eval` as methods of the `f32` model.
+pub fn Model.advance(m: Model, mut cache: Cache, tokens: [u32]) -> Vec<f32> needs { std.tasks.Tasks } fails { BadToken } requires tokens.len() > 0 {
+    advance(m, mut cache, tokens)?
+}
+
+pub fn Model.logits(m: Model, hidden: [f32]) -> Vec<f32> needs { std.tasks.Tasks } requires hidden.len() == m.config.embed {
+    logits(m, hidden)
+}
+
+pub fn Model.eval(m: Model, mut cache: Cache, tokens: [u32]) -> Vec<f32> needs { std.tasks.Tasks } fails { BadToken } requires tokens.len() > 0 {
+    eval(m, mut cache, tokens)?
+}

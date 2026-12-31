@@ -1,0 +1,370 @@
+// Copied from github.com/jesposito/hemogoblin (MIT, Copyright (c) 2026 Jed Esposito, commit af2e957), engine/eng-q4-attn/attention.blood.
+// See THIRD_PARTY.md. Changes for blood-serve are marked "blood-serve".
+/// Qwen4Exp gated grouped-query attention, IMRoPE, and four-cell indexed selection.
+namespace attention
+
+pub const POOL_SIZE: u64 = 4
+
+@derive(Copy)
+pub struct Position {
+    pub temporal: u64,
+    pub height: u64,
+    pub width: u64,
+}
+
+@derive(Copy)
+pub struct Rope {
+    pub dims: u64,
+    pub base: f32,
+    pub sections: [u32; 4],
+}
+
+@derive(Copy)
+pub struct Config {
+    pub embed: u64,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub head_size: u64,
+    pub rope_dim: u64,
+    pub rope_base: f32,
+    pub norm_eps: f32,
+}
+
+@derive(Copy)
+pub struct Indexer {
+    pub heads: u64,
+    pub head_size: u64,
+    /// The token budget; each selected pool contributes four tokens.
+    pub top_k: u64,
+}
+
+@derive(Copy)
+pub struct IndexerWeights<M> {
+    pub q: M,
+    pub k: M,
+    pub q_norm: [f32],
+    pub k_norm: [f32],
+    pub config: Indexer,
+}
+
+pub struct Weights<M> {
+    /// Q rows contain one head's query immediately followed by its gate.
+    pub q: M,
+    pub k: M,
+    pub v: M,
+    pub output: M,
+    pub q_norm: [f32],
+    pub k_norm: [f32],
+    /// `.None` selects ordinary all-visible causal attention.
+    pub indexer: Option<IndexerWeights<M>>,
+}
+
+@derive(Copy, Show)
+pub enum Error { BadConfig, BadShape, BadIndex }
+
+priv struct State {
+    len: u64,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    raw: Vec<f32>,
+    pooled: Vec<f32>,
+}
+
+pub struct Cache {
+    priv config: Config,
+    priv slots: u64,
+    priv states: Vec<State>,
+}
+
+pub fn Cache.new(c: Config, slots: u64, sequences: u64) -> Cache fails { Error } {
+    if slots == 0 || sequences == 0 || c.embed == 0 || c.heads == 0 || c.kv_heads == 0 ||
+        c.head_size == 0 || c.heads % c.kv_heads != 0 || c.rope_dim == 0 ||
+        c.rope_dim > c.head_size || c.rope_dim % 2 != 0 || !c.rope_base.is_finite() ||
+        c.rope_base <= 0.0 || !c.norm_eps.is_finite() || c.norm_eps <= 0.0 {
+        fail .BadConfig
+    }
+    Cache {
+        config: c,
+        slots,
+        states: Vec.filled(slots * sequences, State { len: 0, k: [], v: [], raw: [], pooled: [] }),
+    }
+}
+
+priv fn Cache.index(cache: Cache, slot: u64, sequence: u64) -> u64 fails { Error } {
+    if slot >= cache.slots || sequence >= cache.states.len() / cache.slots { fail .BadIndex }
+    sequence * cache.slots + slot
+}
+
+/// Forget one execution slot of one sequence, including its indexer pools.
+pub fn Cache.reset(mut cache: Cache, slot: u64, sequence: u64) fails { Error } {
+    let i = cache.index(slot, sequence)?
+    cache.states[i] = State { len: 0, k: [], v: [], raw: [], pooled: [] }
+}
+
+/// Forget every execution slot of one sequence.
+pub fn Cache.reset_sequence(mut cache: Cache, sequence: u64) fails { Error } {
+    let first = cache.index(0, sequence)?
+    for i in first..first + cache.slots {
+        cache.states[i] = State { len: 0, k: [], v: [], raw: [], pooled: [] }
+    }
+}
+
+/// Number of cells currently held for one slot and sequence.
+pub fn Cache.len(cache: Cache, slot: u64, sequence: u64) -> u64 fails { Error } {
+    cache.states[cache.index(slot, sequence)?].len
+}
+
+/// Drop the newest rows of one slot and sequence, including indexer state.
+pub fn Cache.truncate(mut cache: Cache, slot: u64, sequence: u64, len: u64) fails { Error } {
+    let i = cache.index(slot, sequence)?
+    let old = cache.states[i].len
+    if len > old { fail .BadIndex }
+    let index_width = if old == 0 { 0 } else { cache.states[i].raw.len() / old }
+    cache.states[i].k.truncate(len * cache.config.kv_heads * cache.config.head_size)
+    cache.states[i].v.truncate(len * cache.config.kv_heads * cache.config.head_size)
+    cache.states[i].raw.truncate(len * index_width)
+    cache.states[i].pooled.truncate(len * index_width)
+    cache.states[i].len = len
+}
+
+/// Apply interleaved multi-dimensional RoPE to each head. Pair j rotates with
+/// j + dims / 2; channels at dims and beyond are unchanged.
+pub fn imrope(mut x: [f32], head: u64, r: Rope, p: Position)
+    requires head > 0 && x.len() % head == 0 && r.dims > 0 && r.dims <= head && r.dims % 2 == 0 &&
+        r.sections[0] + r.sections[1] + r.sections[2] + r.sections[3] == (r.dims / 2).to_u32() &&
+        r.base > 0.0 {
+    let step = r.base.pow(-2.0f32 / r.dims.to_f32())
+    let offset = r.dims / 2
+    let total = r.sections[0] + r.sections[1] + r.sections[2] + r.sections[3]
+    let h: u64 = 0
+    while h < x.len() {
+        let temporal = p.temporal.to_f32()
+        let height = p.height.to_f32()
+        let width = p.width.to_f32()
+        for j in 0..offset {
+            let sector = (j % total.to_u64()).to_u32()
+            let theta = if sector % 3 == 1 && sector < 3 * r.sections[1] {
+                height
+            } else if sector % 3 == 2 && sector < 3 * r.sections[2] {
+                width
+            } else {
+                temporal
+            }
+            let c = theta.cos()
+            let s = theta.sin()
+            let a = x[h + j]
+            let b = x[h + j + offset]
+            x[h + j] = a * c - b * s
+            x[h + j + offset] = a * s + b * c
+            temporal *= step
+            height *= step
+            width *= step
+        }
+        h += head
+    }
+}
+
+priv fn text_rope(c: Config) -> Rope {
+    Rope { dims: c.rope_dim, base: c.rope_base, sections: [(c.rope_dim / 2).to_u32(), 0, 0, 0] }
+}
+
+priv fn check_matrix<M: forward.Mat>(m: M, inputs: u64, outputs: u64) fails { Error } {
+    if m.inputs() != inputs || m.outputs() != outputs { fail .BadShape }
+}
+
+priv fn Weights.check<M: forward.Mat>(w: Weights<M>, c: Config) fails { Error } {
+    let n = c.heads * c.head_size
+    let kv = c.kv_heads * c.head_size
+    check_matrix(w.q, c.embed, 2 * n)?
+    check_matrix(w.k, c.embed, kv)?
+    check_matrix(w.v, c.embed, kv)?
+    check_matrix(w.output, n, c.embed)?
+    if w.q_norm.len() != c.head_size || w.k_norm.len() != c.head_size { fail .BadShape }
+    if w.indexer is .Some(i) {
+        let d = i.config.head_size
+        if i.config.heads == 0 || d < c.rope_dim || i.config.top_k == 0 || i.config.top_k % POOL_SIZE != 0 {
+            fail .BadShape
+        }
+        check_matrix(i.q, c.embed, i.config.heads * d)?
+        check_matrix(i.k, c.embed, d)?
+        if i.q_norm.len() != d || i.k_norm.len() != d { fail .BadShape }
+    }
+}
+
+/// Sum rectified query/pool dot products over all heads, scaled by sqrt(head_size).
+pub fn index_score(q: [f32], k: [f32], head_size: u64) -> f32
+    requires head_size > 0 && k.len() == head_size && q.len() % head_size == 0 {
+    let score: f32 = 0.0
+    let scale = 1.0f32 / head_size.to_f32().sqrt()
+    for h in 0..q.len() / head_size {
+        let dot = forward.dot(q[h * head_size..(h + 1) * head_size], k)
+        score += std.num.max(dot, 0.0f32) * scale
+    }
+    score
+}
+
+/// Sinks `value` from `hole` in the heap `heap[0..len]`, then lifts it to its place: libstdc++'s
+/// `__adjust_heap`, with the smallest score on top.
+priv fn settle(mut heap: [u64], score: [f32], hole: u64, len: u64, value: u64) {
+    let top = hole
+    let at = hole
+    let child = hole
+    while child < (len - 1) / 2 {
+        child = 2 * (child + 1)
+        if score[heap[child]] > score[heap[child - 1]] { child -= 1 }
+        heap[at] = heap[child]
+        at = child
+    }
+    if len % 2 == 0 && child == (len - 2) / 2 {
+        child = 2 * (child + 1)
+        heap[at] = heap[child - 1]
+        at = child - 1
+    }
+    while at > top && score[heap[(at - 1) / 2]] > score[value] {
+        heap[at] = heap[(at - 1) / 2]
+        at = (at - 1) / 2
+    }
+    heap[at] = value
+}
+
+/// The `limit` pools with the highest scores, in no order. Equal scores are common (a pool no
+/// head likes scores exactly zero), and which of them stay is whatever llama.cpp's
+/// `std::partial_sort` over the pools in order leaves, so this walks the same heap.
+pub fn top_pools(score: [f32], limit: u64) -> Vec<u64> requires limit > 0 {
+    let heap: Vec<u64> = []
+    for p in 0..std.num.min(score.len(), limit) { heap.push(p) }
+    if score.len() <= limit { return heap }
+    let parent = if limit > 1 { (limit - 2) / 2 } else { 0 }
+    while limit > 1 {
+        let value = heap[parent]
+        settle(mut heap, score, parent, limit, value)
+        if parent == 0 { break }
+        parent -= 1
+    }
+    for p in limit..score.len() {
+        if score[p] > score[heap[0]] { settle(mut heap, score, 0, limit, p) }
+    }
+    heap
+}
+
+priv fn select(config: Indexer, q: [f32], state: State, mut keep: [u8]) {
+    let pools = state.len / POOL_SIZE
+    let score: Vec<f32> = Vec.with_capacity(pools)
+    for p in 0..pools {
+        let at = ((p + 1) * POOL_SIZE - 1) * config.head_size
+        score.push(index_score(q, state.pooled[at..at + config.head_size], config.head_size))
+    }
+    for p in top_pools(score, config.top_k / POOL_SIZE) {
+        for j in 0..POOL_SIZE { keep[p * POOL_SIZE + j] = 1 }
+    }
+    let tail = state.len % POOL_SIZE
+    for j in 0..tail { keep[state.len - 1 - j] = 1 }
+}
+
+priv fn attend(c: Config, q: [f32], state: State, keep: [u8], mut out: [f32]) {
+    let d = c.head_size
+    let kv = c.kv_heads * d
+    let group = c.heads / c.kv_heads
+    let probabilities: Vec<f32> = Vec.filled(state.len, 0.0f32)
+    for h in 0..c.heads {
+        let at = h / group * d
+        let count: u64 = 0
+        for t in 0..state.len {
+            if keep.is_empty() || keep[t] != 0 {
+                probabilities[count] = forward.dot(q[h * d..(h + 1) * d], state.k[t * kv + at..t * kv + at + d]) / d.to_f32().sqrt()
+                count += 1
+            }
+        }
+        forward.softmax(mut probabilities[0..count])
+        for j in 0..d { out[h * d + j] = 0.0 }
+        let n: u64 = 0
+        for t in 0..state.len {
+            if keep.is_empty() || keep[t] != 0 {
+                for j in 0..d { out[h * d + j] += probabilities[n] * state.v[t * kv + at + j] }
+                n += 1
+            }
+        }
+    }
+}
+
+priv fn pool_new<M>(r: Rope, w: IndexerWeights<M>, state: State, eps: f32, mut mean: [f32], mut pooled: [f32]) {
+    let d = w.config.head_size
+    for j in 0..d { mean[j] = 0.0 }
+    for member in state.len - POOL_SIZE..state.len {
+        for j in 0..d { mean[j] += state.raw[member * d + j] }
+    }
+    for j in 0..d { mean[j] /= POOL_SIZE.to_f32() }
+    forward.rms_norm(mean, w.k_norm, eps, mut pooled)
+    imrope(mut pooled, d, r, Position { temporal: state.len - POOL_SIZE, height: state.len - POOL_SIZE, width: state.len - POOL_SIZE })
+}
+
+/// Consume consecutive embed-wide block-input rows for one sequence and write
+/// one attn_output row per token. Positions begin at zero after a reset.
+pub fn Cache.eval<M: forward.Mat>(mut cache: Cache, slot: u64, sequence: u64, w: Weights<M>, x: [f32], mut out: [f32], workers: u64 = 1)
+    needs { std.tasks.Tasks } fails { Error } {
+    let index = cache.index(slot, sequence)?
+    let c = cache.config
+    w.check(c)?
+    if x.len() % c.embed != 0 || out.len() != x.len() { fail .BadShape }
+    if x.is_empty() { return }
+    let threads = std.num.clamp(workers, 1, 4)
+    let d = c.head_size
+    let n = c.heads * d
+    let kv = c.kv_heads * d
+    let q_full: Vec<f32> = Vec.filled(2 * n, 0.0f32)
+    let q: Vec<f32> = Vec.filled(n, 0.0f32)
+    let gate: Vec<f32> = Vec.filled(n, 0.0f32)
+    let k_raw: Vec<f32> = Vec.filled(kv, 0.0f32)
+    let k_next: Vec<f32> = Vec.filled(kv, 0.0f32)
+    let v_next: Vec<f32> = Vec.filled(kv, 0.0f32)
+    let attended: Vec<f32> = Vec.filled(n, 0.0f32)
+    let r = text_rope(c)
+    for t in 0..x.len() / c.embed {
+        let input = x[t * c.embed..(t + 1) * c.embed]
+        let pos = cache.states[index].len
+        forward.apply(w.q, input, 0, mut q_full, threads)
+        for h in 0..c.heads {
+            forward.rms_norm(q_full[2 * h * d..(2 * h + 1) * d], w.q_norm, c.norm_eps, mut q[h * d..(h + 1) * d])
+            for j in 0..d { gate[h * d + j] = q_full[(2 * h + 1) * d + j] }
+        }
+        imrope(mut q, d, r, Position { temporal: pos, height: pos, width: pos })
+        forward.apply(w.k, input, 0, mut k_raw, threads)
+        for h in 0..c.kv_heads {
+            forward.rms_norm(k_raw[h * d..(h + 1) * d], w.k_norm, c.norm_eps, mut k_next[h * d..(h + 1) * d])
+        }
+        imrope(mut k_next, d, r, Position { temporal: pos, height: pos, width: pos })
+        forward.apply(w.v, input, 0, mut v_next, threads)
+        cache.states[index].k.append_copy(k_next)
+        cache.states[index].v.append_copy(v_next)
+        cache.states[index].len += 1
+
+        if w.indexer is .Some(iw) {
+            let ic = iw.config
+            let iq_raw: Vec<f32> = Vec.filled(ic.heads * ic.head_size, 0.0f32)
+            let iq: Vec<f32> = Vec.filled(ic.heads * ic.head_size, 0.0f32)
+            let ik: Vec<f32> = Vec.filled(ic.head_size, 0.0f32)
+            forward.apply(iw.q, input, 0, mut iq_raw, threads)
+            for h in 0..ic.heads {
+                forward.rms_norm(iq_raw[h * ic.head_size..(h + 1) * ic.head_size], iw.q_norm, c.norm_eps, mut iq[h * ic.head_size..(h + 1) * ic.head_size])
+            }
+            imrope(mut iq, ic.head_size, r, Position { temporal: pos, height: pos, width: pos })
+            forward.apply(iw.k, input, 0, mut ik, threads)
+            cache.states[index].raw.append_copy(ik)
+            for _ in 0..ic.head_size { cache.states[index].pooled.push(0.0) }
+            if cache.states[index].len % POOL_SIZE == 0 {
+                let mean: Vec<f32> = Vec.filled(ic.head_size, 0.0f32)
+                let pooled: Vec<f32> = Vec.filled(ic.head_size, 0.0f32)
+                pool_new(r, iw, cache.states[index], c.norm_eps, mut mean, mut pooled)
+                let at = (cache.states[index].len - 1) * ic.head_size
+                for j in 0..ic.head_size { cache.states[index].pooled[at + j] = pooled[j] }
+            }
+            let keep: Vec<u8> = Vec.filled(cache.states[index].len, 0)
+            select(ic, iq, cache.states[index], mut keep)
+            attend(c, q, cache.states[index], keep, mut attended)
+        } else {
+            attend(c, q, cache.states[index], [], mut attended)
+        }
+        for i in 0..n { attended[i] *= 1.0f32 / (1.0f32 + (-gate[i]).exp()) }
+        forward.apply(w.output, attended, 0, mut out[t * c.embed..(t + 1) * c.embed], threads)
+    }
+}

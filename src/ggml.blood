@@ -1,0 +1,157 @@
+// Copied from github.com/jesposito/hemogoblin (MIT, Copyright (c) 2026 Jed Esposito, commit af2e957), engine/eng-forward/ggml.blood.
+// See THIRD_PARTY.md. Changes for blood-serve are marked "blood-serve".
+/// Attention with its sums in the order llama.cpp's CPU build adds them (ggml at 4066b9d on
+/// AVX2 with FMA, no flash attention, F32 cache), for comparing logits bit for bit.
+/// Follows ggml/src/ggml-cpu/vec.h and ops.cpp in llama.cpp (https://github.com/ggml-org/llama.cpp),
+/// MIT. See LICENSE-ggml.
+namespace forward
+
+/// `dot` as `ggml_vec_dot_f32` adds it: four 8-lane sums over tiles of 32, then a scalar tail.
+pub fn dot_ggml(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i + 32 <= a.len() {
+        s0 = std.simd.f32x8.load_slice(a, i).fma(std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.load_slice(a, i + 8).fma(std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.load_slice(a, i + 16).fma(std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.load_slice(a, i + 24).fma(std.simd.f32x8.load_slice(b, i + 24), s3)
+        i += 32
+    }
+    let v = (s0 + s2) + (s1 + s3)
+    let sum = ((v.lane(0) + v.lane(4)) + (v.lane(1) + v.lane(5))) + ((v.lane(2) + v.lane(6)) + (v.lane(3) + v.lane(7)))
+    while i < a.len() {
+        sum += a[i] * b[i]
+        i += 1
+    }
+    sum
+}
+
+/// `e^x` as `ggml_v_expf` computes one lane (vec.h:1280).
+pub fn exp_ggml(x: f32) -> f32 {
+    let z = x.fma(std.f32.from_bits(0x3fb8aa3b), 12582912.0)
+    let n = z - 12582912.0f32
+    let b = (-n).fma(std.f32.from_bits(0x35bfbe8e), (-n).fma(std.f32.from_bits(0x3f317200), x))
+    let e = z.to_bits() << 23
+    let k = std.f32.from_bits(e.wrapping_add(0x3f800000u32))
+    let u = b * b
+    let hi = std.f32.from_bits(0x3c072010).fma(b, std.f32.from_bits(0x3d2b9f17))
+    let lo = std.f32.from_bits(0x3e2aaf33).fma(b, std.f32.from_bits(0x3efffedb))
+    let j = hi.fma(u, lo).fma(u, std.f32.from_bits(0x3f7ffff6) * b)
+    if !(n.abs() > 126.0) { return j.fma(k, k) }
+    let g: u32 = if n <= 0.0 { 0x82000000 } else { 0 }
+    let s1 = std.f32.from_bits(g.wrapping_add(0x7f000000u32))
+    if n.abs() > 192.0 { return s1 * s1 }
+    let s2 = std.f32.from_bits(e.wrapping_sub(g))
+    s2.fma(j, s2) * s1
+}
+
+/// `softmax` as `ggml_vec_soft_max_f32` does it: ggml's `exp`, the sum taken eight at a time.
+pub fn softmax_ggml(mut x: [f32]) {
+    let max = std.f32.NEG_INFINITY
+    for i in 0..x.len() { if x[i] > max { max = x[i] } }
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < x.len() {
+        let e: [f32; 8] = [0.0; 8]
+        for l in 0..std.num.min(8, x.len() - i) {
+            x[i + l] = exp_ggml(x[i + l] - max)
+            e[l] = x[i + l]
+        }
+        sum += (((e[0] + e[4]) + (e[2] + e[6])) + ((e[1] + e[5]) + (e[3] + e[7]))).to_f64()
+        i += 8
+    }
+    let inv = (1.0 / sum).to_f32()
+    for i in 0..x.len() { x[i] *= inv }
+}
+
+/// `silu` as `ggml_v_silu` computes one lane: ggml's `exp`, and `0 - x` for the negation.
+pub fn silu_ggml(x: f32) -> f32 {
+    x / (1.0f32 + exp_ggml(0.0f32 - x))
+}
+
+/// `rope`, `rope_split` or `rope_scaled` (`factors` not empty) as the reference build computes
+/// them: its C library's sine and cosine, and each rotation fused as `fma(a, c, -(b * s))` and
+/// `fma(a, s, b * c)`.
+pub fn rope_ggml(mut x: [f32], head: u64, pos: u64, base: f32, split: bool, factors: [f32], scale: f32)
+    requires head > 0 && head % 2 == 0 && x.len() % head == 0 && (factors.is_empty() || factors.len() == head / 2) {
+    let step = base.pow(-2.0f32 / head.to_f32())
+    let h: u64 = 0
+    while h < x.len() {
+        let theta = pos.to_f32()
+        for i in 0..head / 2 {
+            let (s, c) = if factors.is_empty() { sincos_arm(theta) } else {
+                let (s, c) = sincos_arm(theta / factors[i])
+                (s * scale, c * scale)
+            }
+            let first = if split { h + i } else { h + 2 * i }
+            let second = if split { h + i + head / 2 } else { h + 2 * i + 1 }
+            let a = x[first]
+            let b = x[second]
+            x[first] = a.fma(c, -(b * s))
+            x[second] = a.fma(s, b * c)
+            theta *= step
+        }
+        h += head
+    }
+}
+
+/// `attend_head` in ggml's order. A lone new token sums its values as `ggml_vec_dot_f32` does,
+/// over cache cells in tiles of 32; with more new tokens ggml's matrix product takes over and
+/// keeps one 8-lane sum (`lanes` is 32 or 8). `acc` is `lanes * head` floats of scratch.
+priv fn attend_head_ggml(q: [f32], k: [f32], v: [f32], kv: u64, at: u64, seen: u64, lanes: u64, mut acc: [f32], mut out: [f32], prescaled: bool = false) {
+    let head = q.len()
+    let scale = if prescaled { 1.0f32 } else { 1.0f32 / head.to_f32().sqrt() }
+    let p: Vec<f32> = Vec.filled(seen, 0.0f32)
+    for t in 0..seen { p[t] = dot_ggml(k[t * kv + at..t * kv + at + head], q) * scale }
+    softmax_ggml(mut p)
+    for i in 0..acc.len() { acc[i] = 0.0 }
+    for t in 0..seen {
+        let lane = t % lanes * head
+        let w = std.simd.f32x8.splat(p[t])
+        let j: u64 = 0
+        while j + 8 <= head {
+            std.simd.f32x8.load_slice(v, t * kv + at + j).fma(w, std.simd.f32x8.load_slice(acc, lane + j)).store_slice(mut acc, lane + j)
+            j += 8
+        }
+        while j < head {
+            acc[lane + j] = v[t * kv + at + j].fma(p[t], acc[lane + j])
+            j += 1
+        }
+    }
+    for j in 0..head {
+        let s: [f32; 8] = [0.0; 8]
+        for l in 0..8u64 {
+            s[l] = if lanes == 8 { acc[l * head + j] } else {
+                (acc[l * head + j] + acc[(l + 16) * head + j]) + (acc[(l + 8) * head + j] + acc[(l + 24) * head + j])
+            }
+        }
+        out[j] = if lanes == 8 { ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7])) } else {
+            ((s[0] + s[4]) + (s[1] + s[5])) + ((s[2] + s[6]) + (s[3] + s[7]))
+        }
+    }
+}
+
+/// `attend` with every sum in llama.cpp's CPU order, so the result has the same bits. The
+/// order depends on how many tokens are new, as it does in llama.cpp.
+pub fn attend_ggml(q: [f32], k: [f32], v: [f32], embed: u64, heads: u64, kv_heads: u64, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires heads > 0 && kv_heads > 0 && embed > 0 && embed % heads == 0 && q.len() % embed == 0 && q.len() == out.len() {
+    let head = embed / heads
+    let kv = head * kv_heads
+    let total = k.len() / kv
+    let new = q.len() / embed
+    let lanes: u64 = if new >= 2 && head % 4 == 0 { 8 } else { 32 }
+    if workers <= 1 || q.len() * total < PAR_MIN {
+        let acc = Vec.filled(lanes * head, 0.0f32)
+        for i in 0..new * heads {
+            attend_head_ggml(q[i * head..(i + 1) * head], k, v, kv, i % heads / (heads / kv_heads) * head, total - new + i / heads + 1, lanes, mut acc, mut out[i * head..(i + 1) * head])
+        }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, head, |i: u64, mut ch: [f32]| -> () {
+        let acc = Vec.filled(lanes * head, 0.0f32)
+        attend_head_ggml(q[i * head..(i + 1) * head], k, v, kv, i % heads / (heads / kv_heads) * head, total - new + i / heads + 1, lanes, mut acc, mut ch)
+    })
+}

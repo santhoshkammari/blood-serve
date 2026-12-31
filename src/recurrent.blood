@@ -1,0 +1,392 @@
+// Copied from github.com/jesposito/hemogoblin (MIT, Copyright (c) 2026 Jed Esposito, commit af2e957), engine/eng-q4-recurrent/recurrent.blood.
+// See THIRD_PARTY.md. Changes for blood-serve are marked "blood-serve".
+/// A cache tracks each sequence and execution slot independently, even when
+/// several loop passes use the same physical weights.
+namespace recurrent
+
+@derive(Copy, Eq)
+pub enum Family { Qwen4Exp, Qwen35 }
+
+@derive(Copy, Eq)
+pub enum Arithmetic { Exact, Ggml }
+
+@derive(Copy)
+pub struct Config {
+    pub family: Family,
+    pub embed: u64,
+    pub head_size: u64,
+    pub key_heads: u64,
+    pub value_heads: u64,
+    pub norm_eps: f32,
+}
+
+/// Input projections can stay in mapped storage behind forward.Mat.
+@derive(Copy)
+pub enum Projections<M> {
+    Fused { qkvz: M, beta_alpha: M },
+    Separate { qkv: M, z: M, beta: M, alpha: M },
+}
+
+/// Four taps per raw QKV channel, oldest first. The decay coefficients
+/// and time biases have one entry per value head. All heads share norm.
+@derive(Copy)
+pub struct Kernel {
+    pub conv: [f32],
+    pub a: [f32],
+    pub dt: [f32],
+    pub norm: [f32],
+}
+
+pub struct Weights<M> {
+    pub inputs: Projections<M>,
+    pub kernel: Kernel,
+    pub out: M,
+}
+
+@derive(Copy, Show)
+pub enum Error { BadConfig, BadShape, BadIndex }
+
+priv struct State {
+    // Three raw QKV rows in chronological order.
+    history: Vec<f32>,
+    // [value head, value channel, key channel] with key contiguous.
+    matrix: Vec<f32>,
+}
+
+pub struct Cache {
+    priv config: Config,
+    priv slots: u64,
+    priv arithmetic: Arithmetic,
+    priv verify_rows: u64,
+    priv counts: Vec<u64>,
+    priv snapshots: Vec<Snapshot>,
+    priv states: Vec<State>,
+    // One token of scratch shared by all slots and sequences.
+    priv qkvz: Vec<f32>,
+    priv beta_alpha: Vec<f32>,
+    priv gated: Vec<f32>,
+    priv convolved: Vec<f32>,
+    priv head: Vec<f32>,
+}
+
+priv fn Config.inner(c: Config) -> u64 { c.head_size * c.value_heads }
+priv fn Config.channels(c: Config) -> u64 { 2 * c.head_size * c.key_heads + c.inner() }
+
+/// Allocate histories on first use so a slot for a full attention block costs no matrix.
+pub fn Cache.new(c: Config, slots: u64, sequences: u64, arithmetic: Arithmetic = .Exact) -> Cache fails { Error } {
+    if slots == 0 || sequences == 0 || c.embed == 0 || c.head_size == 0 || c.key_heads == 0 ||
+        c.value_heads == 0 || c.value_heads % c.key_heads != 0 || !c.norm_eps.is_finite() || c.norm_eps <= 0.0 {
+        fail .BadConfig
+    }
+    // At most three inner widths of QKV, with four convolution taps per channel.
+    // Also bound the table, delta state and widest projection in bytes.
+    let limit = std.u64.MAX / 4
+    if slots > std.u64.MAX / std.mem.size_of<State>() / sequences || c.value_heads > limit / c.head_size / 12 { fail .BadConfig }
+    if c.inner() > limit / c.head_size || c.channels() + c.inner() > limit / c.embed { fail .BadConfig }
+    Cache {
+        config: c, slots, arithmetic, verify_rows: 0, counts: [], snapshots: [],
+        states: Vec.filled(slots * sequences, State { history: [], matrix: [] }),
+        qkvz: Vec.filled(c.channels() + c.inner(), 0.0f32),
+        beta_alpha: Vec.filled(2 * c.value_heads, 0.0f32),
+        gated: Vec.filled(c.inner(), 0.0f32),
+        convolved: Vec.filled(c.channels(), 0.0f32),
+        head: Vec.filled(c.head_size, 0.0f32),
+    }
+}
+
+priv fn Cache.index(cache: Cache, slot: u64, sequence: u64) -> u64 fails { Error } {
+    if slot >= cache.slots || sequence >= cache.states.len() / cache.slots { fail .BadIndex }
+    sequence * cache.slots + slot
+}
+
+/// Forget one slot of one sequence.
+pub fn Cache.reset(mut cache: Cache, slot: u64, sequence: u64) fails { Error } {
+    let i = cache.index(slot, sequence)?
+    cache.states[i] = State { history: [], matrix: [] }
+}
+
+/// Forget every slot of one sequence before reusing its index.
+pub fn Cache.reset_sequence(mut cache: Cache, sequence: u64) fails { Error } {
+    let first = cache.index(0, sequence)?
+    for i in first..first + cache.slots { cache.states[i] = State { history: [], matrix: [] } }
+}
+
+priv fn sigmoid(x: f32) -> f32 { 1.0f32 / (1.0f32 + (-x).exp()) }
+
+priv fn decay(alpha: f32, dt: f32, a: f32, mode: Arithmetic = .Exact) -> f32 {
+    let x = alpha + dt
+    let softplus = if mode == .Ggml {
+        if x > 20.0 { x } else { x.exp().log1p() }
+    } else { std.num.max(x, 0.0f32) + (-x.abs()).exp().log1p() }
+    (a * softplus).exp()
+}
+
+priv fn convolve(raw: [f32], taps: [f32], mut history: [f32], mut out: [f32], mode: Arithmetic = .Exact) {
+    let n = raw.len()
+    for i in 0..n {
+        let j = 4 * i
+        let sum = history[i] * taps[j] + history[n + i] * taps[j + 1] +
+            history[2 * n + i] * taps[j + 2] + raw[i] * taps[j + 3]
+        out[i] = if mode == .Ggml && i < n / 8 * 8 { ggml_silu(sum) } else { forward.silu(sum) }
+        history[i] = history[n + i]
+        history[n + i] = history[2 * n + i]
+        history[2 * n + i] = raw[i]
+    }
+}
+
+priv fn normalize(family: Family, eps: f32, mut x: [f32], mode: Arithmetic = .Exact) {
+    let sum: f64 = 0.0
+    for i in 0..x.len() { sum += (x[i] * x[i]).to_f64() }
+    if mode == .Ggml && family == .Qwen4Exp {
+        // models/models.h builds L2 as an RMS normalization then a separate scale.
+        let n = x.len().to_f32()
+        let gain = 1.0f32 / ((sum / n.to_f64()).to_f32() + eps / n).sqrt()
+        let post = 1.0f32 / n.sqrt()
+        for i in 0..x.len() { x[i] = x[i] * gain * post }
+        return
+    }
+    let denominator = match family {
+        .Qwen4Exp => (sum.to_f32() + eps).sqrt(),
+        .Qwen35 => std.num.max(sum.to_f32().sqrt(), eps),
+    }
+    let scale = 1.0f32 / denominator
+    for i in 0..x.len() { x[i] *= scale }
+}
+
+// Each value row depends only on itself. Decay before predicting v,
+// then read with q after applying the rank-one correction.
+priv fn delta(q: [f32], k: [f32], v: [f32], b: f32, keep: f32, mut matrix: [f32], mut out: [f32], mode: Arithmetic = .Exact) {
+    let n = q.len()
+    let scale = 1.0f32 / n.to_f32().sqrt()
+    for i in 0..n {
+        let row = i * n
+        for j in 0..n { matrix[row + j] *= keep }
+        if mode == .Ggml {
+            let correction = b * (v[i] - ggml_dot(matrix[row..row + n], k))
+            for j in 0..n { matrix[row+j] = k[j].fma(correction, matrix[row+j]) }
+            out[i] = ggml_dot(matrix[row..row + n], q) * scale
+            continue
+        }
+        let d = b * (v[i] - forward.dot(matrix[row..row + n], k))
+        for j in 0..n { matrix[row + j] += d * k[j] }
+        out[i] = forward.dot(matrix[row..row + n], q) * scale
+    }
+}
+
+priv fn gate(c: Config, x: [f32], norm: [f32], z: [f32], mut out: [f32], mode: Arithmetic = .Exact) {
+    forward.rms_norm(x, norm, c.norm_eps, mut out)
+    for i in 0..out.len() {
+        out[i] *= match c.family {
+            .Qwen4Exp => sigmoid(z[i]),
+            .Qwen35 => if mode == .Ggml && i < z.len() / 8 * 8 { ggml_silu(z[i]) } else { forward.silu(z[i]) },
+        }
+    }
+}
+
+priv fn update(c: Config, kernel: Kernel, mut state: State, qkvz: [f32], ba: [f32],
+    mut conv: [f32], mut head: [f32], mut out: [f32], mode: Arithmetic) {
+    let d = c.head_size
+    let keys = c.key_heads * d
+    let n = c.channels()
+    if state.history.is_empty() {
+        state.history = Vec.filled(3 * n, 0.0f32)
+        state.matrix = Vec.filled(c.inner() * d, 0.0f32)
+    }
+    convolve(qkvz[0..n], kernel.conv, mut state.history, mut conv, mode)
+    for h in 0..2 * c.key_heads { normalize(c.family, c.norm_eps, mut conv[h * d..(h + 1) * d], mode) }
+    let group = c.value_heads / c.key_heads
+    for h in 0..c.value_heads {
+        // blood-serve: transformers' Qwen4Moe repeat_interleaves the key heads, so value head
+        // h reads key head h / group, not h % key_heads. Verified against the BF16 reference.
+        let q = (h / group) * d
+        let k = keys + q
+        let at = h * d
+        let v = 2 * keys + at
+        let keep = decay(ba[c.value_heads + h], kernel.dt[h], kernel.a[h], mode)
+        delta(conv[q..q + d], conv[k..k + d], conv[v..v + d], sigmoid(ba[h]), keep,
+            mut state.matrix.slice_mut(at * d, (at + d) * d), mut head, mode)
+        gate(c, head, kernel.norm, qkvz[n + at..n + at + d], mut out[at..at + d], mode)
+    }
+}
+
+priv fn Kernel.check(w: Kernel, c: Config) fails { Error } {
+    if w.conv.len() != c.channels() * 4 || w.dt.len() != c.value_heads ||
+        w.a.len() != c.value_heads || w.norm.len() != c.head_size { fail .BadShape }
+}
+
+/// One already projected token. Supply contiguous Q,K,V,Z and beta,alpha.
+/// Returns the gated heads in out for a caller that applies its own ssm_out.
+pub fn Cache.step(mut cache: Cache, slot: u64, sequence: u64, kernel: Kernel,
+    qkvz: [f32], beta_alpha: [f32], mut out: [f32]) fails { Error } {
+    let index = cache.index(slot, sequence)?
+    let c = cache.config
+    kernel.check(c)?
+    if qkvz.len() != c.channels() + c.inner() || beta_alpha.len() != 2 * c.value_heads ||
+        out.len() != c.inner() { fail .BadShape }
+    if cache.verify_rows != 0 { cache.record(slot)? }
+    update(c, kernel, mut cache.states[index], qkvz, beta_alpha, mut cache.convolved, mut cache.head, mut out, cache.arithmetic)
+}
+
+priv fn check_matrix<M: forward.Mat>(m: M, inputs: u64, outputs: u64) fails { Error } {
+    if m.inputs() != inputs || m.outputs() != outputs { fail .BadShape }
+}
+
+priv fn check_projections<M: forward.Mat>(p: Projections<M>, c: Config) fails { Error } {
+    match p {
+        .Fused { qkvz, beta_alpha } => {
+            check_matrix(qkvz, c.embed, c.channels() + c.inner())?
+            check_matrix(beta_alpha, c.embed, 2 * c.value_heads)?
+        },
+        .Separate { qkv, z, beta, alpha } => {
+            check_matrix(qkv, c.embed, c.channels())?
+            check_matrix(z, c.embed, c.inner())?
+            check_matrix(beta, c.embed, c.value_heads)?
+            check_matrix(alpha, c.embed, c.value_heads)?
+        },
+    }
+}
+
+priv fn project<M: forward.Mat>(p: Projections<M>, c: Config, x: [f32], mut qkvz_row: [f32], mut ba: [f32], workers: u64)
+    needs { std.tasks.Tasks } {
+    match p {
+        .Fused { qkvz, beta_alpha } => {
+            forward.apply(qkvz, x, 0, mut qkvz_row, workers)
+            forward.apply(beta_alpha, x, 0, mut ba, workers)
+        },
+        .Separate { qkv, z, beta, alpha } => {
+            let n = c.channels()
+            let h = c.value_heads
+            forward.apply(qkv, x, 0, mut qkvz_row[0..n], workers)
+            forward.apply(z, x, 0, mut qkvz_row[n..n + c.inner()], workers)
+            forward.apply(beta, x, 0, mut ba[0..h], workers)
+            forward.apply(alpha, x, 0, mut ba[h..2 * h], workers)
+        },
+    }
+}
+
+/// Consume consecutive embed-wide input rows for one sequence. Write one
+/// ssm_out row per token. The same projection and update run for any chunk size.
+pub fn Cache.eval<M: forward.Mat>(mut cache: Cache, slot: u64, sequence: u64, w: Weights<M>, x: [f32], mut out: [f32], workers: u64 = 1)
+    needs { std.tasks.Tasks } fails { Error } {
+    let index = cache.index(slot, sequence)?
+    let c = cache.config
+    w.kernel.check(c)?
+    check_projections(w.inputs, c)?
+    check_matrix(w.out, c.inner(), c.embed)?
+    if x.len() % c.embed != 0 || out.len() != x.len() { fail .BadShape }
+    if x.is_empty() { return }
+    if cache.verify_rows != 0 && x.len() / c.embed > cache.verify_rows - cache.counts[slot] { fail .BadShape }
+    let threads = std.num.clamp(workers, 1, 4)
+    for t in 0..x.len() / c.embed {
+        let i = t * c.embed
+        project(w.inputs, c, x[i..i + c.embed], mut cache.qkvz, mut cache.beta_alpha, threads)
+        if cache.verify_rows != 0 { cache.record(slot)? }
+        update(c, w.kernel, mut cache.states[index], cache.qkvz, cache.beta_alpha,
+            mut cache.convolved, mut cache.head, mut cache.gated, cache.arithmetic)
+        forward.apply(w.out, cache.gated, 0, mut out[i..i + c.embed], threads)
+    }
+}
+
+/// A single recurrent slot, independent of the cache's scratch and other slots.
+pub struct Snapshot {
+    priv config: Config,
+    priv arithmetic: Arithmetic,
+    priv state: State,
+}
+
+/// Payload only. An unused slot takes no matrix or history space.
+pub fn Snapshot.bytes(s: Snapshot) -> u64 { (s.state.history.len() + s.state.matrix.len()) * 4 }
+
+pub fn Cache.snapshot(cache: Cache, slot: u64, sequence: u64) -> Snapshot fails { Error } {
+    let i = cache.index(slot, sequence)?
+    Snapshot { config: cache.config, arithmetic: cache.arithmetic, state: cache.states[i].clone() }
+}
+
+pub fn Cache.restore(mut cache: Cache, slot: u64, sequence: u64, move snapshot: Snapshot) fails { Error } {
+    let i = cache.index(slot, sequence)?
+    let c = cache.config
+    let d = snapshot.config
+    if cache.verify_rows != 0 || c.family != d.family || c.key_heads != d.key_heads ||
+        c.value_heads != d.value_heads || c.head_size != d.head_size || c.embed != d.embed ||
+        c.norm_eps != d.norm_eps || cache.arithmetic != snapshot.arithmetic { fail .BadConfig }
+    cache.states[i] = move snapshot.state
+}
+
+/// Capture the state before each of n updates per active slot. A verification
+/// transaction operates on one sequence. Slots not visited stay empty.
+pub fn Cache.begin_verify(mut cache: Cache, n: u64) fails { Error } {
+    if cache.verify_rows != 0 || n == 0 || cache.states.len() != cache.slots ||
+        n > std.u64.MAX / std.mem.size_of<Snapshot>() / cache.slots { fail .BadConfig }
+    let empty = Snapshot {
+        config: cache.config, arithmetic: cache.arithmetic, state: State { history: [], matrix: [] },
+    }
+    cache.snapshots = Vec.filled(n * cache.slots, empty)
+    cache.counts = Vec.filled(cache.slots, 0u64)
+    cache.verify_rows = n
+}
+
+pub fn Cache.cancel_verify(mut cache: Cache) {
+    cache.verify_rows = 0
+    cache.counts = []
+    cache.snapshots = []
+}
+
+/// Slot-major, token-minor. Finish clears the transaction even on failure.
+pub fn Cache.finish_verify(mut cache: Cache) -> Vec<Snapshot> fails { Error } {
+    if cache.verify_rows == 0 { fail .BadConfig }
+    defer { cache.cancel_verify() }
+    for count in cache.counts {
+        if count != 0 && count != cache.verify_rows { fail .BadShape }
+    }
+    std.mem.take(mut cache.snapshots)
+}
+
+priv fn Cache.record(mut cache: Cache, slot: u64) fails { Error } {
+    let j = cache.counts[slot]
+    if j >= cache.verify_rows { fail .BadShape }
+    let s = cache.snapshot(slot, 0)?
+    cache.snapshots[slot * cache.verify_rows + j] = move s
+    cache.counts[slot] += 1
+}
+
+// GGML CPU arithmetic at llama.cpp 4066b9d on AVX2, MIT. The range reduction and polynomial
+// match ggml/src/ggml-cpu/vec.h:1280-1326 (Arm optimized routine, LICENSE-ggml).
+// An ulp can move the next projection's Q8_0 activation across a half step.
+priv fn ggml_silu(x: f32) -> f32 {
+    let t = -x
+    let n = t.fma(std.f32.from_bits(0x3fb8aa3b), 12582912.0) - 12582912.0f32
+    if n.abs() > 126.0 || !n.is_finite() { return forward.silu(x) }
+    let r = (-n).fma(std.f32.from_bits(0x35bfbe8e), (-n).fma(std.f32.from_bits(0x3f317200), t))
+    let scale = std.f32.from_bits((n.to_i32() + 127).to_u32() << 23)
+    let sq = r * r
+    let hi = std.f32.from_bits(0x3c072010).fma(r, std.f32.from_bits(0x3d2b9f17))
+    let lo = std.f32.from_bits(0x3e2aaf33).fma(r, std.f32.from_bits(0x3efffedb))
+    let poly = hi.fma(sq, lo).fma(sq, std.f32.from_bits(0x3f7ffff6) * r)
+    x / (1.0f32 + poly.fma(scale, scale))
+}
+
+// ggml_vec_dot_f32 reduces complete 32-element tiles before a scalar tail.
+// The tiny fixture has 16 channels and uses only the tail.
+priv fn ggml_dot(x: [f32], y: [f32]) -> f32 {
+    let a = std.simd.f32x8.splat(0.0)
+    let b = a
+    let c = a
+    let d = a
+    let i: u64 = 0
+    while i + 32 <= x.len() {
+        a = std.simd.f32x8.load_slice(x, i).fma(std.simd.f32x8.load_slice(y, i), a)
+        b = std.simd.f32x8.load_slice(x, i+8).fma(std.simd.f32x8.load_slice(y, i+8), b)
+        c = std.simd.f32x8.load_slice(x, i+16).fma(std.simd.f32x8.load_slice(y, i+16), c)
+        d = std.simd.f32x8.load_slice(x, i+24).fma(std.simd.f32x8.load_slice(y, i+24), d)
+        i += 32
+    }
+    let v = (a + c) + (b + d)
+    let left = (v.lane(0) + v.lane(4)) + (v.lane(1) + v.lane(5))
+    let right = (v.lane(2) + v.lane(6)) + (v.lane(3) + v.lane(7))
+    let sum = left + right
+    while i < x.len() {
+        sum += x[i] * y[i]
+        i += 1
+    }
+    sum
+}

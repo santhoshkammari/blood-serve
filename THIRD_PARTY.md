@@ -59,6 +59,47 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+MIT License
+
+Copyright (c) 2026 Jed Esposito
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+From `github.com/jesposito/hemogoblin` (MIT, Copyright (c) 2026 Jed Esposito, commit af2e957),
+the CPU maths parts, generic over `forward.Mat` and copied into `src/` (each file keeps its
+attribution header; blood-serve edits are marked `blood-serve`):
+
+- `src/forward.blood` — from `engine/eng-forward/forward.blood` (the `Mat` trait, `Dense`, `apply`,
+  `rms_norm`, `dot`, `silu`, `softmax`).
+- `src/ggml.blood` — from `engine/eng-forward/ggml.blood` (`silu_ggml`, `rope_ggml`, `attend_ggml`).
+- `src/variant.blood` — from `engine/eng-forward/variant.blood` (`Variant`, `gelu`).
+- `src/sincosf.blood` — from `engine/eng-forward/sincosf.blood` (`sincos_arm`).
+- `src/q4moe.blood` — from `engine/eng-q4-moe/q4moe.blood` (MoE expert maths).
+- `src/attention.blood` — from `engine/eng-q4-attn/attention.blood` (attention / QSA indexer).
+- `src/recurrent.blood` — from `engine/eng-q4-recurrent/recurrent.blood` (GDN delta rule). Patched:
+  value head `h` now reads key head `h / (value_heads / key_heads)`, matching transformers'
+  `repeat_interleave`, instead of hemogoblin's `h % key_heads`.
+- `src/q4_ple.blood` — from `engine/eng-q4-ple/layer.blood` (the PLE n-gram layer).
+- The linear `std.ReadMap` lifetime pattern in `src/safetensors.blood` (a `linear struct` holding a
+  `Vec.new_linear`, `errdefer` close, `push_linear`) follows `engine/eng-safetensors/model.blood`
+  and `engine/eng-model/model.blood`.
+
 ## Read for reference, not copied
 
 - `github.com/jjang-ai/bloodengine` (MIT) — `native/cuda/spark/spark_qwen4.cuh`, for how a Qwen4

@@ -1,0 +1,223 @@
+// Copied from github.com/jesposito/hemogoblin (MIT, Copyright (c) 2026 Jed Esposito, commit af2e957), engine/eng-q4-ple/layer.blood.
+// See THIRD_PARTY.md. Changes for blood-serve are marked "blood-serve".
+/// Qwen4Exp block 1, immediately before the attention mixer.
+namespace q4_ple
+
+priv const STREAMS: u64 = 4
+priv const HISTORY: u64 = 9
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    HashConfig,
+    WeightShape,
+    InputShape,
+    Row { index: u64 },
+}
+
+/// Decode one row of per_layer_token_embd.weight into out. Keep the mapping
+/// alive throughout the call. The projection never needs the whole table.
+pub trait RowReader {
+    fn read_row(table: Self, index: u64, mut out: [f32]) fails { Error }
+}
+
+/// The three multipliers are ordered newest first. The first half of the
+/// heads use bigrams and the second half use trigrams.
+@derive(Copy)
+pub struct Config {
+    pub eos: u32,
+    pub image: u32 = 0,
+    pub multipliers: [u64],
+    pub offsets: [u64],
+    pub sizes: [u64],
+    pub norm_eps: f32 = 1.0e-6,
+}
+
+/// Borrowed weights in GGUF order, fastest axis first. For stream width D,
+/// key is [D,4D], value [D,D], each norm [D,4] and conv1d [4,4D].
+pub struct Layer<M> {
+    pub config: Config,
+    pub key: M,
+    pub value: M,
+    pub norm_key: [f32],
+    pub norm_query: [f32],
+    pub norm_conv: [f32],
+    pub conv1d: [f32],
+}
+
+@derive(Copy)
+pub struct Context {
+    priv last: Option<u32> = .None,
+    priv older: Option<u32> = .None,
+}
+
+/// Use a fresh State.new() per sequence and layer. Only the token window
+/// resets after EOS. The ring of normalized values continues across EOS.
+pub struct State {
+    priv context: Context = Context {},
+    priv history: Vec<f32> = [],
+    priv oldest: u64 = 0,
+    priv recording: bool = false,
+    priv before: Vec<Context> = [],
+    priv overwritten: Vec<f32> = [],
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Save just the ring row about to be overwritten and the two-token
+/// context at each position. The journal is bounded by the verify batch.
+pub struct Marks {
+    priv before: Vec<Context>,
+    priv overwritten: Vec<f32>,
+}
+
+pub fn Marks.bytes(m: Marks) -> u64 {
+    m.before.len() * std.mem.size_of<Context>() + m.overwritten.len() * 4
+}
+
+pub fn State.begin_verify(mut state: State) { state.recording = true }
+
+pub fn State.finish_verify(mut state: State) -> Marks {
+    state.recording = false
+    Marks { before: std.mem.take(mut state.before), overwritten: std.mem.take(mut state.overwritten) }
+}
+
+/// Restore in reverse order, including batches longer than the ring.
+pub fn State.keep(mut state: State, marks: Marks, kept: u64) fails { Error } {
+    let n = marks.before.len()
+    if n == 0 { return }
+    let width = state.history.len() / HISTORY
+    if kept > n || marks.overwritten.len() != n * width { fail .InputShape }
+    if kept == n { return }
+    state.context = marks.before[kept]
+    for t in 0..n - kept {
+        state.oldest = (state.oldest + HISTORY - 1) % HISTORY
+        let start = (n - t - 1) * width
+        for j in 0..width { state.history[state.oldest * width + j] = marks.overwritten[start + j] }
+    }
+}
+
+pub fn Context.new() -> Context { Context {} }
+
+priv fn validate_hash(c: Config) fails { Error } {
+    if c.multipliers.len() != 3 || c.offsets.len() == 0 || c.offsets.len() % 2 != 0 || c.sizes.len() != c.offsets.len() { fail .HashConfig }
+    for h in 0..c.offsets.len() {
+        if c.sizes[h] == 0 || c.offsets[h] > 2147483647 || c.sizes[h] > 2147483647 - c.offsets[h] { fail .HashConfig }
+    }
+}
+
+priv fn validate<M: forward.Mat>(layer: Layer<M>) -> u64 fails { Error } {
+    let c = layer.config
+    validate_hash(c)?
+    let width = layer.norm_key.len()
+    let d = width / STREAMS
+    if d == 0 || width % STREAMS != 0 || d % c.offsets.len() != 0 || !c.norm_eps.is_finite() || c.norm_eps <= 0.0 ||
+        layer.norm_query.len() != width || layer.norm_conv.len() != width || layer.conv1d.len() != 4 * width ||
+        layer.key.inputs() != d || layer.key.outputs() != width ||
+        layer.value.inputs() != d || layer.value.outputs() != d { fail .WeightShape }
+    d
+}
+
+priv fn indices(c: Config, mut context: Context, token: u32, mut rows: [u64]) {
+    let prev = context.last ?? c.eos
+    let older = if prev == c.eos { c.eos } else { context.older ?? c.eos }
+    let pair = token.to_u64().wrapping_mul(c.multipliers[0]) ^ prev.to_u64().wrapping_mul(c.multipliers[1])
+    let triple = pair ^ older.to_u64().wrapping_mul(c.multipliers[2])
+    for h in 0..c.offsets.len() {
+        let mixed = if h < c.offsets.len() / 2 { pair } else { triple }
+        rows[h] = c.offsets[h] + mixed % c.sizes[h]
+    }
+    context.older = context.last
+    context.last = .Some(token)
+}
+
+/// Advance a copy of the context while preparing a chunk. Commit that
+/// copy after the table reads succeed. Each token selects one row per head.
+pub fn Context.rows(mut context: Context, c: Config, token: u32, mut out: [u64], embedding: bool = false) fails { Error } {
+    if out.len() != c.offsets.len() { fail .InputShape }
+    validate_hash(c)?
+    let image = if c.image == 0 { c.eos } else { c.image }
+    indices(c, mut context, if embedding { image } else { token }, mut out)
+}
+
+priv fn gather<R: RowReader + ?Discard>(table: R, rows: [u64], mut out: [f32]) fails { Error } {
+    let n = out.len() / rows.len()
+    for h in 0..rows.len() {
+        table.read_row(rows[h], mut out[h * n..(h + 1) * n])?
+    }
+}
+
+priv fn gate(score: f32) -> f32 {
+    if score == 0.0 { return 0.5 }
+    let root = std.f32.max(score.abs(), 1.0e-6f32).sqrt()
+    1.0f32 / (1.0f32 + (if score < 0.0 { root } else { -root }).exp())
+}
+
+// Read the three old taps before replacing the oldest row with this one.
+priv fn convolve(mut state: State, taps: [f32], normalized: [f32], gated: [f32], mut x: [f32]) {
+    let a = state.oldest * x.len()
+    let b = (state.oldest + 3) % HISTORY * x.len()
+    let c = (state.oldest + 6) % HISTORY * x.len()
+    if state.recording {
+        for i in 0..x.len() { state.overwritten.push(state.history[a + i]) }
+    }
+    for i in 0..x.len() {
+        let sum = taps[4 * i] * state.history[a + i] + taps[4 * i + 1] * state.history[b + i] +
+            taps[4 * i + 2] * state.history[c + i] + taps[4 * i + 3] * normalized[i]
+        x[i] += gated[i] + forward.silu(sum)
+        state.history[a + i] = normalized[i]
+    }
+    state.oldest = (state.oldest + 1) % HISTORY
+}
+
+/// Add PLE in place to contiguous [token][stream][channel] residuals. Pass
+/// one token for decode. A true embedding flag replaces that id with image
+/// (or EOS if image is zero). Omit the mask for text. A failed read leaves
+/// state and residuals untouched, including tokens earlier in this chunk.
+pub fn apply<R: RowReader + ?Discard, M: forward.Mat>(layer: Layer<M>, table: R, mut state: State, tokens: [u32], mut x: [f32],
+    embeddings: [bool] = [], workers: u64 = 1) needs { std.tasks.Tasks } fails { Error } {
+    let d = validate(layer)?
+    let width = STREAMS * d
+    if x.len() % width != 0 || x.len() / width != tokens.len() ||
+        (embeddings.len() != 0 && embeddings.len() != tokens.len()) ||
+        (state.history.len() != 0 && state.history.len() != HISTORY * width) { fail .InputShape }
+    if tokens.len() == 0 { return }
+
+    let c = layer.config
+    let context = state.context
+    let rows = Vec.filled(c.offsets.len(), 0u64)
+    let original = state.before.len()
+    errdefer { state.before.truncate(original) }
+    let emb = Vec.filled(tokens.len() * d, 0.0f32)
+    for t in 0..tokens.len() {
+        if state.recording { state.before.push(context) }
+        context.rows(c, tokens[t], mut rows, embeddings.len() != 0 && embeddings[t])?
+        gather(table, rows, mut emb.slice_mut(t * d, (t + 1) * d))?
+    }
+
+    let key = Vec.filled(width, 0.0f32)
+    let value = Vec.filled(d, 0.0f32)
+    let threads = std.num.clamp(workers, 1, 4)
+
+    state.context = context
+    if state.history.len() == 0 { state.history = Vec.filled(HISTORY * width, 0.0f32) }
+    let k = Vec.filled(d, 0.0f32)
+    let q = Vec.filled(d, 0.0f32)
+    let gated = Vec.filled(width, 0.0f32)
+    let normalized = Vec.filled(width, 0.0f32)
+    let scale = 1.0f32 / d.to_f32().sqrt()
+    for t in 0..tokens.len() {
+        let input = emb.view_of()[t * d..(t + 1) * d]
+        forward.apply(layer.key, input, 0, mut key, threads)
+        forward.apply(layer.value, input, 0, mut value, threads)
+        for s in 0..STREAMS {
+            let i = s * d
+            let j = t * width + i
+            forward.rms_norm(key.view_of()[i..i + d], layer.norm_key[i..i + d], c.norm_eps, mut k)
+            forward.rms_norm(x[j..j + d], layer.norm_query[i..i + d], c.norm_eps, mut q)
+            let g = gate(forward.dot(k, q) * scale)
+            for p in 0..d { gated[i + p] = value[p] * g }
+            forward.rms_norm(gated.view_of()[i..i + d], layer.norm_conv[i..i + d], c.norm_eps, mut normalized.slice_mut(i, i + d))
+        }
+        convolve(mut state, layer.conv1d, normalized, gated, mut x[t * width..(t + 1) * width])
+    }
+}

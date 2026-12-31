@@ -1,0 +1,77 @@
+// Copied from github.com/jesposito/hemogoblin (MIT, Copyright (c) 2026 Jed Esposito, commit af2e957), engine/eng-forward/variant.blood.
+// See THIRD_PARTY.md. Changes for blood-serve are marked "blood-serve".
+namespace forward
+
+/// Independent switches for a block. The defaults preserve the plain pre-norm pass.
+@derive(Copy)
+pub struct Variant {
+    pub post_attn_norm: bool = false,
+    pub post_ffn_norm: bool = false,
+    pub embedding_scale: f32 = 1.0,
+    pub gelu: bool = false,
+    /// A positive scale multiplies rotated queries before their dot. Zero scales scores as usual.
+    pub query_scale: f32 = 0.0,
+    /// Zero disables the window. The current token counts toward the window.
+    pub sliding_window: u64 = 0,
+    /// Every Nth layer sees all keys. Zero means every layer uses the window.
+    pub window_period: u64 = 0,
+    /// Zero inherits the global base.
+    pub window_rope_base: f32 = 0.0,
+    pub logit_softcap: f32 = 0.0,
+}
+
+priv fn local_layer(v: Variant, layer: u64) -> bool {
+    v.sliding_window > 0 && (v.window_period == 0 || layer % v.window_period != v.window_period - 1)
+}
+
+/// Match ggml's CPU GEGLU table. The input and the table entry each round to half.
+pub fn gelu(x: f32) -> f32 {
+    if x <= -10.0 { return 0.0 }
+    if x >= 10.0 { return x }
+    let h = x.to_f16().to_f32()
+    let z = 0.7978845608028654f32 * h * (1.0f32 + 0.044715f32 * h * h)
+    (0.5f32 * h * (1.0f32 + z.tanh())).to_f16().to_f32()
+}
+
+priv fn softcap(mut row: [f32], cap: f32) {
+    let scale = 1.0f32 / cap
+    for i in 0..row.len() { row[i] = cap * (row[i] * scale).tanh() }
+}
+
+priv fn restricted_head(q: [f32], k: [f32], v: [f32], c: Config, window: u64, prescaled: bool,
+    first: u64, lanes: u64, i: u64, mut row: [f32], mut acc: [f32]) {
+    let head = row.len()
+    let kv = head * c.kv_heads
+    let end = first + i / c.heads + 1
+    let start = if window > 0 && end > window { end - window } else { 0 }
+    let at = i % c.heads / (c.heads / c.kv_heads) * head
+    let query = q[i * head..(i + 1) * head]
+    let keys = k[start * kv..end * kv]
+    let values = v[start * kv..end * kv]
+    if c.attn_ggml {
+        attend_head_ggml(query, keys, values, kv, at, end - start, lanes, mut acc, mut row, prescaled)
+    } else {
+        attend_head(query, keys, values, kv, at, end - start, mut row, prescaled)
+    }
+}
+
+/// Keep absolute positions in Cache so keep(n) also works after a long prefill.
+/// Limit the keys separately for each new token, including when the batch spans the window.
+priv fn restricted_attention(q: [f32], k: [f32], v: [f32], c: Config, window: u64, prescaled: bool,
+    mut out: [f32], workers: u64) needs { std.tasks.Tasks } {
+    let head = width(c)
+    let kv = head * c.kv_heads
+    let count = q.len() / (head * c.heads)
+    let first = k.len() / kv - count
+    let lanes: u64 = if count >= 2 && head % 4 == 0 { 8 } else { 32 }
+    let size = if c.attn_ggml { lanes * head } else { 0 }
+    if workers <= 1 || q.len() * (first + count) < PAR_MIN {
+        let acc = Vec.filled(size, 0.0f32)
+        for i in 0..count * c.heads { restricted_head(q, k, v, c, window, prescaled, first, lanes, i, mut out[i * head..(i + 1) * head], mut acc) }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, head, |i: u64, mut row: [f32]| -> () {
+        let acc = Vec.filled(size, 0.0f32)
+        restricted_head(q, k, v, c, window, prescaled, first, lanes, i, mut row, mut acc)
+    })
+}
