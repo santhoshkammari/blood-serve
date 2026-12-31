@@ -9,8 +9,8 @@
 /// [model-dir] defaults to /disk1/models/Qwen4-35B-A3B.
 namespace blood_serve.check
 
-fn say(s: str) needs { std.os.Libc } {
-    try { std.os.print(s)? } catch { std.os.Errno { .. } => {} }
+fn say(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(s))? } catch { std.sys.IoError { .. } => {} }
 }
 
 fn code_of(e: std.sys.Exit) -> u8 {
@@ -22,14 +22,14 @@ fn code_of(e: std.sys.Exit) -> u8 {
 }
 
 /// Runs a command, prints everything it wrote, returns its exit code (255 if killed).
-fn run_print(cmd: std.sys.Command) -> u8 needs { std.sys.Process, std.os.Libc } {
+fn run_print(cmd: std.sys.Command) -> u8 needs { std.sys.Process, std.sys.Stdio } {
     let r = std.sys.Process.run_status(cmd) catch { _ => { say("run: io error\n"); return 255 } }
     if r.stdout.len() > 0 { say(r.stdout) }
     if r.stderr.len() > 0 { say(r.stderr) }
     code_of(r.status)
 }
 
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() < 1 {
         say("usage: blood run tests/check.blood -- <toolchain> [model-dir]\n")
