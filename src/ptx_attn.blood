@@ -2,12 +2,10 @@
 /// heads, head size 256, partial rotary on channels 0..64 (0.25), an indexer of 4 heads of 128
 /// that pools groups of 4 tokens with a budget of 2048, and the gated output projection.
 /// Weights stay as BF16 bytes on the GPU; every sum is FP32. The maths follows src/attention.blood:
-/// per-head RMS norms, interleaved rope, keep-all selection while the sequence fits the budget
-/// (512 pools is the budget, and a sequence that fits keeps every token), scaled dot-product
-/// attention, and the per-head gate.
-///
-/// Selection past the budget is not in this unit: `run` fails before it launches, so a caller
-/// never gets a silently wrong answer.
+/// per-head RMS norms, interleaved rope, scaled dot-product attention, and the per-head gate.
+/// Past the budget the indexer chooses the `BUDGET / POOL` pools with the highest scores with
+/// the same heap walk as `attention.top_pools` (so the same pools survive equal scores), keeps
+/// their tokens plus the newest tokens of the unfinished pool, and attends over those keys.
 namespace blood_serve.ptx_attn
 
 
@@ -24,6 +22,12 @@ pub const IDX_HEAD: u64 = 128
 pub const POOL: u64 = 4
 pub const BUDGET: u64 = 2048
 pub const EMBED: u64 = 2048
+
+/// The pools the indexer may choose: `BUDGET / POOL`.
+pub const SELPOOLS: u64 = BUDGET / POOL
+/// The most tokens one query keeps: every chosen pool's four tokens plus the three newest
+/// tokens of the unfinished pool.
+pub const MAXKEEP: u64 = BUDGET + POOL - 1
 
 /// Query rows per token: one head's query then its gate, head after head.
 pub const QROWS: u64 = 2 * HEADS * HEAD
@@ -227,69 +231,207 @@ fn pool_program() -> str {
     kern("attn_pool", 11, b)
 }
 
-/// One score per (token, query head, cached key): `dot(q, k) / 16`, plus the row maximum.
-/// Keys and queries are already normed and roped; the keep mask is all ones while the
-/// sequence fits the budget, which `run` checks.
-/// Batch mode (`%d10` != 0): the keys of token `t` are at `kc + seqs[t] * %d9`, and there are
-/// `poss[t] + 1` of them; `%d7` is the sequence numbers, `%d8` the positions.
+/// One indexer score per (token, pool): `sum over the four indexer heads of relu(dot(iq, pooled))`
+/// over 128 channels, times `1 / sqrt(128)`. The query is token `t`'s normed roped indexer query
+/// from `iqbuf`; the pooled row of pool `p` is the row of position `4p + 3` in the sequence's
+/// pooled cache. Pools beyond the token's own count are skipped.
+/// Batch mode (`%d9` != 0): positions from `%d7`, pooled base moves by `seqs[t] * %d8`.
+fn iscore_program() -> str {
+    // %d0 iqbuf, %d1 pooled, %d2 scores, %d3 maxp, %d4 tokens, %d5 len,
+    // %d6 seqs, %d7 poss, %d8 pooled_stride, %d9 mode
+    let b = "mov.u32 %r0, %ctaid.x;\nmov.u32 %r1, %ntid.x;\nmov.u32 %r2, %tid.x;\nmad.lo.u32 %r0, %r1, %r0, %r2;\n"
+    b.push("cvt.u32.u64 %r3, %d4;\ncvt.u32.u64 %r20, %d3;\nmov.u32 %r19, %r20;\nmul.lo.u32 %r4, %r3, %r20;\nsetp.ge.u32 %p0, %r0, %r4;\n@%p0 ret;\n")
+    b.push("div.u32 %r5, %r0, %r20;\nmul.lo.u32 %r6, %r5, %r20;\nsub.u32 %r7, %r0, %r6;\n") // t, p
+    b.push("cvt.u32.u64 %r13, %d5;\nadd.u32 %r13, %r13, %r5;\n") // pos = len + t
+    b.push("mov.u64 %d30, 0;\n")
+    b.push("cvt.u32.u64 %r20, %d9;\nsetp.eq.u32 %p5, %r20, 0;\n@%p5 bra iscore_row;\n")
+    b.push("mul.wide.u32 %d20, %r5, 4;\nadd.u64 %d20, %d7, %d20;\nld.global.u32 %r13, [%d20];\n")
+    b.push("mul.wide.u32 %d20, %r5, 4;\nadd.u64 %d20, %d6, %d20;\nld.global.u32 %r21, [%d20];\n")
+    b.push("cvt.u32.u64 %r22, %d8;\nmul.wide.u32 %d30, %r21, %r22;\n")
+    b.push("iscore_row:\n")
+    b.push("add.u32 %r14, %r13, 1;\nshr.u32 %r14, %r14, 2;\n") // n = (pos + 1) / 4 pools
+    b.push("setp.ge.u32 %p6, %r7, %r14;\n@%p6 ret;\n")
+    // iq base: iqbuf + t * 2048 bytes; pooled row: pooled + seq + (4p + 3) * 512 bytes
+    b.push("mul.wide.u32 %d20, %r5, 2048;\nadd.u64 %d20, %d0, %d20;\n")
+    b.push("add.u32 %r15, %r7, %r7;\nadd.u32 %r15, %r15, %r15;\nadd.u32 %r15, %r15, 3;\n") // 4p + 3
+    b.push("mul.wide.u32 %d21, %r15, 512;\nadd.u64 %d21, %d1, %d21;\nadd.u64 %d21, %d21, %d30;\n")
+    b.push("mov.f32 %f0, 0f00000000;\n")
+    b.push("mov.u32 %r16, 0;\n") // head
+    b.push("headloop:\n")
+    b.push("mov.u64 %d22, %d20;\n")
+    b.push("mov.u64 %d23, %d21;\nmov.f32 %f1, 0f00000000;\nmov.u32 %r17, 128;\n")
+    b.push("dotloop:\n")
+    b.push("ld.global.f32 %f2, [%d22];\nld.global.f32 %f3, [%d23];\nfma.rn.f32 %f1, %f2, %f3, %f1;\n")
+    b.push("add.u64 %d22, %d22, 4;\nadd.u64 %d23, %d23, 4;\n")
+    b.push("sub.u32 %r17, %r17, 1;\nsetp.ne.u32 %p1, %r17, 0;\n@%p1 bra dotloop;\n")
+    b.push("max.f32 %f1, %f1, 0f00000000;\nadd.rn.f32 %f0, %f0, %f1;\n")
+    b.push("add.u64 %d20, %d20, 512;\nadd.u32 %r16, %r16, 1;\nsetp.ne.u32 %p2, %r16, 4;\n@%p2 bra headloop;\n")
+    b.push("sqrt.rn.f32 %f2, 0f42800000;\ndiv.rn.f32 %f2, 0f3F800000, %f2;\nmul.rn.f32 %f0, %f0, %f2;\n")
+    // scores[t * maxp + p]
+    b.push("mul.lo.u32 %r18, %r5, %r19;\nadd.u32 %r18, %r18, %r7;\nshl.b32 %r18, %r18, 2;\n")
+    b.push("cvt.u64.u32 %d22, %r18;\nadd.u64 %d22, %d2, %d22;\nst.global.f32 [%d22], %f0;\n")
+    kern("attn_iscore", 10, b)
+}
+
+/// One `attention.settle` call on the 512-wide heap at `%d23`, token scores at `%d25`:
+/// hole `%r24`, value `%r27`. Same walk as `attention.settle`, so the same pools survive ties.
+/// Ends with `bra $done`; `$done` and the sift labels must be unique in the program.
+fn settle_ptx(sfx: str) -> str {
+    let s = ""
+    s.push("mov.u32 %r28, %r24;\nmov.u32 %r25, %r24;\nmov.u32 %r26, %r24;\n") // top, at, child
+    s.push("sift${sfx}:\nsetp.ge.u32 %p7, %r26, 255;\n@%p7 bra odd${sfx};\n")
+    s.push("add.u32 %r26, %r26, 1;\nshl.b32 %r26, %r26, 1;\n") // child = 2 * (child + 1)
+    s.push("mul.wide.u32 %d26, %r26, 4;\nadd.u64 %d27, %d23, %d26;\n")
+    s.push("ld.global.u32 %r29, [%d27];\nsub.u64 %d28, %d27, 4;\nld.global.u32 %r30, [%d28];\n")
+    s.push("mul.wide.u32 %d28, %r29, 4;\nadd.u64 %d29, %d25, %d28;\nld.global.f32 %f1, [%d29];\n")
+    s.push("mul.wide.u32 %d28, %r30, 4;\nadd.u64 %d29, %d25, %d28;\nld.global.f32 %f2, [%d29];\n")
+    s.push("setp.gt.f32 %p8, %f1, %f2;\n@%p8 sub.u32 %r26, %r26, 1;\n")
+    s.push("mul.wide.u32 %d26, %r26, 4;\nadd.u64 %d27, %d23, %d26;\nld.global.u32 %r29, [%d27];\n")
+    s.push("mul.wide.u32 %d28, %r25, 4;\nadd.u64 %d29, %d23, %d28;\nst.global.u32 [%d29], %r29;\nmov.u32 %r25, %r26;\n")
+    s.push("bra sift${sfx};\n")
+    s.push("odd${sfx}:\nsetp.ne.u32 %p7, %r26, 255;\n@%p7 bra up${sfx};\n")
+    s.push("mov.u32 %r26, 512;\nld.global.u32 %r29, [%d23+2044];\n") // heap[511] = heap[child - 1]
+    s.push("mul.wide.u32 %d28, %r25, 4;\nadd.u64 %d29, %d23, %d28;\nst.global.u32 [%d29], %r29;\nmov.u32 %r25, 511;\n")
+    s.push("up${sfx}:\nsetp.le.u32 %p7, %r25, %r28;\n@%p7 bra done${sfx};\n")
+    s.push("sub.u32 %r29, %r25, 1;\nshr.u32 %r29, %r29, 1;\n") // (at - 1) / 2
+    s.push("upl${sfx}:\nmul.wide.u32 %d26, %r29, 4;\nadd.u64 %d27, %d23, %d26;\nld.global.u32 %r30, [%d27];\n")
+    s.push("mul.wide.u32 %d28, %r30, 4;\nadd.u64 %d29, %d25, %d28;\nld.global.f32 %f1, [%d29];\n")
+    s.push("mul.wide.u32 %d28, %r27, 4;\nadd.u64 %d29, %d25, %d28;\nld.global.f32 %f2, [%d29];\n")
+    s.push("setp.le.f32 %p8, %f1, %f2;\n@%p8 bra done${sfx};\n")
+    s.push("mul.wide.u32 %d26, %r25, 4;\nadd.u64 %d27, %d23, %d26;\nst.global.u32 [%d27], %r30;\nmov.u32 %r25, %r29;\n")
+    s.push("bra up${sfx};\n")
+    s.push("done${sfx}:\nmul.wide.u32 %d26, %r27, 4;\nadd.u64 %d27, %d23, %d26;\nst.global.u32 [%d27], %r27;\n")
+    s
+}
+
+/// The choice past the budget: per token, the `BUDGET / POOL` pools with the highest scores,
+/// walked exactly as `attention.top_pools` does (a min-heap over pools in order, so the pools
+/// that survive equal scores are the same), expanded to their four tokens, plus the newest
+/// `pos % 4 + 1` tokens outside the pools. Writes `kept[t][0..cnt]` token indices in
+/// increasing order and `counts[t] = cnt`. One thread per token.
+/// Scratch per token: 512 u32 heap, then 128 u32 bitmap (2560 bytes).
+/// Batch mode (`%d7` != 0): positions from `%d6`.
+fn sel_program() -> str {
+    // %d0 scores, %d1 scratch, %d2 kept, %d3 counts, %d4 len, %d5 tokens,
+    // %d6 poss, %d7 mode, %d8 maxp
+    let b = place("%d5")
+    b.push("cvt.u32.u64 %r19, %d8;\n")
+    b.push("cvt.u32.u64 %r13, %d4;\nadd.u32 %r13, %r13, %r0;\nmov.u64 %d30, 0;\n")
+    b.push("cvt.u32.u64 %r20, %d7;\nsetp.eq.u32 %p5, %r20, 0;\n@%p5 bra sel_row;\n")
+    b.push("mul.wide.u32 %d20, %r0, 4;\nadd.u64 %d20, %d6, %d20;\nld.global.u32 %r13, [%d20];\n")
+    b.push("sel_row:\n")
+    b.push("mul.lo.u32 %r21, %r0, %r19;\nshl.b32 %r21, %r21, 2;\ncvt.u64.u32 %d25, %r21;\nadd.u64 %d25, %d0, %d25;\n")
+    b.push("mul.wide.u32 %d26, %r0, 2560;\nadd.u64 %d23, %d1, %d26;\nadd.u64 %d24, %d23, 2048;\n")
+    b.push("mul.wide.u32 %d22, %r0, 8204;\nadd.u64 %d22, %d2, %d22;\n")
+    b.push("add.u32 %r14, %r13, 1;\nshr.u32 %r14, %r14, 2;\n") // n = (pos + 1) / 4
+    b.push("setp.gt.u32 %p6, %r14, 512;\n@%p6 bra heapA;\n")
+    // The sequence still fits: every pool and the tail stay.
+    b.push("mov.u32 %r15, 0;\nmov.u32 %r6, 0;\n")
+    b.push("allA:\nshl.b32 %r16, %r15, 2;\nmul.wide.u32 %d27, %r6, 4;\nadd.u64 %d28, %d22, %d27;\n")
+    b.push("st.global.u32 [%d28], %r16;\nadd.u32 %r17, %r16, 1;\nst.global.u32 [%d28+4], %r17;\n")
+    b.push("add.u32 %r17, %r17, 1;\nst.global.u32 [%d28+8], %r17;\nadd.u32 %r17, %r17, 1;\n")
+    b.push("st.global.u32 [%d28+12], %r17;\nadd.u32 %r6, %r6, 4;\n")
+    b.push("add.u32 %r15, %r15, 1;\nsetp.ne.u32 %p5, %r15, %r14;\n@%p5 bra allA;\nbra tailA;\n")
+    // Past the budget: the heap walk of attention.top_pools.
+    b.push("heapA:\nmov.u32 %r15, 0;\n")
+    b.push("hinitA:\nmul.wide.u32 %d27, %r15, 4;\nadd.u64 %d28, %d23, %d27;\nst.global.u32 [%d28], %r15;\n")
+    b.push("add.u32 %r15, %r15, 1;\nsetp.ne.u32 %p5, %r15, 512;\n@%p5 bra hinitA;\n")
+    b.push("mov.u32 %r24, 255;\nmhA:\n")
+    b.push("mul.wide.u32 %d27, %r24, 4;\nadd.u64 %d28, %d23, %d27;\nld.global.u32 %r27, [%d28];\n")
+    b.push("${settle_ptx("A")}\n")
+    b.push("bra mendA;\nmendA:\nsetp.eq.u32 %p5, %r24, 0;\n@%p5 bra scanA;\nsub.u32 %r24, %r24, 1;\nbra mhA;\n")
+    b.push("scanA:\nmul.wide.u32 %d27, %r15, 4;\nadd.u64 %d28, %d25, %d27;\nld.global.f32 %f1, [%d28];\n")
+    b.push("ld.global.u32 %r29, [%d23];\nmul.wide.u32 %d27, %r29, 4;\nadd.u64 %d28, %d25, %d27;\nld.global.f32 %f2, [%d28];\n")
+    b.push("setp.le.f32 %p5, %f1, %f2;\n@%p5 bra scancontA;\nmov.u32 %r24, 0;\nmov.u32 %r27, %r15;\n")
+    b.push("${settle_ptx("B")}\n")
+    b.push("bra mendB;\nmendB:\n")
+    b.push("scancontA:\nadd.u32 %r15, %r15, 1;\nsetp.ne.u32 %p5, %r15, %r14;\n@%p5 bra scanA;\n")
+    // Bitmap of the chosen pools.
+    b.push("mov.u32 %r15, 0;\nmov.u32 %r29, 0;\nbclrA:\nmul.wide.u32 %d27, %r15, 4;\nadd.u64 %d28, %d24, %d27;\n")
+    b.push("st.global.u32 [%d28], %r29;\nadd.u32 %r15, %r15, 1;\nsetp.ne.u32 %p5, %r15, 128;\n@%p5 bra bclrA;\n")
+    b.push("mov.u32 %r15, 0;\nbsetA:\nmul.wide.u32 %d27, %r15, 4;\nadd.u64 %d28, %d23, %d27;\nld.global.u32 %r29, [%d28];\n")
+    b.push("shr.u32 %r30, %r29, 5;\nand.b32 %r31, %r29, 31;\nmov.u32 %r7, 1;\nshl.b32 %r7, %r7, %r31;\n")
+    b.push("mul.wide.u32 %d26, %r30, 4;\nadd.u64 %d28, %d24, %d26;\nld.global.u32 %r6, [%d28];\nor.b32 %r6, %r6, %r7;\n")
+    b.push("st.global.u32 [%d28], %r6;\nadd.u32 %r15, %r15, 1;\nsetp.ne.u32 %p5, %r15, 512;\n@%p5 bra bsetA;\n")
+    // Kept tokens in increasing order: each chosen pool's four tokens, then the tail.
+    b.push("mov.u32 %r15, 0;\nmov.u32 %r6, 0;\nkeepA:\nshr.u32 %r30, %r15, 5;\nand.b32 %r31, %r15, 31;\n")
+    b.push("mov.u32 %r7, 1;\nshl.b32 %r7, %r7, %r31;\nmul.wide.u32 %d26, %r30, 4;\nadd.u64 %d28, %d24, %d26;\n")
+    b.push("ld.global.u32 %r29, [%d28];\nand.b32 %r29, %r29, %r7;\nsetp.eq.u32 %p5, %r29, 0;\n@%p5 bra keepcontA;\n")
+    b.push("shl.b32 %r17, %r15, 2;\nmul.wide.u32 %d27, %r6, 4;\nadd.u64 %d28, %d22, %d27;\n")
+    b.push("st.global.u32 [%d28], %r17;\nadd.u32 %r29, %r17, 1;\nst.global.u32 [%d28+4], %r29;\n")
+    b.push("add.u32 %r29, %r29, 1;\nst.global.u32 [%d28+8], %r29;\nadd.u32 %r29, %r29, 1;\n")
+    b.push("st.global.u32 [%d28+12], %r29;\nadd.u32 %r6, %r6, 4;\n")
+    b.push("keepcontA:\nadd.u32 %r15, %r15, 1;\nsetp.ne.u32 %p5, %r15, %r14;\n@%p5 bra keepA;\n")
+    b.push("tailA:\nadd.u32 %r16, %r13, 1;\nand.b32 %r16, %r16, 3;\nmov.u32 %r17, 0;\n")
+    b.push("tailloopA:\nsub.u32 %r29, %r13, %r17;\nmul.wide.u32 %d27, %r6, 4;\nadd.u64 %d28, %d22, %d27;\n")
+    b.push("st.global.u32 [%d28], %r29;\nadd.u32 %r6, %r6, 1;\nadd.u32 %r17, %r17, 1;\n")
+    b.push("setp.ne.u32 %p5, %r17, %r16;\n@%p5 bra tailloopA;\n")
+    b.push("mul.wide.u32 %d27, %r0, 4;\nadd.u64 %d28, %d3, %d27;\nst.global.u32 [%d28], %r6;\n")
+    kern("attn_sel", 9, b)
+}
+
+/// One score per (token, query head, kept key): `dot(q, k) / 16`, plus the kept row maximum.
+/// Keys and queries are already normed and roped; the kept keys are the `counts[t]` token
+/// indices of `kept[t]`, which `attn_sel` chose (all of them while the sequence fits the
+/// budget). Probabilities are packed: `probs[(t * 16 + h) * MAXKEEP + j]`, `j < counts[t]`.
+/// Batch mode (`%d10` != 0): the keys of sequence `seqs[t]` are at `kc + seqs[t] * %d9`;
+/// `%d7` is the sequence numbers, `%d8` the positions.
 fn scores_program() -> str {
     // %d0 qn, %d1 kc, %d2 probs, %d3 pmax, %d4 len, %d5 tokens, %d6 slots,
-    // %d7 seqs, %d8 poss, %d9 k_slot_stride, %d10 mode
+    // %d7 seqs, %d8 poss, %d9 k_slot_stride, %d10 mode, %d11 kept, %d12 counts
     let b = place("%d5")
     b.push("div.u32 %r4, %r0, 16;\nmul.lo.u32 %r5, %r4, 16;\nsub.u32 %r6, %r0, %r5;\n")
+    b.push("mul.wide.u32 %d13, %r4, 4;\nadd.u64 %d13, %d12, %d13;\nld.global.u32 %r13, [%d13];\n")
+    b.push("mul.wide.u32 %d19, %r4, 8204;\nadd.u64 %d19, %d11, %d19;\n")
     b.push("mul.wide.u32 %d12, %r4, 16384;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d13, %r6, 1024;\nadd.u64 %d12, %d12, %d13;\n")
-    b.push("cvt.u32.u64 %r13, %d4;\nadd.u32 %r13, %r13, %r4;\nadd.u32 %r13, %r13, 1;\n")
     b.push("mov.u64 %d30, 0;\n")
     b.push("cvt.u32.u64 %r20, %d10;\nsetp.eq.u32 %p4, %r20, 0;\n@%p4 bra scores_row;\n")
-    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d8, %d20;\nld.global.u32 %r13, [%d20];\nadd.u32 %r13, %r13, 1;\n")
-    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d7, %d20;\nld.global.u32 %r21, [%d20];\n")
+    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d8, %d20;\nld.global.u32 %r21, [%d20];\n")
     b.push("cvt.u32.u64 %r22, %d9;\nmul.wide.u32 %d30, %r21, %r22;\n")
     b.push("scores_row:\n")
     b.push("div.u32 %r14, %r6, 8;\nmul.lo.u32 %r14, %r14, 1024;\ncvt.u64.u32 %d14, %r14;\n")
+    b.push("add.u32 %r17, %r5, %r6;\nmul.lo.u32 %r18, %r17, 2051;\nshl.b32 %r18, %r18, 2;\ncvt.u64.u32 %d18, %r18;\nadd.u64 %d18, %d2, %d18;\n")
     b.push("mov.f32 %f0, 0fFF800000;\nmov.u32 %r15, 0;\n")
     b.push("keyloop:\n")
-    b.push("mul.wide.u32 %d15, %r15, 2048;\nadd.u64 %d15, %d1, %d15;\nadd.u64 %d15, %d15, %d14;\nadd.u64 %d15, %d15, %d30;\n")
+    b.push("mul.wide.u32 %d20, %r15, 4;\nadd.u64 %d20, %d19, %d20;\nld.global.u32 %r20, [%d20];\n")
+    b.push("mul.wide.u32 %d15, %r20, 2048;\nadd.u64 %d15, %d1, %d15;\nadd.u64 %d15, %d15, %d14;\nadd.u64 %d15, %d15, %d30;\n")
     b.push("mov.u64 %d16, %d15;\nmov.u64 %d17, %d12;\nmov.f32 %f1, 0f00000000;\nmov.u32 %r16, 256;\n")
     b.push("dotloop:\n")
     b.push("ld.global.f32 %f2, [%d17];\nld.global.f32 %f3, [%d16];\nfma.rn.f32 %f1, %f2, %f3, %f1;\n")
     b.push("add.u64 %d17, %d17, 4;\nadd.u64 %d16, %d16, 4;\n")
     b.push("sub.u32 %r16, %r16, 1;\nsetp.ne.u32 %p1, %r16, 0;\n@%p1 bra dotloop;\n")
     b.push("mul.rn.f32 %f1, %f1, 0f3D800000;\n")
-    b.push("add.u32 %r17, %r5, %r6;\n")
-    b.push("cvt.u32.u64 %r18, %d6;\n")
-    b.push("mul.lo.u32 %r19, %r17, %r18;\nadd.u32 %r19, %r19, %r15;\nshl.b32 %r19, %r19, 2;\n")
-    b.push("cvt.u64.u32 %d18, %r19;\nadd.u64 %d18, %d2, %d18;\nst.global.f32 [%d18], %f1;\n")
+    b.push("mul.wide.u32 %d20, %r15, 4;\nadd.u64 %d20, %d18, %d20;\nst.global.f32 [%d20], %f1;\n")
     b.push("max.f32 %f0, %f1, %f0;\n")
     b.push("add.u32 %r15, %r15, 1;\nsetp.ne.u32 %p3, %r15, %r13;\n@%p3 bra keyloop;\n")
-    b.push("add.u32 %r17, %r5, %r6;\n")
     b.push("mul.wide.u32 %d18, %r17, 4;\nadd.u64 %d18, %d3, %d18;\nst.global.f32 [%d18], %f0;\n")
-    kern("attn_scores", 11, b)
+    kern("attn_scores", 13, b)
 }
 
 /// Softmax over the kept keys and the value sum: one thread 64 output channels of one head.
-/// Batch mode (`%d10` != 0): the values of token `t` are at `vc + seqs[t] * %d9`, and there
-/// are `poss[t] + 1` of them; `%d7` is the sequence numbers, `%d8` the positions.
+/// The kept keys are the `counts[t]` token indices of `kept[t]`, packed as the probabilities.
+/// Batch mode (`%d10` != 0): the values of sequence `seqs[t]` are at `vc + seqs[t] * %d9`;
+/// `%d7` is the sequence numbers, `%d8` the positions.
 fn out_program() -> str {
     // %d0 probs, %d1 pmax, %d2 vc, %d3 att, %d4 len, %d5 tokens, %d6 slots,
-    // %d7 seqs, %d8 poss, %d9 v_slot_stride, %d10 mode
+    // %d7 seqs, %d8 poss, %d9 v_slot_stride, %d10 mode, %d11 kept, %d12 counts
     let b = place("%d5")
     b.push("div.u32 %r4, %r0, 64;\nrem.u32 %r5, %r0, 64;\ndiv.u32 %r6, %r5, 4;\nrem.u32 %r7, %r5, 4;\n")
+    b.push("mul.wide.u32 %d13, %r4, 4;\nadd.u64 %d13, %d12, %d13;\nld.global.u32 %r13, [%d13];\n")
     b.push("mul.wide.u32 %d12, %r4, 16384;\nadd.u64 %d12, %d3, %d12;\nmul.wide.u32 %d13, %r6, 1024;\nadd.u64 %d12, %d12, %d13;\n")
     b.push("mul.wide.u32 %d13, %r7, 256;\nadd.u64 %d12, %d12, %d13;\n")
     b.push("div.u32 %r8, %r6, 8;\nmul.lo.u32 %r8, %r8, 1024;\nmul.lo.u32 %r7, %r7, 256;\n")
-    b.push("cvt.u32.u64 %r13, %d4;\nadd.u32 %r13, %r13, %r4;\nadd.u32 %r13, %r13, 1;\n")
     b.push("mov.u64 %d30, 0;\n")
     b.push("cvt.u32.u64 %r20, %d10;\nsetp.eq.u32 %p3, %r20, 0;\n@%p3 bra out_row;\n")
-    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d8, %d20;\nld.global.u32 %r13, [%d20];\nadd.u32 %r13, %r13, 1;\n")
-    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d7, %d20;\nld.global.u32 %r21, [%d20];\n")
+    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d8, %d20;\nld.global.u32 %r21, [%d20];\n")
     b.push("cvt.u32.u64 %r22, %d9;\nmul.wide.u32 %d30, %r21, %r22;\n")
     b.push("out_row:\n")
     b.push("mov.u32 %r9, 0;\nadd.u32 %r9, %r9, %r8;\nadd.u32 %r9, %r9, %r7;\n")
     b.push("mul.lo.u32 %r14, %r4, 16;\nadd.u32 %r14, %r14, %r6;\n")
-    b.push("cvt.u32.u64 %r15, %d6;\nmul.lo.u32 %r16, %r14, %r15;\nshl.b32 %r16, %r16, 2;\n")
+    b.push("mul.lo.u32 %r16, %r14, 2051;\nshl.b32 %r16, %r16, 2;\n")
     b.push("cvt.u64.u32 %d14, %r16;\nadd.u64 %d14, %d0, %d14;\n")
     b.push("mul.wide.u32 %d15, %r14, 4;\nadd.u64 %d15, %d1, %d15;\nld.global.f32 %f0, [%d15];\n")
-    b.push("mov.f32 %f1, 0f00000000;\nmov.u32 %r17, %r13;\n")
+    b.push("mov.u32 %r17, %r13;\nmov.f32 %f1, 0f00000000;\n")
     b.push("sumloop:\n")
     b.push("ld.global.f32 %f2, [%d14];\nsub.rn.f32 %f2, %f2, %f0;\nmul.rn.f32 %f2, %f2, 0f3FB8AA3B;\nex2.approx.f32 %f2, %f2;\nadd.rn.f32 %f1, %f1, %f2;\n")
     b.push("add.u64 %d14, %d14, 4;\n")
@@ -298,18 +440,34 @@ fn out_program() -> str {
     let acc = ""
     for j in 0..64u64 { acc.push("mov.f32 %f${300 + j}, 0f00000000;\n") }
     b.push(acc)
-    b.push("cvt.u64.u32 %d16, %r9;\nadd.u64 %d16, %d2, %d16;\nadd.u64 %d16, %d16, %d30;\n")
     b.push("cvt.u64.u32 %d17, %r16;\nadd.u64 %d14, %d0, %d17;\n")
+    b.push("mul.wide.u32 %d19, %r4, 8204;\nadd.u64 %d19, %d11, %d19;\nmov.u64 %d21, %d19;\n")
+    b.push("cvt.u64.u32 %d23, %r9;\nadd.u64 %d23, %d2, %d23;\n")
     b.push("mov.u32 %r17, %r13;\n")
     b.push("keyloop:\n")
     b.push("ld.global.f32 %f2, [%d14];\nsub.rn.f32 %f2, %f2, %f0;\nmul.rn.f32 %f2, %f2, 0f3FB8AA3B;\nex2.approx.f32 %f2, %f2;\n")
+    b.push("ld.global.u32 %r20, [%d21];\nadd.u64 %d21, %d21, 4;\n")
+    b.push("mul.wide.u32 %d16, %r20, 2048;\nadd.u64 %d16, %d16, %d23;\nadd.u64 %d16, %d16, %d30;\n")
     for j in 0..64u64 { b.push("ld.global.f32 %f${400 + j}, [%d16+${j * 4}];\n") }
     for j in 0..64u64 { b.push("fma.rn.f32 %f${300 + j}, %f2, %f${400 + j}, %f${300 + j};\n") }
-    b.push("add.u64 %d16, %d16, 2048;\n")
     b.push("add.u64 %d14, %d14, 4;\n")
     b.push("sub.u32 %r17, %r17, 1;\nsetp.ne.u32 %p2, %r17, 0;\n@%p2 bra keyloop;\n")
     for j in 0..64u64 { b.push("mul.rn.f32 %f${300 + j}, %f${300 + j}, %f1;\nst.global.f32 [%d12+${j * 4}], %f${300 + j};\n") }
-    kern("attn_out", 11, b)
+    kern("attn_out", 13, b)
+}
+
+/// Turns the `attn_sel` output into floats so the host can read it: threads `0..keptn`
+/// convert `kept[i]` to `keptf[i]`, threads `keptn..keptn + tokens` convert `counts[i]`.
+fn keepf_program() -> str {
+    // %d0 kept, %d1 keptf, %d2 counts, %d3 countsf, %d4 keptn, %d5 tokens
+    let b = "mov.u32 %r0, %ctaid.x;\nmov.u32 %r1, %ntid.x;\nmov.u32 %r2, %tid.x;\nmad.lo.u32 %r0, %r1, %r0, %r2;\n"
+    b.push("cvt.u32.u64 %r3, %d4;\nsetp.ge.u32 %p0, %r0, %r3;\n@%p0 bra tail_part;\n")
+    b.push("mul.wide.u32 %d20, %r0, 4;\nadd.u64 %d20, %d20, %d0;\nld.global.u32 %r4, [%d20];\n")
+    b.push("cvt.rn.f32.u32 %f0, %r4;\nmul.wide.u32 %d21, %r0, 4;\nadd.u64 %d21, %d21, %d1;\nst.global.f32 [%d21], %f0;\nret;\n")
+    b.push("tail_part:\nsub.u32 %r4, %r0, %r3;\ncvt.u32.u64 %r5, %d5;\nsetp.ge.u32 %p1, %r4, %r5;\n@%p1 ret;\n")
+    b.push("mul.wide.u32 %d20, %r4, 4;\nadd.u64 %d20, %d20, %d2;\nld.global.u32 %r5, [%d20];\n")
+    b.push("cvt.rn.f32.u32 %f0, %r5;\nmul.wide.u32 %d21, %r4, 4;\nadd.u64 %d21, %d21, %d3;\nst.global.f32 [%d21], %f0;\n")
+    kern("attn_keepf", 6, b)
 }
 
 /// The per-head gate: `att[i] *= sigmoid(gate[i])`, the gate living in the odd half of `qfull`.
@@ -331,7 +489,7 @@ fn gate_program() -> str {
 
 /// Every program of the attention block, as one PTX text.
 pub fn program() -> str {
-    "${dot_program()}${post_program()}${pool_program()}${scores_program()}${out_program()}${gate_program()}"
+    "${dot_program()}${post_program()}${pool_program()}${iscore_program()}${sel_program()}${scores_program()}${out_program()}${keepf_program()}${gate_program()}"
 }
 
 /// The rope table: 64 floats a position, pair `j` at `[pos * 64 + j * 2]` and `+ 1`, the cos and
@@ -403,21 +561,24 @@ pub fn cache_new(slots: u64) -> Cache needs { blood_serve.gpu.Accelerator } fail
 }
 
 /// One attention block over `tokens` rows of `x` starting at cache length `len`: the keys and
-/// values stay on the GPU for the next call, and `out` gets `tokens * EMBED` floats. Fails when
-/// the sequence would grow past the cache or past the indexer's budget, which this unit does
-/// not select over.
+/// values stay on the GPU for the next call, and `out` gets `tokens * EMBED` floats. Past the
+/// indexer's budget every query keeps the `BUDGET` tokens of the highest-scoring pools plus
+/// the newest tokens of the unfinished pool, exactly as `attention.blood` selects.
 pub fn run(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens: u64, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails { Error } {
     if tokens == 0 { return }
     if len + tokens > c.slots { fail bad("the cache is full") }
-    if len + tokens > BUDGET { fail bad("selection past the budget is not implemented") }
     let qfull = reserve(tokens * QROWS * 4)?
     let ktmp = reserve(tokens * KROWS * 4)?
     let iqraw = reserve(tokens * IQKROWS * 4)?
     let qn = reserve(tokens * HEADS * HEAD * 4)?
     let iqbuf = reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?
     let att = reserve(tokens * HEADS * HEAD * 4)?
-    let probs = reserve(tokens * HEADS * c.slots * 4)?
+    let probs = reserve(tokens * HEADS * MAXKEEP * 4)?
     let pmax = reserve(tokens * HEADS * 4)?
+    let iscore = reserve(tokens * ((len + tokens + POOL - 1) / POOL) * 4)?
+    let selbuf = reserve(tokens * (SELPOOLS + 128) * 4)?
+    let kept = reserve(tokens * MAXKEEP * 4)?
+    let counts = reserve(tokens * 4)?
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
@@ -441,10 +602,11 @@ pub fn run(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens: u64,
     go("attn_pool", tokens, [c.raw, c.pooled, w.ik_norm, rope, len, tokens, 0, 0, 0, 0, 0])?
 
 
-    go("attn_scores", tokens * HEADS, [qn, c.k, probs, pmax, len, tokens * HEADS, c.slots, 0, 0, 0, 0])?
-
-
-    go("attn_out", tokens * HEADS * 4, [probs, pmax, c.v, att, len, tokens * HEADS * 4, c.slots, 0, 0, 0, 0])?
+    let maxp = (len + tokens + POOL - 1) / POOL
+    go("attn_iscore", tokens * maxp, [iqbuf, c.pooled, iscore, maxp, tokens, len, 0, 0, 0, 0])?
+    go("attn_sel", tokens, [iscore, selbuf, kept, counts, len, tokens, 0, 0, maxp])?
+    go("attn_scores", tokens * HEADS, [qn, c.k, probs, pmax, len, tokens * HEADS, c.slots, 0, 0, 0, 0, kept, counts])?
+    go("attn_out", tokens * HEADS * 4, [probs, pmax, c.v, att, len, tokens * HEADS * 4, c.slots, 0, 0, 0, 0, kept, counts])?
 
 
     go("attn_gate", tokens * HEADS * HEAD, [att, qfull, tokens * HEADS * HEAD])?
@@ -454,14 +616,62 @@ pub fn run(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens: u64,
 
 
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
-    for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
+    for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, iscore, selbuf, kept, counts, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
+}
+
+/// `run`, and the choice too: returns every query's kept token indices and count as floats
+/// (they are small integers, exact as f32), for tests that compare the kept set with
+/// `attention.blood`. `kept[t * MAXKEEP + j]`, `counts[t]`, for `t < tokens`.
+pub fn run_keep(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens: u64, mut out: [f32])
+    -> (Vec<f32>, Vec<f32>) needs { blood_serve.gpu.Accelerator } fails { Error } {
+    if tokens == 0 { return (Vec.with_capacity<f32>(0), Vec.with_capacity<f32>(0)) }
+    if len + tokens > c.slots { fail bad("the cache is full") }
+    let qfull = reserve(tokens * QROWS * 4)?
+    let ktmp = reserve(tokens * KROWS * 4)?
+    let iqraw = reserve(tokens * IQKROWS * 4)?
+    let qn = reserve(tokens * HEADS * HEAD * 4)?
+    let iqbuf = reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?
+    let att = reserve(tokens * HEADS * HEAD * 4)?
+    let probs = reserve(tokens * HEADS * MAXKEEP * 4)?
+    let pmax = reserve(tokens * HEADS * 4)?
+    let maxp = (len + tokens + POOL - 1) / POOL
+    let iscore = reserve(tokens * maxp * 4)?
+    let selbuf = reserve(tokens * (SELPOOLS + 128) * 4)?
+    let kept = reserve(tokens * MAXKEEP * 4)?
+    let counts = reserve(tokens * 4)?
+    let keptf = reserve(tokens * MAXKEEP * 4)?
+    let countsf = reserve(tokens * 4)?
+    let xbuf = reserve(tokens * EMBED * 4)?
+    let obuf = reserve(tokens * EMBED * 4)?
+    write_floats(xbuf, x)?
+    go("attn_dot", tokens * QROWS, [xbuf, w.q, qfull, tokens * QROWS, tokens, EMBED, EMBED, QROWS, 0, 0, 0, 0, 0])?
+    go("attn_dot", tokens * KROWS, [xbuf, w.k, ktmp, tokens * KROWS, tokens, EMBED, EMBED, KROWS, 0, 0, 0, 0, 0])?
+    go("attn_dot", tokens * KROWS, [xbuf, w.v, c.v, tokens * KROWS, tokens, EMBED, EMBED, KROWS, len, 0, 0, 0, 0])?
+    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED, IQKROWS, 0, 0, 0, 0, 0])?
+    go("attn_dot", tokens * IDX_HEAD, [xbuf, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, c.raw, tokens * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEAD, len, 0, 0, 0, 0])?
+    go("attn_post", tokens * 22, [qfull, ktmp, iqraw, qn, iqbuf, c.k, w.q_norm, w.k_norm, w.iq_norm, rope, len, tokens * 22, 0, 0, 0, 0])?
+    go("attn_pool", tokens, [c.raw, c.pooled, w.ik_norm, rope, len, tokens, 0, 0, 0, 0, 0])?
+    go("attn_iscore", tokens * maxp, [iqbuf, c.pooled, iscore, maxp, tokens, len, 0, 0, 0, 0])?
+    go("attn_sel", tokens, [iscore, selbuf, kept, counts, len, tokens, 0, 0, maxp])?
+    go("attn_scores", tokens * HEADS, [qn, c.k, probs, pmax, len, tokens * HEADS, c.slots, 0, 0, 0, 0, kept, counts])?
+    go("attn_out", tokens * HEADS * 4, [probs, pmax, c.v, att, len, tokens * HEADS * 4, c.slots, 0, 0, 0, 0, kept, counts])?
+    go("attn_gate", tokens * HEADS * HEAD, [att, qfull, tokens * HEADS * HEAD])?
+    go("attn_dot", tokens * EMBED, [att, w.o, obuf, tokens * EMBED, tokens, HEADS * HEAD, HEADS * HEAD, EMBED, 0, 0, 0, 0, 0])?
+    go("attn_keepf", tokens * MAXKEEP + tokens, [kept, keptf, counts, countsf, tokens * MAXKEEP, tokens])?
+    blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+    let kv = Vec.filled<f32>(tokens * MAXKEEP, 0.0f32)
+    let cv = Vec.filled<f32>(tokens, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut kv, keptf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+    blood_serve.gpu.Accelerator.read_floats(mut cv, countsf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+    for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, iscore, selbuf, kept, counts, keptf, countsf, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
+    (kv, cv)
 }
 
 /// One pass over tokens of many sequences through one attention block. The caches are slots of
 /// a sequence pool: `k_at`, `v_at`, `raw_at`, `pooled_at` are the layer's slot-0 bases and
 /// `slot_stride` the bytes per slot. `seqs` and `poss` are the host-side per-token sequence
 /// numbers and positions, uploaded to `pass_at` (a `blood_serve.gpustate.Pass` buffer of at
-/// least `tokens` entries). As `run` for one sequence, with the same budget checks.
+/// least `tokens` entries). As `run` for one sequence, selection included.
 pub fn run_seqs(w: Weights, rope: u64, k_at: u64, v_at: u64, raw_at: u64, pooled_at: u64,
     slot_stride: u64, slots: u64, pass_at: u64, seqs: [u32], poss: [u32], x: [f32], tokens: u64, mut out: [f32])
     needs { blood_serve.gpu.Accelerator } fails { Error } {
@@ -473,7 +683,6 @@ pub fn run_seqs(w: Weights, rope: u64, k_at: u64, v_at: u64, raw_at: u64, pooled
         if p + 1 > maxlen { maxlen = p + 1 }
     }
     if maxlen > slots { fail bad("the cache is full") }
-    if maxlen > BUDGET { fail bad("selection past the budget is not implemented") }
     let seqs_at: u64 = pass_at
     let poss_at: u64 = pass_at + tokens * 4
     blood_serve.gpu.Accelerator.write_numbers(seqs_at, seqs) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
@@ -484,8 +693,13 @@ pub fn run_seqs(w: Weights, rope: u64, k_at: u64, v_at: u64, raw_at: u64, pooled
     let qn = reserve(tokens * HEADS * HEAD * 4)?
     let iqbuf = reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?
     let att = reserve(tokens * HEADS * HEAD * 4)?
-    let probs = reserve(tokens * HEADS * slots * 4)?
+    let probs = reserve(tokens * HEADS * MAXKEEP * 4)?
     let pmax = reserve(tokens * HEADS * 4)?
+    let maxp = (maxlen + POOL - 1) / POOL
+    let iscore = reserve(tokens * maxp * 4)?
+    let selbuf = reserve(tokens * (SELPOOLS + 128) * 4)?
+    let kept = reserve(tokens * MAXKEEP * 4)?
+    let counts = reserve(tokens * 4)?
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
@@ -496,10 +710,12 @@ pub fn run_seqs(w: Weights, rope: u64, k_at: u64, v_at: u64, raw_at: u64, pooled
     go("attn_dot", tokens * IDX_HEAD, [xbuf, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, raw_at, tokens * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEAD, 0, seqs_at, poss_at, slot_stride, 1])?
     go("attn_post", tokens * 22, [qfull, ktmp, iqraw, qn, iqbuf, k_at, w.q_norm, w.k_norm, w.iq_norm, rope, 0, tokens * 22, seqs_at, poss_at, slot_stride, 1])?
     go("attn_pool", tokens, [raw_at, pooled_at, w.ik_norm, rope, 0, tokens, seqs_at, poss_at, slot_stride, slot_stride, 1])?
-    go("attn_scores", tokens * HEADS, [qn, k_at, probs, pmax, 0, tokens * HEADS, slots, seqs_at, poss_at, slot_stride, 1])?
-    go("attn_out", tokens * HEADS * 4, [probs, pmax, v_at, att, 0, tokens * HEADS * 4, slots, seqs_at, poss_at, slot_stride, 1])?
+    go("attn_iscore", tokens * maxp, [iqbuf, pooled_at, iscore, maxp, tokens, 0, seqs_at, poss_at, slot_stride, 1])?
+    go("attn_sel", tokens, [iscore, selbuf, kept, counts, 0, tokens, seqs_at, poss_at, maxp, 1])?
+    go("attn_scores", tokens * HEADS, [qn, k_at, probs, pmax, 0, tokens * HEADS, slots, seqs_at, poss_at, slot_stride, 1, kept, counts])?
+    go("attn_out", tokens * HEADS * 4, [probs, pmax, v_at, att, 0, tokens * HEADS * 4, slots, seqs_at, poss_at, slot_stride, 1, kept, counts])?
     go("attn_gate", tokens * HEADS * HEAD, [att, qfull, tokens * HEADS * HEAD])?
     go("attn_dot", tokens * EMBED, [att, w.o, obuf, tokens * EMBED, tokens, HEADS * HEAD, HEADS * HEAD, EMBED, 0, 0, 0, 0, 0])?
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
-    for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
+    for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, iscore, selbuf, kept, counts, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
 }
