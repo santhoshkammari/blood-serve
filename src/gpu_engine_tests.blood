@@ -207,7 +207,8 @@ test "gpu engine full pass: 64 and 192 sequences give their solo tokens" {
 }
 
 /// Drafts must not change a token, except in a tie. The second run has the draft layer's own guesses;
-/// the third has guesses with 0, 1, 2 or 3 right ones first, in turn, so every way back is taken.
+/// the third has guesses with 0, 1, 2 or 3 right ones first, in turn, so every way back is taken. The
+/// last has copied drafts of 1 to 12 tokens for most sequences, and prompts that go in 2 tokens at a time.
 test "gpu drafts: rounds give the tokens of plain passes" {
     provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
         let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
@@ -220,7 +221,7 @@ test "gpu drafts: rounds give the tokens of plain passes" {
         provide { blood_serve.cuda.Nvidia(cuda) } {
             let users = 24u64
             let steps = 24u64
-            let eng = open_with(files, m, 40, users, 64, 128, true, true)?
+            let eng = open_with(files, m, 40, users, 64, 256, true, true)?
             let prompt: [u32] = [760, 6511, 314, 9338, 369]
             let who: Vec<u32> = []
             let seqs: Vec<u32> = []
@@ -237,7 +238,7 @@ test "gpu drafts: rounds give the tokens of plain passes" {
             let (ids, _, _) = pass_batch(mut eng, files, m, seqs, toks)?
             let leads: Vec<Vec<f32>> = []
             for u in 0..users { plain.push([ids[u]]); leads.push([lead(eng, u)?]) }
-            for step in 1..steps + DRAFTS + 1 {
+            for step in 1..steps + 13 {
                 let (next, _, _) = pass_batch(mut eng, files, m, who, ids)?
                 for u in 0..users { plain[u].push(next[u]); leads[u].push(lead(eng, u)?) }
                 ids = next
@@ -245,11 +246,20 @@ test "gpu drafts: rounds give the tokens of plain passes" {
             let wrong: u64 = 0
             let ties: u64 = 0
             // Two sizes of a round: the most drafts, and one.
-            for (forced, drafts) in [(false, DRAFTS), (true, DRAFTS), (true, 1)] {
+            for (forced, drafts, copies) in [(false, DRAFTS, 0u64), (true, DRAFTS, 0), (true, 1, 0), (true, 2, 12)] {
+                eng.copies = copies
                 eng.drafts = drafts
                 for u in 0..users { reset_slot(mut eng, u)? }
                 let got: Vec<Vec<u32>> = []
-                for id in prefill(mut eng, files, m, seqs, toks)? { got.push([id]) }
+                if copies == 0 {
+                    for id in prefill(mut eng, files, m, seqs, toks)? { got.push([id]) }
+                } else {
+                    for u in 0..users {
+                        let text: Vec<u32> = []
+                        for r in 0..seqs.len() { if seqs[r] == u.to_u32() { text.push(toks[r]) } }
+                        got.push([feed(mut eng, files, m, u.to_u32(), text, 2)?])
+                    }
+                }
                 let rounds: u64 = 0
                 let turns: u64 = 0
                 let given: u64 = 0
@@ -265,6 +275,14 @@ test "gpu drafts: rounds give the tokens of plain passes" {
                             let right = plain[u][have + k]
                             eng.guesses[u * DRAFTS + k] = if k < (u + rounds) % (drafts + 1) { right } else { right + 1 }
                         } }
+                        if copies > 0 {
+                            let copied: Vec<u32> = []
+                            if (u + rounds) % 5 > 0 { for k in 0..1 + (u * 5 + rounds) % copies {
+                                let right = plain[u][have + k]
+                                copied.push(if k < (u + 3 * rounds) % (copies + 1) { right } else { right + 1 })
+                            } }
+                            eng.copiers[u].draft = copied
+                        }
                     }
                     if busy.len() == 0 { break }
                     let new = round(mut eng, files, m, busy, last)?
@@ -281,17 +299,17 @@ test "gpu drafts: rounds give the tokens of plain passes" {
                     // After a tie that falls the other way the texts are not the same any more.
                     for k in 0..steps {
                         if got[u][k] == plain[u][k] { continue }
-                        std.os.print("forced=$forced drafts=$drafts sequence $u token $k: ${got[u][k]}, plain ${plain[u][k]}, ${leads[u][k]} ahead\n")?
+                        std.os.print("forced=$forced drafts=$drafts copies=$copies sequence $u token $k: ${got[u][k]}, plain ${plain[u][k]}, ${leads[u][k]} ahead\n")?
                         if leads[u][k] < TIE { ties += 1 } else { wrong += 1 }
                         break
                     }
                 }
-                std.os.print("forced=$forced drafts=$drafts: $given tokens in $turns turns, $rounds rounds\n")?
+                std.os.print("forced=$forced drafts=$drafts copies=$copies: $given tokens in $turns turns, $rounds rounds\n")?
             }
             close(eng)
-            std.os.print("$wrong of ${3 * users} texts differ, and $ties after a tie\n")?
+            std.os.print("$wrong of ${4 * users} texts differ, and $ties after a tie\n")?
             assert wrong == 0
-            assert ties * 4 < 3 * users
+            assert ties * 4 < 4 * users
         }
     }
 }

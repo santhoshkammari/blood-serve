@@ -1,0 +1,198 @@
+/// Drafts by copying: when the end of a text was there before, what followed it then is a good
+/// guess for what comes next, in code edits, quotes and JSON for example. `Copier` follows one text
+/// along an earlier part of itself, learns the edits the text makes on the way (a new name in place
+/// of an old one), and makes the same edits in the next drafts. A wrong draft costs time, never a
+/// wrong token: the model checks every one.
+namespace blood_serve.copying
+
+/// The tokens at the end of a text that must have been there before; and from how many on the place
+/// is trusted, and looked for no further.
+const SAME: u64 = 3
+pub const SURE: u64 = 8
+/// The shortest limit of a draft, and how many times longer it gets when all of a draft was right.
+const REACH: u64 = 8
+const GROWTH: u64 = 4
+/// The longest piece an edit may take out or put in, and the drafts without a right token after
+/// which another place is looked for.
+const LONGEST: u64 = 16
+const MISSES: u64 = 3
+const NONE: u64 = 18446744073709551615
+
+/// An edit: the text put `new` where the earlier part has `old`. `good` goes up when that happens
+/// and down when it does not; above 0 the edit is made in drafts.
+pub struct Edit {
+    pub old: Vec<u32>,
+    pub new: Vec<u32>,
+    pub good: i64,
+}
+
+/// A step of a draft: a copied token or an edit (its number, or `NONE`), with the draft's length and
+/// the place in the text after it.
+struct Step {
+    tokens: u64,
+    from: u64,
+    edit: u64,
+}
+
+pub struct Copier {
+    pub text: Vec<u32>,
+    /// The next draft, and if its place was found from fewer than `SURE` tokens.
+    pub draft: Vec<u32>,
+    pub unsure: bool,
+    pub edits: Vec<Edit>,
+    /// `text[..done]` agrees with the earlier part up to `from`, which is 0 if there is none.
+    from: u64,
+    done: u64,
+    steps: Vec<Step>,
+    reach: u64,
+    misses: u64,
+}
+
+pub fn start() -> Copier {
+    Copier { text: [], draft: [], unsure: false, edits: [], from: 0, done: 0, steps: [], reach: REACH, misses: 0 }
+}
+
+/// Where the end of `text` was before, as the place after it, and how many tokens are the same, up
+/// to `SURE`: the longest such place, and the last of those. (0, 0) if fewer than `SAME` are.
+fn same(text: [u32]) -> (u64, u64) {
+    let n = text.len()
+    let best = (0u64, 0u64)
+    if n <= SAME { return best }
+    let end = n - 1
+    while end >= SAME {
+        let k: u64 = 0
+        while k < SURE && k < end && text[end - 1 - k] == text[n - 1 - k] { k += 1 }
+        if k >= SAME && k > best.1 { best = (end, k) }
+        if best.1 == SURE { break }
+        end -= 1
+    }
+    best
+}
+
+/// If `text` has `piece` at `at`.
+fn has(text: [u32], at: u64, piece: [u32]) -> bool {
+    if at + piece.len() > text.len() { return false }
+    for i in 0..piece.len() { if text[at + i] != piece[i] { return false } }
+    true
+}
+
+/// The best edit to make at `from` that starts with `begun`, or `NONE`.
+fn edit_at(c: Copier, from: u64, begun: [u32]) -> u64 {
+    let best = NONE
+    for i in 0..c.edits.len() {
+        if c.edits[i].good > 0 && has(c.text, from, c.edits[i].old) && has(c.edits[i].new, 0, begun) {
+            if best == NONE || c.edits[i].good >= c.edits[best].good { best = i }
+        }
+    }
+    best
+}
+
+/// Counts the edit from `old` to `new` as seen once more.
+fn learn(mut c: Copier, old: [u32], new: [u32]) {
+    for i in 0..c.edits.len() {
+        if c.edits[i].old.len() == old.len() && c.edits[i].new.len() == new.len() && has(c.edits[i].old, 0, old) && has(c.edits[i].new, 0, new) {
+            c.edits[i].good += 1
+            return
+        }
+    }
+    c.edits.push(Edit { old: old.to_vec(), new: new.to_vec(), good: 1 })
+}
+
+/// Finds where the text goes on after an edit: the last tokens after `done` are there again a little
+/// after `from`. Learns the edit. False if the text is not back yet.
+fn rejoin(mut c: Copier) -> bool {
+    let n = c.text.len()
+    let written = n - c.done
+    let k = written
+    while k > 0 {
+        for skip in 0..LONGEST + 1 {
+            let at = c.from + skip
+            if at + k >= c.done { break }
+            if has(c.text, at, c.text[n - k..n]) {
+                if skip > 0 && written > k { learn(mut c, c.text[c.from..at].to_vec(), c.text[c.done..n - k].to_vec()) }
+                c.from = at + k
+                c.done = n
+                return true
+            }
+        }
+        k -= 1
+    }
+    false
+}
+
+/// Makes the next draft, up to `most` tokens: none if the text does not follow an earlier part.
+pub fn next(mut c: Copier, most: u64) {
+    c.draft = []
+    c.steps = []
+    c.unsure = false
+    let n = c.text.len()
+    let limit = if c.reach > most { most } else { c.reach }
+    if c.from > 0 {
+        while c.done < n && c.text[c.from] == c.text[c.done] { c.from += 1; c.done += 1 }
+        if c.done < n {
+            let begun = c.text[c.done..n].to_vec()
+            let e = edit_at(c, c.from, begun)
+            if e != NONE {
+                // The text is in the middle of an edit it made before.
+                for i in begun.len()..c.edits[e].new.len() { c.draft.push(c.edits[e].new[i]) }
+                c.steps.push(Step { tokens: c.draft.len(), from: c.from + c.edits[e].old.len(), edit: e })
+            } else if n - c.done > LONGEST {
+                c.from = 0
+            } else if !rejoin(mut c) {
+                let (at, k) = same(c.text)
+                if k < SURE { return }
+                c.from = at
+                c.done = n
+            }
+        }
+    }
+    if c.from == 0 {
+        let (at, k) = same(c.text)
+        if k == 0 { return }
+        c.from = at
+        c.done = n
+        c.unsure = k < SURE
+    }
+    let at = if c.steps.len() > 0 { c.steps[0].from } else { c.from }
+    while c.draft.len() < limit && at < n {
+        let e = edit_at(c, at, [])
+        if e == NONE {
+            c.draft.push(c.text[at])
+            at += 1
+        } else {
+            for i in 0..c.edits[e].new.len() { c.draft.push(c.edits[e].new[i]) }
+            at += c.edits[e].old.len()
+        }
+        c.steps.push(Step { tokens: c.draft.len(), from: at, edit: e })
+    }
+    while c.draft.len() > most { let _ = c.draft.pop() ?? 0 }
+}
+
+/// Leaves the place the draft is from.
+pub fn drop(mut c: Copier) {
+    c.draft = []
+    c.steps = []
+    c.from = 0
+}
+
+/// Adds `new` to the text: the right tokens of the first `tried` of the draft, and the one after them.
+pub fn took(mut c: Copier, tried: u64, new: [u32]) {
+    let before = c.text.len()
+    for id in new { c.text.push(id) }
+    if c.draft.len() == 0 || tried == 0 { return }
+    let right = new.len() - 1
+    for i in 0..c.steps.len() {
+        let e = c.steps[i].edit
+        if c.steps[i].tokens > right {
+            if e != NONE && right < tried { c.edits[e].good -= 2 }
+            break
+        }
+        if e != NONE && c.edits[e].good < 4 { c.edits[e].good += 1 }
+        c.from = c.steps[i].from
+        c.done = before + c.steps[i].tokens
+    }
+    let reach = if right == tried { c.reach * GROWTH } else { (c.reach + 2 * right) / 2 }
+    c.reach = if reach < REACH { REACH } else if reach > 4096 { 4096 } else { reach }
+    c.misses = if right > 0 { 0 } else { c.misses + 1 }
+    if c.misses == MISSES { c.from = 0; c.misses = 0 }
+}

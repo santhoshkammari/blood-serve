@@ -46,9 +46,9 @@ priv fn ln2_hex() -> str { blood_serve.ptx.float(0.6931471805599453f32) }
 /// rows that were right, from the buffers the pass before left. The table at `$turns` has four
 /// words a sequence: the first row to repeat, how many, the rows of this pass that are sure (0:
 /// all of them), and a spare one. `repeat` changes the state in the registers by row `%r40` of the
-/// pass before.
-priv fn take_turn(turns: str, repeat: str) -> str {
-    let b = "mul.wide.u32 %d40, %r31, 16;\nadd.u64 %d40, %d40, $turns;\nld.global.v4.u32 {%r40, %r41, %r42, %r43}, [%d40];\nmov.u32 %r44, 0;\n"
+/// pass before, and `before` runs once ahead of that.
+priv fn take_turn(turns: str, before: str, repeat: str) -> str {
+    let b = "mul.wide.u32 %d40, %r31, 16;\nadd.u64 %d40, %d40, $turns;\nld.global.v4.u32 {%r40, %r41, %r42, %r43}, [%d40];\nmov.u32 %r44, 0;\n$before"
     b.push("setp.eq.u32 %p8, %r41, 0;\n@%p8 bra repeated;\nrepeat_row:\n${repeat}add.u32 %r40, %r40, 1;\nsub.u32 %r41, %r41, 1;\nsetp.ne.u32 %p8, %r41, 0;\n@%p8 bra repeat_row;\nrepeated:\n")
     b
 }
@@ -68,17 +68,30 @@ priv fn all_sure(store: str) -> str { "setp.ne.u32 %p8, %r42, 0;\n@%p8 ret;\n$st
 /// and is stored after the last. `%d5` is the rows' sequence numbers and `%r6` the bytes per slot; a
 /// single-sequence pass passes a zeroed sequence array and stride 0. `%d7` is the table of
 /// `take_turn` and `%d8` the projected rows of the pass before.
+///
+/// A row needs only the three before it, so groups share the rows of a long sequence: one ends
+/// before each multiple of `RUN` that has three rows of the sequence before it, and the group of
+/// that row goes on, with those three as its history. Of the rows to repeat, the last three do.
+priv const RUN: u64 = 16
+
 priv fn conv_program() -> str {
     // %f(40 + i * 4 + c) history i, %f(52 + c) raw, %f(60 + c * 4 + i) taps, %f(80 + c) result.
-    let first = "mul.wide.u32 %d20, %r20, ${DHEAD};\nmul.wide.u32 %d21, %r21, 16;\nadd.u64 %d20, %d20, %d21;\n"
-    first.push("mul.wide.u32 %d22, %r31, %r6;\nadd.u64 %d22, %d22, %d2;\nadd.u64 %d22, %d22, %d20;\n")
-    first.push("mul.wide.u32 %d23, %r20, ${D * 16};\nmul.wide.u32 %d24, %r21, 64;\nadd.u64 %d23, %d23, %d24;\nadd.u64 %d23, %d23, %d1;\n")
-    for i in 0..3u64 { first.push(blood_serve.ptx.load4("f32", "%f", 40 + i * 4, "%d22", i * CH_BYTES)) }
-    for c in 0..4u64 { first.push(blood_serve.ptx.load4("f32", "%f", 60 + c * 4, "%d23", c * 16)) }
-    first.push("setp.ge.u32 %p5, %r20, ${KH2};\n")
+    let setup = "mul.wide.u32 %d20, %r20, ${DHEAD};\nmul.wide.u32 %d21, %r21, 16;\nadd.u64 %d20, %d20, %d21;\n"
+    setup.push("mul.wide.u32 %d22, %r31, %r6;\nadd.u64 %d22, %d22, %d2;\nadd.u64 %d22, %d22, %d20;\n")
+    setup.push("mul.wide.u32 %d23, %r20, ${D * 16};\nmul.wide.u32 %d24, %r21, 64;\nadd.u64 %d23, %d23, %d24;\nadd.u64 %d23, %d23, %d1;\n")
+    for i in 0..3u64 { setup.push(blood_serve.ptx.load4("f32", "%f", 40 + i * 4, "%d22", i * CH_BYTES)) }
+    for c in 0..4u64 { setup.push(blood_serve.ptx.load4("f32", "%f", 60 + c * 4, "%d23", c * 16)) }
+    setup.push("setp.ge.u32 %p5, %r20, ${KH2};\n")
     let shift = ""
     for c in 0..4u64 { for i in 0..3u64 { shift.push("mov.f32 %f${40 + i * 4 + c}, %f${44 + i * 4 + c};\n") } }
-    first.push(take_turn("%d7", "mul.wide.u32 %d41, %r40, ${QKVZ_BYTES};\nadd.u64 %d41, %d41, %d8;\nadd.u64 %d41, %d41, %d20;\n${blood_serve.ptx.load4("f32", "%f", 52, "%d41", 0)}$shift"))
+    let repeat = "mul.wide.u32 %d41, %r40, ${QKVZ_BYTES};\nadd.u64 %d41, %d41, %d8;\nadd.u64 %d41, %d41, %d20;\n${blood_serve.ptx.load4("f32", "%f", 52, "%d41", 0)}$shift"
+    // A group that goes on: `%r44` becomes the rows of the sequence before its first, if there are drafts.
+    let goes_on = "sub.u32 %r40, %r30, 3;\nmul.wide.u32 %d41, %r40, ${QKVZ_BYTES};\nadd.u64 %d41, %d41, %d0;\nadd.u64 %d41, %d41, %d20;\n"
+    for i in 0..3u64 { goes_on.push(blood_serve.ptx.load4("f32", "%f", 40 + i * 4, "%d41", i * QKVZ_BYTES)) }
+    goes_on.push("mul.wide.u32 %d40, %r31, 16;\nadd.u64 %d40, %d40, %d7;\nld.global.u32 %r42, [%d40+8];\nmov.u32 %r44, 0;\nsetp.eq.u32 %p8, %r42, 0;\n@%p8 bra row_next;\n")
+    // The first row of the sequence is from `%r46` to `%r45`.
+    goes_on.push("mov.u32 %r45, %r40;\nmov.u32 %r46, 0;\nfind:\nsetp.ge.u32 %p8, %r46, %r45;\n@%p8 bra found;\nadd.u32 %r47, %r45, %r46;\nshr.u32 %r47, %r47, 1;\n")
+    goes_on.push("mul.wide.u32 %d41, %r47, 4;\nadd.u64 %d41, %d41, %d5;\nld.global.u32 %r48, [%d41];\nsetp.eq.u32 %p8, %r48, %r31;\n@%p8 mov.u32 %r45, %r47;\n@!%p8 add.u32 %r46, %r47, 1;\nbra find;\nfound:\nsub.u32 %r44, %r30, %r45;\nbra row_next;\n")
     let row = "mul.wide.u32 %d25, %r30, ${QKVZ_BYTES};\nadd.u64 %d25, %d25, %d0;\nadd.u64 %d25, %d25, %d20;\n"
     row.push(blood_serve.ptx.load4("f32", "%f", 52, "%d25", 0))
     for c in 0..4u64 {
@@ -95,8 +108,18 @@ priv fn conv_program() -> str {
     let store = ""
     for i in 0..3u64 { store.push(blood_serve.ptx.store4(40 + i * 4, "%d22", i * CH_BYTES)) }
     row.push(sure_row(store))
-    let body = "${blood_serve.ptx.warps()}${blood_serve.ptx.sequence_rows("%d5", "%r4", first, row)}${all_sure(store)}"
+    let body = "${blood_serve.ptx.warps()}mov.u32 %r30, %ctaid.y;\nmul.wide.u32 %d30, %r30, 4;\nadd.u64 %d30, %d30, %d5;\nld.global.u32 %r31, [%d30];\n"
+    body.push("${shared("begin")}setp.eq.u32 %p2, %r30, 0;\n@%p2 bra mine;\nsub.u64 %d31, %d30, 4;\nld.global.u32 %r32, [%d31];\nsetp.ne.u32 %p2, %r32, %r31;\nor.pred %p2, %p2, %p7;\n@!%p2 ret;\nmine:\n")
+    let last_three = "setp.gt.u32 %p8, %r41, 3;\n@%p8 add.u32 %r40, %r40, %r41;\n@%p8 sub.u32 %r40, %r40, 3;\n@%p8 mov.u32 %r41, 3;\n"
+    body.push("${setup}@%p7 bra goes_on;\n${take_turn("%d7", last_three, repeat)}row_next:\n${row}")
+    body.push("add.u32 %r30, %r30, 1;\nadd.u64 %d30, %d30, 4;\nsetp.ge.u32 %p2, %r30, %r4;\n@%p2 bra row_done;\nld.global.u32 %r32, [%d30];\nsetp.ne.u32 %p2, %r32, %r31;\n@%p2 bra row_done;\n")
+    body.push("${shared("next")}@%p7 ret;\nbra row_next;\ngoes_on:\n${goes_on}row_done:\n${all_sure(store)}")
     blood_serve.ptx.kernel("gdn_conv", 9, body)
+}
+
+/// `%p7`: a group of `gdn_conv` goes on from row `%r30` of sequence `%r31`.
+priv fn shared(label: str) -> str {
+    "and.b32 %r33, %r30, ${RUN - 1};\nsetp.eq.u32 %p7, %r33, 0;\nsetp.ge.u32 %p6, %r30, 3;\nand.pred %p7, %p7, %p6;\n@!%p7 bra shared_$label;\nsub.u64 %d31, %d30, 12;\nld.global.u32 %r32, [%d31];\nsetp.eq.u32 %p7, %r32, %r31;\nshared_$label:\n"
 }
 
 /// The state update and readout: `delta` in `recurrent.blood`. One warp per row of a value head's
@@ -115,7 +138,7 @@ priv fn delta_program() -> str {
     first.push("${blood_serve.ptx.load4("f32", "%f", 0, "%d22", 0)}mul.wide.u32 %d24, %r26, 4;\n")
     first.push("add.u64 %d25, %d24, %d4;\nld.global.f32 %f14, [%d25];\nadd.u64 %d25, %d24, %d5;\nld.global.f32 %f15, [%d25];\n")
     first.push("mul.wide.u32 %d23, %r28, ${DHEAD};\nadd.u64 %d23, %d23, %d21;\nmul.wide.u32 %d28, %r20, 4;\n")
-    first.push(take_turn("%d9", delta_row("%r40", "%d10", "%d11", false)))
+    first.push(take_turn("%d9", "", delta_row("%r40", "%d10", "%d11", false)))
     let store = blood_serve.ptx.store4(0, "%d22", 0)
     let row = "${delta_row("%r30", "%d0", "%d1", true)}${sure_row(store)}"
     let body = "${blood_serve.ptx.warps()}${blood_serve.ptx.sequence_rows("%d7", "%r6", first, row)}${all_sure(store)}"
@@ -131,9 +154,7 @@ priv fn delta_row(at: str, ba: str, conv: str, readout: bool) -> str {
     row.push(blood_serve.ptx.load4("f32", "%f", 4, "%d26", KOFFB))
     if readout { row.push(blood_serve.ptx.load4("f32", "%f", 8, "%d26", 0)) }
     row.push(blood_serve.ptx.sigmoid(12, 12))
-    // softplus(x) = log(1 + exp(-|x|)) + max(x, 0)
-    row.push("add.rn.f32 %f16, %f16, %f15;\nabs.f32 %f18, %f16;\nmul.rn.f32 %f18, %f18, ${blood_serve.ptx.float(-1.4426950408889634f32)};\nex2.approx.f32 %f18, %f18;\n")
-    row.push("add.rn.f32 %f18, %f18, 0f3F800000;\nlg2.approx.f32 %f18, %f18;\nmul.rn.f32 %f18, %f18, ${ln2_hex()};\nmax.f32 %f16, %f16, 0f00000000;\nadd.rn.f32 %f16, %f16, %f18;\n")
+    row.push(softplus_of("%f16"))
     row.push("mul.rn.f32 %f13, %f14, %f16;\nmul.rn.f32 %f13, %f13, ${log2e_hex()};\nex2.approx.f32 %f13, %f13;\nmov.f32 %f18, 0f00000000;\n")
     for c in 0..4u64 { row.push("mul.rn.f32 %f$c, %f$c, %f13;\nfma.rn.f32 %f18, %f$c, %f${4 + c}, %f18;\n") }
     row.push("${blood_serve.ptx.sum_lanes([18], 20)}sub.rn.f32 %f18, %f17, %f18;\nmul.rn.f32 %f18, %f12, %f18;\nmov.f32 %f19, 0f00000000;\n")
@@ -144,6 +165,170 @@ priv fn delta_row(at: str, ba: str, conv: str, readout: bool) -> str {
         row.push("mul.wide.u32 %d27, $at, ${INNER_BYTES};\nadd.u64 %d27, %d27, %d3;\nadd.u64 %d27, %d27, %d28;\nsetp.eq.u32 %p5, %r21, 0;\n@%p5 st.global.f32 [%d27], %f19;\n")
     }
     row
+}
+
+/// `delta_program` for long sequences: up to 16 tokens at a time, with the products on the tensor
+/// cores. One group has a value head (`ctaid.x`), and each of its warps 16 rows of the matrix `M`
+/// in registers. With `L` the logarithm of a token's `keep` and `S` its running sum over the block,
+///
+///     p[j] = exp(S[j]) * M . k[j] + sum over s < j of d[s] * exp(S[j] - S[s]) * (k[s] . k[j])
+///     d[j] = beta[j] * (v[j] - p[j])
+///
+/// so only `d` goes token by token. The readout has the same form with `q[j]` and `s <= j`, and
+/// after the block `M = exp(S[15]) * M + sum of d[s] * exp(S[15] - S[s]) * k[s]`. `M`, `d` and all
+/// sums are F32; what goes into a product is rounded to FP16. A block ends early after the rows to
+/// repeat, after the last sure row, and at the end of the sequence; tokens it doesn't have get
+/// `beta = 0` and `keep = 1`. The arguments are those of `gdn_delta`.
+///
+/// A lane has rows `g` and `g + 8` and, of 16 columns, `2t`, `2t + 1`, `2t + 8` and `2t + 9`
+/// (`g = lane / 4`, `t = lane % 4`): the tensor cores' layout for sums and for the left factor.
+/// Shared memory has numbers of 16 in the order that puts those four next to each other.
+priv fn blocks_program() -> str {
+    let turned: u64 = 8192 // k by channel; before it k and q by token
+    let logs = turned + 4096 // L, beta, S
+    let keys = logs + 192 // exp(S[j] - S[s]) * (k[s] . k[j])
+    let reads = keys + 1024 // the same with q[j], by j
+    let last = reads + 512
+    let b = ".shared .align 16 .b8 sh[${last + 16}];\nmov.u32 %r22, %tid.x;\nshr.u32 %r23, %r22, 5;\nand.b32 %r21, %r22, 31;\nshr.u32 %r24, %r21, 2;\nand.b32 %r26, %r21, 3;\nmov.u32 %r25, sh;\n"
+    b.push("mov.u32 %r30, %ctaid.y;\nmul.wide.u32 %d30, %r30, 4;\nadd.u64 %d30, %d30, %d7;\nld.global.u32 %r31, [%d30];\nsetp.eq.u32 %p2, %r30, 0;\n@%p2 bra mine;\nsub.u64 %d31, %d30, 4;\nld.global.u32 %r32, [%d31];\nsetp.eq.u32 %p2, %r32, %r31;\n@%p2 ret;\nmine:\n")
+    // `%r35`: the first row after the sequence. The threads look at 256 rows at a time.
+    b.push("st.shared.u32 [%r25+$last], %r6;\nbar.sync 0;\nadd.u32 %r33, %r30, %r22;\n")
+    b.push("look:\nmul.wide.u32 %d31, %r33, 4;\nadd.u64 %d31, %d31, %d7;\nsetp.lt.u32 %p3, %r33, %r6;\nmov.u32 %r32, %r31;\n@%p3 ld.global.u32 %r32, [%d31];\nsetp.ne.u32 %p2, %r32, %r31;\n@%p2 atom.shared.min.u32 %r34, [%r25+$last], %r33;\nbar.sync 0;\nld.shared.u32 %r35, [%r25+$last];\nbar.sync 0;\nadd.u32 %r33, %r33, 256;\nsub.u32 %r34, %r33, %r22;\nsetp.lt.u32 %p2, %r34, %r35;\n@%p2 bra look;\n")
+    b.push("mul.wide.u32 %d40, %r31, 16;\nadd.u64 %d40, %d40, %d9;\nld.global.v4.u32 {%r40, %r41, %r42, %r43}, [%d40];\nmov.u32 %r44, 0;\n")
+    // The matrix, `%f(204 + block * 4 + r * 2 + e)`: row `g + 8 * r`, column `block * 8 + 2 * t + e`.
+    b.push("mov.u32 %r27, %ctaid.x;\nshl.b32 %r28, %r27, 7;\nshl.b32 %r29, %r23, 4;\nadd.u32 %r28, %r28, %r29;\nadd.u32 %r28, %r28, %r24;\nmul.wide.u32 %d22, %r31, %r8;\nmul.wide.u32 %d23, %r28, ${DHEAD};\nadd.u64 %d22, %d22, %d23;\nmul.wide.u32 %d23, %r26, 8;\nadd.u64 %d22, %d22, %d23;\nadd.u64 %d22, %d22, %d2;\n")
+    for c in 0..16u64 { for r in 0..2u64 { let f = 204 + c * 4 + r * 2; b.push("ld.global.v2.f32 {%f$f, %f${f + 1}}, [%d22+${r * 8 * DHEAD + c * 32}];\n") } }
+    // `%d24` the thread's channels of the key head, `%d25` its row of V, `%d26` its beta, `%d27` its readout.
+    b.push("shr.u32 %r29, %r27, 1;\nmul.wide.u32 %d24, %r29, ${DHEAD};\nmul.wide.u32 %d23, %r21, 16;\nadd.u64 %d24, %d24, %d23;\nmul.wide.u32 %d25, %r28, 4;\nadd.u64 %d27, %d25, %d3;\nadd.u64 %d25, %d25, ${VOFFC * 4};\nmul.wide.u32 %d26, %r27, 4;\n")
+    b.push("add.u64 %d28, %d26, %d4;\nld.global.f32 %f14, [%d28];\nadd.u64 %d28, %d26, %d5;\nld.global.f32 %f15, [%d28];\n")
+    // Where the thread puts its k and q, and k by channel.
+    b.push("and.b32 %r60, %r21, 28;\nshl.b32 %r60, %r60, 3;\nand.b32 %r61, %r21, 1;\nshl.b32 %r61, %r61, 4;\nadd.u32 %r60, %r60, %r61;\nand.b32 %r61, %r21, 2;\nshl.b32 %r61, %r61, 1;\nadd.u32 %r60, %r60, %r61;\nshl.b32 %r61, %r23, 8;\nadd.u32 %r60, %r60, %r61;\nadd.u32 %r60, %r60, %r25;\n")
+    b.push("and.b32 %r61, %r23, 6;\nshl.b32 %r61, %r61, 2;\nand.b32 %r62, %r23, 1;\nshl.b32 %r62, %r62, 1;\nadd.u32 %r61, %r61, %r62;\nshl.b32 %r62, %r21, 7;\nadd.u32 %r61, %r61, %r62;\nadd.u32 %r61, %r61, %r25;\n")
+    // Rows of 256 and of 32 bytes: `%r62` and `%r63` for column `g`, the lane's four numbers. `%r64` those of 16 floats.
+    b.push("shl.b32 %r65, %r26, 3;\nadd.u32 %r65, %r65, %r25;\nshl.b32 %r62, %r24, 8;\nadd.u32 %r62, %r62, %r65;\nshl.b32 %r63, %r24, 5;\nadd.u32 %r63, %r63, %r65;\nshl.b32 %r64, %r26, 4;\nadd.u32 %r64, %r64, %r25;\nshl.b32 %r66, %r23, 11;\nadd.u32 %r66, %r66, %r62;\n")
+    // `%r70` to `%r73`: the lane with the rows of this one and column pair `t`; `%p20` to `%p23`: this lane is it.
+    for t in 0..4u64 { b.push("and.b32 %r${70 + t}, %r21, 28;\nadd.u32 %r${70 + t}, %r${70 + t}, $t;\nsetp.eq.u32 %p${20 + t}, %r26, $t;\n") }
+    b.push("and.b32 %r67, %r22, 15;\nshl.b32 %r68, %r67, 2;\nadd.u32 %r68, %r68, %r25;\nsetp.lt.u32 %p15, %r22, 16;\nsetp.lt.u32 %p16, %r23, 4;\nsetp.eq.u32 %p17, %r22, 0;\n")
+    b.push("${next_block("first")}@!%p1 ret;\nblock:\n")
+    // Into shared memory.
+    b.push("mov.u32 %r54, %r50;\nmov.u32 %r55, %r51;\nmov.u32 %r56, %r52;\nmov.u32 %r57, %r53;\n")
+    for v in 0..4u64 {
+        // v: k of token w, of w + 8, q of w, of w + 8.
+        let to = v * 2048
+        for i in 0..4u64 { b.push("cvt.rn.f16.f32 %h$i, %f${40 + v * 4 + i};\n") }
+        b.push("mov.b32 %r80, {%h0, %h1};\nmov.b32 %r81, {%h2, %h3};\nst.shared.b32 [%r60+$to], %r80;\nst.shared.b32 [%r60+${to + 8}], %r81;\n")
+        if v < 2 { for i in 0..4u64 { b.push("st.shared.b16 [%r61+${turned + i * 32 + v * 4}], %h$i;\n") } }
+    }
+    for i in 0..8u64 { b.push("mov.f32 %f${268 + i}, %f${56 + i};\n") }
+    b.push("${blood_serve.ptx.sigmoid(12, 64)}${softplus_of("%f65")}mul.rn.f32 %f13, %f14, %f16;\nsetp.lt.u32 %p3, %r67, %r55;\nselp.f32 %f12, %f12, 0f00000000, %p3;\nselp.f32 %f13, %f13, 0f00000000, %p3;\n@%p15 st.shared.f32 [%r68+$logs], %f13;\n@%p15 st.shared.f32 [%r68+${logs + 64}], %f12;\n")
+    b.push("${next_block("then")}bar.sync 0;\n")
+    // `%f100` to `%f115`: M . k (two blocks of eight tokens) and M . q (two).
+    b.push(blood_serve.ptx.clear_floats(100, 16))
+    for m in 0..8u64 {
+        for c in 0..2u64 { for r in 0..2u64 {
+            let f = 204 + m * 8 + c * 4 + r * 2
+            b.push("cvt.rn.f16.f32 %h0, %f$f;\ncvt.rn.f16.f32 %h1, %f${f + 1};\nmov.b32 %r${80 + c * 2 + r}, {%h0, %h1};\n")
+        } }
+        for v in 0..4u64 { b.push("ld.shared.v2.b32 {%r${84 + v * 2}, %r${85 + v * 2}}, [%r62+${v * 2048 + m * 32}];\n") }
+        for v in 0..4u64 { b.push(tensor_product(100 + v * 4, ["%r80", "%r81", "%r82", "%r83"], 84 + v * 2)) }
+    }
+    // Warps 0 to 3: k . k and k . q, `%f120` to `%f123`.
+    b.push("@!%p16 bra no_grams;\n${blood_serve.ptx.clear_floats(120, 4)}")
+    for m in 0..8u64 {
+        b.push("ld.shared.v2.b32 {%r80, %r82}, [%r62+${m * 32}];\nld.shared.v2.b32 {%r81, %r83}, [%r62+${2048 + m * 32}];\nld.shared.v2.b32 {%r84, %r85}, [%r66+${m * 32}];\n")
+        b.push(tensor_product(120, ["%r80", "%r81", "%r82", "%r83"], 84))
+    }
+    b.push("no_grams:\n@!%p17 bra summed;\n")
+    for i in 0..4u64 { b.push("ld.shared.v4.f32 {%f${140 + i * 4}, %f${141 + i * 4}, %f${142 + i * 4}, %f${143 + i * 4}}, [%r25+${logs + i * 16}];\n") }
+    for i in 1..16u64 { b.push("add.rn.f32 %f${140 + i}, %f${140 + i}, %f${139 + i};\n") }
+    for i in 0..4u64 { b.push("st.shared.v4.f32 [%r25+${logs + 128 + i * 16}], {%f${140 + i * 4}, %f${141 + i * 4}, %f${142 + i * 4}, %f${143 + i * 4}};\n") }
+    b.push("summed:\nbar.sync 0;\n")
+    // `%f124` S and `%f276` beta of the lane's four tokens, `%f130` exp(S), `%f134` exp(S[15] - S), `%f138` exp(S[15]).
+    b.push("shl.b32 %r69, %r26, 3;\nadd.u32 %r69, %r69, %r25;\nld.shared.f32 %f128, [%r25+${logs + 188}];\n")
+    for h in 0..2u64 { b.push("ld.shared.v2.f32 {%f${124 + h * 2}, %f${125 + h * 2}}, [%r69+${logs + 128 + h * 32}];\nld.shared.v2.f32 {%f${276 + h * 2}, %f${277 + h * 2}}, [%r69+${logs + 64 + h * 32}];\n") }
+    for i in 0..4u64 { b.push("${exp_of(130 + i, "%f${124 + i}")}sub.rn.f32 %f${134 + i}, %f128, %f${124 + i};\n${exp_of(134 + i, "%f${134 + i}")}") }
+    b.push(exp_of(138, "%f128"))
+    for v in 0..4u64 { for r in 0..2u64 { for e in 0..2u64 { let f = 100 + v * 4 + r * 2 + e; b.push("mul.rn.f32 %f$f, %f$f, %f${130 + v % 2 * 2 + e};\n") } } }
+    b.push("@!%p16 bra no_shares;\nshl.b32 %r80, %r24, 2;\nadd.u32 %r80, %r80, %r25;\nld.shared.f32 %f139, [%r80+${logs + 128}];\nld.shared.f32 %f140, [%r80+${logs + 160}];\nand.b32 %r81, %r23, 1;\nshl.b32 %r82, %r81, 3;\nshl.b32 %r83, %r26, 1;\nadd.u32 %r82, %r82, %r83;\nshl.b32 %r83, %r82, 2;\nadd.u32 %r83, %r83, %r25;\nld.shared.v2.f32 {%f141, %f142}, [%r83+${logs + 128}];\n")
+    for r in 0..2u64 { for e in 0..2u64 {
+        let f = 120 + r * 2 + e
+        b.push("sub.rn.f32 %f143, %f${141 + e}, %f${139 + r};\n${exp_of(143, "%f143")}mul.rn.f32 %f$f, %f$f, %f143;\nadd.u32 %r84, %r82, $e;\nadd.u32 %r85, %r24, ${r * 8};\nsetp.ge.u32 %p3, %r84, %r85;\nselp.f32 %f$f, %f$f, 0f00000000, %p3;\n")
+    } }
+    // k . k by s, then the lane's four; k . q by j, then s in the same order.
+    b.push("setp.ge.u32 %p3, %r23, 2;\n@%p3 bra reads;\nshl.b32 %r86, %r24, 6;\nadd.u32 %r86, %r86, %r64;\nshl.b32 %r87, %r81, 3;\nadd.u32 %r86, %r86, %r87;\n")
+    for r in 0..2u64 { b.push("st.shared.v2.f32 [%r86+${keys + r * 512}], {%f${120 + r * 2}, %f${121 + r * 2}};\n") }
+    b.push("bra no_shares;\nreads:\nshl.b32 %r86, %r82, 5;\nadd.u32 %r86, %r86, %r25;\nand.b32 %r87, %r24, 6;\nshl.b32 %r87, %r87, 2;\nadd.u32 %r86, %r86, %r87;\nand.b32 %r87, %r24, 1;\nshl.b32 %r87, %r87, 1;\nadd.u32 %r86, %r86, %r87;\n")
+    for r in 0..2u64 { for e in 0..2u64 { b.push("cvt.rn.f16.f32 %h0, %f${120 + r * 2 + e};\nst.shared.b16 [%r86+${reads + e * 32 + r * 4}], %h0;\n") } }
+    b.push("no_shares:\nbar.sync 0;\n")
+    // Token by token: `%f(280 + slot * 2 + r)` is `d` of the lane's four tokens.
+    for i in 0..16u64 { b.push("ld.shared.v4.f32 {%f${140 + i * 4}, %f${141 + i * 4}, %f${142 + i * 4}, %f${143 + i * 4}}, [%r64+${keys + i * 64}];\n") }
+    for i in 0..16u64 {
+        let slot = i / 8 * 2 + i % 2
+        let t = i % 8 / 2
+        for r in 0..2u64 {
+            b.push("sub.rn.f32 %f${20 + r}, %f${268 + slot * 2 + r}, %f${100 + slot / 2 * 4 + r * 2 + slot % 2};\nmul.rn.f32 %f${20 + r}, %f${20 + r}, %f${276 + slot};\n@%p${20 + t} mov.f32 %f${280 + slot * 2 + r}, %f${20 + r};\n")
+            b.push("shfl.sync.idx.b32 %f${22 + r}, %f${20 + r}, %r${70 + t}, 31, 4294967295;\n")
+        }
+        for r in 0..2u64 { for j in 0..4u64 { let f = 100 + j / 2 * 4 + r * 2 + j % 2; b.push("fma.rn.f32 %f$f, %f${22 + r}, %f${140 + i * 4 + j}, %f$f;\n") } }
+    }
+    b.push(left_factor(280, 80))
+    for v in 0..2u64 { b.push("ld.shared.v2.b32 {%r${84 + v * 2}, %r${85 + v * 2}}, [%r63+${reads + v * 256}];\n${tensor_product(108 + v * 4, ["%r80", "%r81", "%r82", "%r83"], 84 + v * 2)}") }
+    for i in 0..4u64 { for r in 0..2u64 { b.push("mul.rn.f32 %f${280 + i * 2 + r}, %f${280 + i * 2 + r}, %f${134 + i};\n") } }
+    b.push(left_factor(280, 80))
+    for c in 0..16u64 {
+        for i in 0..4u64 { b.push("mul.rn.f32 %f${204 + c * 4 + i}, %f${204 + c * 4 + i}, %f138;\n") }
+        b.push("ld.shared.v2.b32 {%r84, %r85}, [%r63+${turned + c * 256}];\n${tensor_product(204 + c * 4, ["%r80", "%r81", "%r82", "%r83"], 84)}")
+    }
+    b.push("setp.eq.u32 %p3, %r56, 0;\n@%p3 bra no_readout;\n")
+    for j in 0..4u64 {
+        b.push("shl.b32 %r80, %r26, 1;\nadd.u32 %r80, %r80, ${j / 2 * 8 + j % 2};\nsetp.lt.u32 %p3, %r80, %r55;\nadd.u32 %r80, %r80, %r54;\nmul.wide.u32 %d28, %r80, ${INNER_BYTES};\nadd.u64 %d28, %d28, %d27;\n")
+        for r in 0..2u64 { b.push("mul.rn.f32 %f20, %f${108 + j / 2 * 4 + r * 2 + j % 2}, ${scale_hex()};\n@%p3 st.global.f32 [%d28+${r * 32}], %f20;\n") }
+    }
+    b.push("no_readout:\nsetp.eq.u32 %p3, %r57, 0;\n@%p3 bra no_store;\n")
+    for c in 0..16u64 { for r in 0..2u64 { let f = 204 + c * 4 + r * 2; b.push("st.global.v2.f32 [%d22+${r * 8 * DHEAD + c * 32}], {%f$f, %f${f + 1}};\n") } }
+    b.push("no_store:\nbar.sync 0;\n@%p1 bra block;\n")
+    blood_serve.ptx.kernel("gdn_blocks", 12, b)
+}
+
+/// Plans the next block of `blocks_program` and starts its loads. `%r50` is its first row, `%r51`
+/// its length (`%p1`: not 0), `%r52` whether it has a readout, `%r53` whether the state is stored
+/// after it. `%f40` to `%f55` are k of tokens `w` and `w + 8` and q of those, `%f56` to `%f63` V of
+/// the lane's four tokens and two rows, `%f64` and `%f65` beta and alpha of token `tid % 16`.
+priv fn next_block(label: str) -> str {
+    let b = "mov.u32 %r50, 0;\nmov.u32 %r51, 0;\nmov.u32 %r52, 0;\nmov.u32 %r53, 0;\nmov.u64 %d50, %d11;\nmov.u64 %d51, %d10;\nsetp.eq.u32 %p2, %r41, 0;\n@%p2 bra new_$label;\n"
+    b.push("min.u32 %r51, %r41, 16;\nmov.u32 %r50, %r40;\nadd.u32 %r40, %r40, %r51;\nsub.u32 %r41, %r41, %r51;\nbra planned_$label;\nnew_$label:\n")
+    b.push("setp.ge.u32 %p2, %r30, %r35;\n@%p2 bra planned_$label;\nmov.u64 %d50, %d1;\nmov.u64 %d51, %d0;\nsub.u32 %r58, %r35, %r30;\nsetp.lt.u32 %p3, %r44, %r42;\nsub.u32 %r59, %r42, %r44;\n@%p3 min.u32 %r58, %r58, %r59;\nmin.u32 %r51, %r58, 16;\nmov.u32 %r50, %r30;\nadd.u32 %r30, %r30, %r51;\nadd.u32 %r44, %r44, %r51;\nmov.u32 %r52, 1;\n")
+    b.push("setp.eq.u32 %p2, %r42, 0;\nsetp.eq.u32 %p3, %r30, %r35;\nand.pred %p3, %p3, %p2;\nsetp.eq.u32 %p2, %r44, %r42;\nor.pred %p3, %p3, %p2;\nselp.u32 %r53, 1, 0, %p3;\nplanned_$label:\nsetp.ne.u32 %p1, %r51, 0;\n@!%p1 bra loaded_$label;\nsub.u32 %r58, %r51, 1;\n")
+    for i in 0..2u64 {
+        b.push("add.u32 %r59, %r23, ${i * 8};\nmin.u32 %r59, %r59, %r58;\nadd.u32 %r59, %r59, %r50;\nmul.wide.u32 %d52, %r59, ${CH_BYTES};\nadd.u64 %d52, %d52, %d50;\nadd.u64 %d52, %d52, %d24;\n")
+        b.push("${blood_serve.ptx.load4("f32", "%f", 40 + i * 4, "%d52", KOFFB)}${blood_serve.ptx.load4("f32", "%f", 48 + i * 4, "%d52", 0)}")
+    }
+    for j in 0..4u64 {
+        b.push("shl.b32 %r59, %r26, 1;\nadd.u32 %r59, %r59, ${j / 2 * 8 + j % 2};\nmin.u32 %r59, %r59, %r58;\nadd.u32 %r59, %r59, %r50;\nmul.wide.u32 %d52, %r59, ${CH_BYTES};\nadd.u64 %d52, %d52, %d50;\nadd.u64 %d52, %d52, %d25;\nld.global.f32 %f${56 + j * 2}, [%d52];\nld.global.f32 %f${57 + j * 2}, [%d52+32];\n")
+    }
+    b.push("min.u32 %r59, %r67, %r58;\nadd.u32 %r59, %r59, %r50;\nmul.wide.u32 %d52, %r59, 256;\nadd.u64 %d52, %d52, %d51;\nadd.u64 %d52, %d52, %d26;\nld.global.f32 %f64, [%d52];\nld.global.f32 %f65, [%d52+128];\nloaded_$label:\n")
+    b
+}
+
+/// `%f<to> = exp(x)`.
+priv fn exp_of(to: u64, x: str) -> str { "mul.rn.f32 %f$to, $x, ${log2e_hex()};\nex2.approx.f32 %f$to, %f$to;\n" }
+
+/// Eight F32 `%f(from + slot * 2 + r)` as FP16 in the four words of a left factor from `%r<to>` on.
+priv fn left_factor(from: u64, to: u64) -> str {
+    let b = ""
+    for h in 0..2u64 { for r in 0..2u64 { b.push("cvt.rn.f16.f32 %h0, %f${from + h * 4 + r};\ncvt.rn.f16.f32 %h1, %f${from + h * 4 + 2 + r};\nmov.b32 %r${to + h * 2 + r}, {%h0, %h1};\n") } }
+    b
+}
+
+/// Adds the product of the 16 rows in the words `a` and the eight columns in `%r<x>` and the next to `%f<sum>` on.
+priv fn tensor_product(sum: u64, a: [str], x: u64) -> str {
+    let c = "{%f$sum, %f${sum + 1}, %f${sum + 2}, %f${sum + 3}}"
+    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 $c, {${a[0]}, ${a[1]}, ${a[2]}, ${a[3]}}, {%r$x, %r${x + 1}}, $c;\n"
+}
+
+/// `%f16 = softplus(alpha + dt)`, that is `log(1 + exp(-|x|)) + max(x, 0)`, with `dt` in `%f15`. Uses `%f18`.
+priv fn softplus_of(alpha: str) -> str {
+    "add.rn.f32 %f16, $alpha, %f15;\nabs.f32 %f18, %f16;\nmul.rn.f32 %f18, %f18, ${blood_serve.ptx.float(-1.4426950408889634f32)};\nex2.approx.f32 %f18, %f18;\nadd.rn.f32 %f18, %f18, 0f3F800000;\nlg2.approx.f32 %f18, %f18;\nmul.rn.f32 %f18, %f18, ${ln2_hex()};\nmax.f32 %f16, %f16, 0f00000000;\nadd.rn.f32 %f16, %f16, %f18;\n"
 }
 
 /// The gated norm: `gate` in `recurrent.blood`. One warp per value head (`%r20`) and row
@@ -169,8 +354,12 @@ pub fn convolve(d: Dev, n: u64, seqs_at: u64, stride: u64, turns: u64) needs { b
     blood_serve.gpu.Accelerator.start("gdn_conv", (CH / D / 8, n), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n, seqs_at, stride, turns, d.old_qkvz])?
 }
 
-/// Starts the state update and readout over the `n` rows.
-pub fn update(d: Dev, n: u64, seqs_at: u64, stride: u64, turns: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+/// Starts the state update and readout over the `n` rows; `near` as in `run_seqs_at`.
+pub fn update(d: Dev, n: u64, seqs_at: u64, stride: u64, turns: u64, near: bool) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    if near {
+        blood_serve.gpu.Accelerator.start("gdn_blocks", (VH, n), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n, seqs_at, stride, turns, d.old_ba, d.old_conv])?
+        return
+    }
     blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 8, n), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n, seqs_at, stride, turns, d.old_ba, d.old_conv])?
 }
 
@@ -185,6 +374,7 @@ pub fn program() -> str {
     out.push(blood_serve.ptx_split.programs("gdn_proj", EMBED, false))
     out.push(conv_program())
     out.push(delta_program())
+    out.push(blocks_program())
     out.push(gate_program())
     out.push(blood_serve.ptx_split.programs("gdn_out", INNER, false))
     out
@@ -400,7 +590,7 @@ pub fn project_out(d: Dev, out_at: u64, n: u64) needs { blood_serve.gpu.Accelera
 pub fn run_at(d: Dev, x_at: u64, out_at: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     project(d, x_at, n)?
     convolve(d, n, d.seq0, 0, d.seq0)?
-    update(d, n, d.seq0, 0, d.seq0)?
+    update(d, n, d.seq0, 0, d.seq0, n >= 8)?
     gate(d, n)?
     project_out(d, out_at, n)?
 }
@@ -409,13 +599,14 @@ pub fn run_at(d: Dev, x_at: u64, out_at: u64, n: u64) needs { blood_serve.gpu.Ac
 /// numbers (one per token row of `x_at`), and `stride` the bytes per slot of the sequence pool the
 /// state lives in. Each token reads and writes the state of its own sequence; tokens of one
 /// sequence must be next to each other and in order, which a scheduler pass guarantees. `turns` is
-/// the table of `take_turn`; a block that has rows to repeat gets them from `on_rows`.
-pub fn run_seqs_at(d: Dev, x_at: u64, out_at: u64, n: u64, seqs_at: u64, stride: u64, turns: u64)
+/// the table of `take_turn`; a block that has rows to repeat gets them from `on_rows`. `near` says
+/// that most rows have neighbours of the same sequence; it changes the speed and the rounding.
+pub fn run_seqs_at(d: Dev, x_at: u64, out_at: u64, n: u64, seqs_at: u64, stride: u64, turns: u64, near: bool)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     if n > d.nmax { fail gpu_err("bad token count for the block") }
     project(d, x_at, n)?
     convolve(d, n, seqs_at, stride, turns)?
-    update(d, n, seqs_at, stride, turns)?
+    update(d, n, seqs_at, stride, turns, near)?
     gate(d, n)?
     project_out(d, out_at, n)?
 }
@@ -437,7 +628,7 @@ pub fn run_timed_at(d: Dev, x_at: u64, out_at: u64, n: u64, mut ts: [u64])
     for i in 0..5u64 {
         if i == 0 { project(d, x_at, n)? }
         if i == 1 { convolve(d, n, d.seq0, 0, d.seq0)? }
-        if i == 2 { update(d, n, d.seq0, 0, d.seq0)? }
+        if i == 2 { update(d, n, d.seq0, 0, d.seq0, n >= 8)? }
         if i == 3 { gate(d, n)? }
         if i == 4 { project_out(d, out_at, n)? }
         wait_one(out_at)?

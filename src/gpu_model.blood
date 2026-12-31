@@ -387,7 +387,7 @@ priv fn attn_dev(w: blood_serve.ptx_attn.Weights, c: blood_serve.ptx_attn.Cache,
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     if len + n > c.slots { fail blood_serve.gpu.GpuError { why: "the cache is full" } }
     let maxp = (len + n + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
-    blood_serve.ptx_attn.launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, 0, 0, len, maxp, x_at, out_at, n, 0) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+    blood_serve.ptx_attn.launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, 0, 0, len, maxp, x_at, out_at, n, 0, false) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
 }
 
 /// Runs the layer over the `n` rows of `WIDE` f32 in `l.x`, in place, waiting after every
@@ -495,7 +495,7 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
     let t0 = std.time.wall_ns().to_u64()
     mix_go(l, l.attn_mix, n)?
     if l.gdn is .Some(d) {
-        blood_serve.ptxgdn.run_seqs_at(d, l.mixed, l.branch, n, seqs_at, pool.seq_bytes, turns)?
+        blood_serve.ptxgdn.run_seqs_at(d, l.mixed, l.branch, n, seqs_at, pool.seq_bytes, turns, blood_serve.ptx_attn.many_near(poss, n))?
     } else if l.attn_w is .Some(w) {
         if l.attn_gcache is .Some(cch) { if l.attn_scr is .Some(s) {
             let maxlen: u64 = 0
@@ -503,7 +503,7 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
             if maxlen > pool.ctx { fail blood_serve.gpu.GpuError { why: "the cache is full" } }
             let maxp = (maxlen + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
             blood_serve.ptx_attn.launch(w, l.attn_rope, s, cch.k, cch.v, cch.raw, cch.pooled,
-                pool.seq_bytes, seqs_at, poss_at, 0, maxp, l.mixed, l.branch, n, 1) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+                pool.seq_bytes, seqs_at, poss_at, 0, maxp, l.mixed, l.branch, n, 1, blood_serve.ptx_attn.many_near(poss, n)) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         } }
     }
     blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?

@@ -87,18 +87,16 @@ test "gdn layer 0: one pass of 8 sequences equals solo runs, reused slot starts 
             let dev = blood_serve.ptxgdn.init_with_state(files, 0, TOTAL, gdn_hist_at(pool, 0), gdn_mat_at(pool, 0), .None)?
             let got = Vec.filled(TOTAL * 2048, 0.0f32)
             blood_serve.gpu.Accelerator.write_floats(dev.xbuf, x.view_of())?
-            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, TOTAL, seqs_at(pass), pool.seq_bytes, dev.seq0)?
+            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, TOTAL, seqs_at(pass), pool.seq_bytes, dev.seq0, false)?
             blood_serve.gpu.Accelerator.read_floats(mut got, dev.out)?
             // Each sequence against its solo run.
-            let worst: f32 = 0.0
             for s in 0..8 {
                 let n: u64 = lens[s] * 2048
                 let (rel, _) = relerr(got[offs[s] * 2048..offs[s] * 2048 + n], solo[offs[s] * 2048..offs[s] * 2048 + n])
                 dbg("seq $s len ${lens[s]}: relrms $rel")
-                assert rel < 1.0e-4 // also fails on NaN
-                if rel > worst { worst = rel }
+                // A solo run of eight tokens has FP16 factors and the batch has not. Fails on NaN too.
+                assert rel < if lens[s] >= 8 { 1.0e-3f32 } else { 1.0e-4f32 }
             }
-            assert worst < 1.0e-4
             // A freed slot used again: zero slot 3 (it held the 2-token sequence), then run a
             // fresh 5-token sequence there; it must match a solo run on fresh state.
             zero_slot(pool, 3)?
@@ -115,7 +113,7 @@ test "gdn layer 0: one pass of 8 sequences equals solo runs, reused slot starts 
             pass_write(rpass, rseqs.view_of(), rpos.view_of())?
             blood_serve.gpu.Accelerator.write_floats(dev.xbuf, rx.view_of())?
             let rgot = Vec.filled(5 * 2048, 0.0f32)
-            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, 5, seqs_at(rpass), pool.seq_bytes, dev.seq0)?
+            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, 5, seqs_at(rpass), pool.seq_bytes, dev.seq0, false)?
             blood_serve.gpu.Accelerator.read_floats(mut rgot, dev.out)?
             let (reld, maxd) = relerr(rgot.view_of(), rsolo.view_of())
             dbg("reused slot 3 vs fresh: relrms $reld maxdiff $maxd")
@@ -157,15 +155,13 @@ test "attn layer 3: one pass of 8 sequences equals solo runs, reused slot starts
             let got = Vec.filled(TOTAL * 2048, 0.0f32)
             blood_serve.ptx_attn.run_seqs(w, rope, attn_k_at(pool, 0), attn_v_at(pool, 0), attn_raw_at(pool, 0), attn_pooled_at(pool, 0),
                 pool.seq_bytes, slots, pass.at, seqs.view_of(), pos.view_of(), x.view_of(), TOTAL, mut got) catch { blood_serve.ptx_attn.Error { why } => { dbg("run_seqs: $why"); fail blood_serve.ptx_attn.Error { why } } }
-            let worst: f32 = 0.0
             for s in 0..8 {
                 let n: u64 = lens[s] * 2048
                 let (rel, _) = relerr(got[offs[s] * 2048..offs[s] * 2048 + n], solo[offs[s] * 2048..offs[s] * 2048 + n])
                 dbg("seq $s len ${lens[s]}: relrms $rel")
-                assert rel < 1.0e-4 // also fails on NaN
-                if rel > worst { worst = rel }
+                // A solo run of eight tokens has FP16 factors and the batch has not. Fails on NaN too.
+                assert rel < if lens[s] >= 8 { 1.0e-3f32 } else { 1.0e-4f32 }
             }
-            assert worst < 1.0e-4
             // A freed slot used again: zero slot 5, run a fresh 6-token sequence there.
             zero_slot(pool, 5)?
             let reuse_ids: Vec<u32> = Vec.with_capacity<u32>(6)

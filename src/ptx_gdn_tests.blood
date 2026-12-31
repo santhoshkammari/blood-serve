@@ -1,16 +1,19 @@
 /// The GDN block on the GPU against the CPU version in `recurrent.blood`, on the real layer 0
-/// weights: the same 16 tokens in one call must match the CPU within 1e-3 relative error, and
-/// 16 tokens in one call must match 16 calls of one token. Needs the checkpoint and a GPU; on a
+/// weights: the same 40 tokens in one call must match the CPU within 1e-3 relative error, and
+/// 40 tokens in one call must match 40 calls of one token. Needs the checkpoint and a GPU; on a
 /// machine without either, `blood test -k` this name fails on purpose, like `blockcheck` does.
 namespace blood_serve.ptxgdn
+
+priv const TOKENS: u64 = 40
 
 test "gdn block on layer 0 weights matches the CPU recurrent step" {
     provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
         let dir = "/disk1/models/Qwen4-35B-A3B"
         let files = blood_serve.st.open(dir)?
         defer { files.close() }
-        // 16 tokens: prompt 0's five ids, then eleven more valid ones.
-        let ids: [u32] = [760, 6511, 314, 9338, 369, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100]
+        // 40 tokens: prompt 0's five ids, then more valid ones. The convolution shares them out to three groups.
+        let ids: Vec<u32> = [760, 6511, 314, 9338, 369]
+        for i in 0..TOKENS - 5 { ids.push((100 + i * 100).to_u32()) }
         // The block sees 2048-wide rows; one stream of each token's embedding row.
         let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
         // The CPU reference: the same weights through `recurrent.blood`, token by token.
@@ -22,23 +25,23 @@ test "gdn block on layer 0 weights matches the CPU recurrent step" {
             out: r.out,
         }
         let cache = recurrent.Cache.new(m.delta, 1, 1, .Exact)?
-        let want = Vec.filled(16 * 2048, 0.0f32)
+        let want = Vec.filled(TOKENS * 2048, 0.0f32)
         cache.eval(0, 0, w, x, mut want, 1)?
         // The GPU block: weights up once, state stays on the device between calls.
         let cuda = blood_serve.cuda.Cuda.open(program()) catch { blood_serve.gpu.GpuError { why } => { dbg("open: $why"); fail blood_serve.gpu.GpuError { why } } }
         provide { blood_serve.cuda.Nvidia(cuda) } {
-            let dev = init(files, 0, 32)?
+            let dev = init(files, 0, TOKENS)?
             let got = run(dev, x)?
             // The same block, one token per call, on its own state.
             let dev1 = init(files, 0, 1)?
-            let step = Vec.filled(16 * 2048, 0.0f32)
-            for t in 0..16 {
+            let step = Vec.filled(TOKENS * 2048, 0.0f32)
+            for t in 0..TOKENS {
                 let o = run(dev1, x[t * 2048..(t + 1) * 2048])?
                 for j in 0..2048 { step[t * 2048 + j] = o[j] }
             }
             free(dev)
             free(dev1)
-            // One call against the CPU, and one call against sixteen single-token calls.
+            // One call against the CPU, and one call against single-token calls.
             let sumsq: f32 = 0.0
             let refsq: f32 = 0.0
             let maxd: f32 = 0.0
@@ -60,8 +63,68 @@ test "gdn block on layer 0 weights matches the CPU recurrent step" {
                 let ad = if d < 0.0 { -d } else { d }
                 if ad > stepd { stepd = ad }
             }
-            dbg("one call vs 16 steps: maxdiff=${stepd}")
-            assert stepd < 1.0e-5
+            dbg("one call vs steps: maxdiff=${stepd}")
+            // One call rounds the state, keys and queries to FP16 for the products; a token on its own doesn't.
+            assert stepd < 1.5e-4
+        }
+    }
+}
+
+/// Three sequences in two passes of 64 and 49 rows. The first pass has rows after the sure ones, and
+/// the second repeats some of those: 20 (more than a block), none, and 3.
+test "gdn in blocks of tokens matches token by token, with rows that are not sure" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let ids: Vec<u32> = []
+        for i in 0..64 { ids.push((1000 + i * 7919 % 90000).to_u32()) }
+        let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
+        let cuda = blood_serve.cuda.Cuda.open(program()) catch { blood_serve.gpu.GpuError { why } => { dbg("open: $why"); fail blood_serve.gpu.GpuError { why } } }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let outs: Vec<Vec<f32>> = []
+            for near in [false, true] {
+                let pool = blood_serve.gpustate.pool_new(1, 0, 8, 3)?
+                let own = init_with_state(files, 0, 64, blood_serve.gpustate.gdn_hist_at(pool, 0), blood_serve.gpustate.gdn_mat_at(pool, 0), .None)?
+                let other = new_rows(64)?
+                let turns_at = blood_serve.gpu.Accelerator.reserve(48)?
+                blood_serve.gpu.Accelerator.write_floats(own.xbuf, x.view_of())?
+                for pass in 0..2u64 {
+                    let lens: [u64] = if pass == 0 { [37, 5, 22] } else { [33, 1, 15] }
+                    let turns: [u32] = if pass == 0 { [0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 3, 0] } else { [10, 20, 0, 0, 0, 0, 0, 0, 45, 3, 15, 0] }
+                    let seqs: Vec<u32> = []
+                    for s in 0..3u64 { for _ in 0..lens[s] { seqs.push(s.to_u32()) } }
+                    let n = seqs.len()
+                    let at = blood_serve.gpustate.pass_new(n)?
+                    blood_serve.gpustate.pass_write(at, seqs.view_of(), Vec.filled(n, 0u32).view_of())?
+                    blood_serve.gpu.Accelerator.write_numbers(turns_at, turns)?
+                    let dev = if pass == 0 { on_rows(own, own_rows(own), other) } else { on_rows(own, other, own_rows(own)) }
+                    run_seqs_at(dev, own.xbuf, own.out, n, blood_serve.gpustate.seqs_at(at), pool.seq_bytes, turns_at, near)?
+                    let out = Vec.filled(n * 2048, 0.0f32)
+                    blood_serve.gpu.Accelerator.read_floats(mut out, own.out)?
+                    outs.push(out)
+                    for s in 0..3u64 {
+                        let state = Vec.filled(VHD * D, 0.0f32)
+                        blood_serve.gpu.Accelerator.read_floats(mut state, own.mat + s * pool.seq_bytes)?
+                        outs.push(state)
+                    }
+                    blood_serve.gpustate.pass_free(at)
+                }
+                blood_serve.gpu.Accelerator.release(turns_at)
+                free_rows(other)
+                free(own)
+                blood_serve.gpustate.pool_free(pool)
+            }
+            for i in 0..8 {
+                let (off, all) = (0.0f32, 0.0f32)
+                for j in 0..outs[i].len() {
+                    let d = outs[i][j] - outs[i + 8][j]
+                    off += d * d
+                    all += outs[i][j] * outs[i][j]
+                }
+                let rel = (off / all).sqrt()
+                dbg("pass ${i / 4}, ${if i % 4 == 0 { "readout" } else { "state" }} ${i % 4}: relrms $rel")
+                assert rel < 1.0e-3
+            }
         }
     }
 }

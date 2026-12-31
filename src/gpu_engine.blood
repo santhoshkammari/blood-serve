@@ -75,6 +75,10 @@ pub struct Engine {
     /// Per slot, how many positions the draft layer's cache holds, and the tokens it drafted.
     priv draft_lens: Vec<u64>,
     pub guesses: Vec<u32>,
+    /// The most tokens a round may draft for a sequence by copying from its own text: 0 is off. A
+    /// copied draft goes in place of the draft layer's tokens.
+    pub copies: u64,
+    pub copiers: Vec<blood_serve.copying.Copier>,
 }
 
 /// The draft layer (MTP) on the device: its input side, its block, and its head, which has the
@@ -240,7 +244,8 @@ pub fn open_with(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers:
     blood_serve.ptxple.scattered(files, m.ple.table)?
     Engine {
         hd, n_layers, pool, pass_buf, lens, ple_states, ple_rings, peak, layers, nmax, ctx,
-        turns: Vec.filled(slots * 4, 0u32), turns_at, kept, passes: 0, drafter, drafts: DRAFTS,
+        turns: Vec.filled(slots * 4, 0u32), turns_at, kept, passes: 0, drafter, drafts: DRAFTS, copies: 0,
+        copiers: fresh_copiers(slots),
         draft_lens: Vec.filled(slots, 0u64), guesses: Vec.filled(slots * DRAFTS, 0u32),
     }
 }
@@ -281,6 +286,7 @@ pub fn reset_slot(mut eng: Engine, slot: u64) needs { blood_serve.gpu.Accelerato
     eng.lens[slot] = 0
     eng.draft_lens[slot] = 0
     for i in 0..4 { eng.turns[slot * 4 + i] = 0 }
+    eng.copiers[slot] = blood_serve.copying.start()
     eng.ple_states[slot] = blood_serve.ple.State.new()
 }
 
@@ -384,12 +390,12 @@ pub fn pass_batch(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q
     (out, load_ns, comp_ns)
 }
 
-/// Drafts `eng.drafts` tokens for each sequence of a pass that just ended, into `eng.guesses`. The rows
+/// Drafts `most` tokens for each sequence of a pass that just ended, into `eng.guesses`. The rows
 /// are the tokens the draft layer has not seen yet, up to the one the pass chose: row `r` is token
 /// `toks[r]` of slot `seqs[r]`, and `from[r]` the pass's row before it. The first step runs them all,
 /// and each next step the token drafted last, on the draft layer's own residual. The steps follow each other
 /// on the device, and nothing waits before the last.
-priv fn draft(mut eng: Engine, seqs: [u32], toks: [u32], from: [u32])
+priv fn draft(mut eng: Engine, seqs: [u32], toks: [u32], from: [u32], most: u64)
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock } fails { blood_serve.gpu.GpuError, attention.Error } {
     let d = if eng.drafter is .Some(d) { d } else { fail blood_serve.gpu.GpuError { why: "the engine was opened without drafts" } }
     let n = toks.len()
@@ -406,18 +412,29 @@ priv fn draft(mut eng: Engine, seqs: [u32], toks: [u32], from: [u32])
         }
     }
     let users = who.len()
+    // The first step always runs, since the draft layer keeps its own state; the others only for
+    // sequences without a copied draft.
+    let steps = most
+    if eng.copies > 0 {
+        let found: u64 = 0
+        for s in who {
+            blood_serve.copying.next(mut eng.copiers[s], eng.copies)
+            if eng.copiers[s].draft.len() > 0 { found += 1 }
+        }
+        if found == users { steps = 1 }
+    }
     // Everything goes up before the first program starts.
     let places: Vec<Vec<u32>> = [poss]
-    for i in 1..eng.drafts {
+    for i in 1..steps {
         let next: Vec<u32> = []
         for s in who { next.push((eng.draft_lens[s] + i - 1).to_u32()) }
         places.push(next)
     }
-    for i in 0..eng.drafts { blood_serve.gpustate.pass_write(d.steps[i], if i == 0 { seqs } else { who.view_of() }, places[i].view_of())? }
+    for i in 0..steps { blood_serve.gpustate.pass_write(d.steps[i], if i == 0 { seqs } else { who.view_of() }, places[i].view_of())? }
     blood_serve.gpu.Accelerator.write_numbers(d.input.toks, toks)?
     blood_serve.gpu.Accelerator.write_numbers(d.input.from, from)?
     blood_serve.gpu.Accelerator.write_numbers(d.input.picks, picks)?
-    for i in 0..eng.drafts {
+    for i in 0..steps {
         let rows = if i == 0 { n } else { users }
         let step_ids = d.input.ids + i * users * 4
         if i == 0 { blood_serve.ptxdraft.start(d.input, eng.hd.emb, d.input.toks, eng.hd.x, d.input.from, rows)? }
@@ -429,9 +446,20 @@ priv fn draft(mut eng: Engine, seqs: [u32], toks: [u32], from: [u32])
         blood_serve.ptxdraft.pick(d.input, if i == 0 { d.input.picks } else { d.input.each }, users)?
         blood_serve.ptx_head.head(hd, users)?
     }
-    let ids = Vec.filled(eng.drafts * users, 0.0f32)
+    let ids = Vec.filled(steps * users, 0.0f32)
     blood_serve.gpu.Accelerator.read_floats(mut ids, d.input.ids)?
-    for u in 0..users { for i in 0..eng.drafts { eng.guesses[who[u].to_u64() * DRAFTS + i] = ids[i * users + u].to_bits() } }
+    for u in 0..users {
+        let s: u64 = who[u].to_u64()
+        for i in 0..steps { eng.guesses[s * DRAFTS + i] = ids[i * users + u].to_bits() }
+        // A short match that the draft layer does not agree with is more often wrong.
+        if steps > 1 && eng.copiers[s].unsure && eng.copiers[s].draft[0] != eng.guesses[s * DRAFTS] { blood_serve.copying.drop(mut eng.copiers[s]) }
+    }
+}
+
+fn fresh_copiers(slots: u64) -> Vec<blood_serve.copying.Copier> {
+    let out: Vec<blood_serve.copying.Copier> = []
+    for i in 0..slots { out.push(blood_serve.copying.start()) }
+    out
 }
 
 /// The first pass of new sequences, each with its whole prompt, on an engine with drafts. Gives the
@@ -449,28 +477,63 @@ pub fn prefill(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.M
         who.push(seqs[r])
         rows.push(toks[r])
         from.push(if r == 0 || seqs[r - 1] != seqs[r] { blood_serve.ptxdraft.NONE } else { (r - 1).to_u32() })
+        eng.copiers[seqs[r]].text.push(toks[r])
         if r + 1 == toks.len() || seqs[r + 1] != seqs[r] {
             out.push(ids[r])
+            eng.copiers[seqs[r]].text.push(ids[r])
             who.push(seqs[r])
             rows.push(ids[r])
             from.push(r.to_u32())
         }
     }
-    draft(mut eng, who, rows, from)?
+    draft(mut eng, who, rows, from, eng.drafts)?
     out
+}
+
+/// `prefill` for one new sequence with a prompt of any length, in passes of up to `chunk` tokens.
+/// The draft layer's row for a token needs the pass's row before it, so each pass also gives the
+/// draft layer the first token of the next one.
+pub fn feed(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, slot: u32, toks: [u32], chunk: u64) -> u32
+    needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
+    fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
+    if eng.lens[slot] > 0 { fail blood_serve.gpu.GpuError { why: "the slot has a text already" } }
+    let n = toks.len()
+    let at: u64 = 0
+    let next: u32 = 0
+    while at < n {
+        let to = if at + chunk < n { at + chunk } else { n }
+        let (ids, _, _) = pass_rows(mut eng, files, m, Vec.filled(to - at, slot), toks[at..to], [])?
+        let last = to == n
+        next = if last { ids[to - at - 1] } else { toks[to] }
+        let rows: Vec<u32> = []
+        let from: Vec<u32> = []
+        if at == 0 { rows.push(toks[0]); from.push(blood_serve.ptxdraft.NONE); eng.copiers[slot].text.push(toks[0]) }
+        for r in at..to {
+            let token = if r + 1 < to { toks[r + 1] } else { next }
+            rows.push(token)
+            from.push((r - at).to_u32())
+            eng.copiers[slot].text.push(token)
+        }
+        draft(mut eng, Vec.filled(rows.len(), slot), rows, from, if last { eng.drafts } else { 1 })?
+        at = to
+    }
+    next
 }
 
 /// If a slot has room for a round: its last token, the drafts, and the drafts after those.
 pub fn has_room(eng: Engine, slot: u64) -> bool { eng.lens[slot] + 2 * eng.drafts + 1 <= eng.ctx }
 
 /// One round of an engine with drafts, after `prefill`: a pass over the last token `last[i]` of each
-/// slot `who[i]` and its drafts, which gives 1 to `eng.drafts + 1` new tokens a sequence, the same that
+/// slot `who[i]` and its drafts, copied ones if there are any, else the draft layer's. It gives one new
+/// token more than there are right drafts, the same that
 /// passes of one token would. Each sequence keeps the drafts that are right and, after them, the
 /// model's own choice; its state goes back to there. Every slot needs `has_room`.
 pub fn round(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, who: [u32], last: [u32]) -> Vec<Vec<u32>>
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
-    let each = eng.drafts + 1
+    // The rows are shared equally.
+    let room = eng.nmax / who.len()
+    let firsts: Vec<u64> = []
     let seqs: Vec<u32> = []
     let toks: Vec<u32> = []
     let sure = Vec.filled(eng.lens.len(), 0u32)
@@ -478,13 +541,23 @@ pub fn round(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Mod
     for i in 0..who.len() {
         let s: u64 = who[i].to_u64()
         if !has_room(eng, s) { fail blood_serve.gpu.GpuError { why: "no room for drafts" } }
-        for k in 0..each {
+        firsts.push(toks.len())
+        seqs.push(who[i])
+        toks.push(last[i])
+        let copied = eng.copiers[s].draft.len()
+        let k = if copied > 0 { copied } else { eng.drafts }
+        // After the round the draft layer needs room too.
+        let free = eng.ctx - eng.lens[s] - 1 - eng.drafts
+        if k > free { k = free }
+        if k + 1 > room { k = room - 1 }
+        for j in 0..k {
             seqs.push(who[i])
-            toks.push(if k == 0 { last[i] } else { eng.guesses[s * DRAFTS + k - 1] })
+            toks.push(if copied > 0 { eng.copiers[s].draft[j] } else { eng.guesses[s * DRAFTS + j] })
         }
         sure[s] = 1
         before.push(eng.ple_states[s].clone())
     }
+    firsts.push(toks.len())
     let (ids, _, _) = pass_rows(mut eng, files, m, seqs, toks, sure)?
     let out: Vec<Vec<u32>> = []
     let new_seqs: Vec<u32> = []
@@ -492,11 +565,13 @@ pub fn round(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Mod
     let from: Vec<u32> = []
     for i in 0..who.len() {
         let s: u64 = who[i].to_u64()
-        let first = i * each
+        let first = firsts[i]
+        let drafted = firsts[i + 1] - first - 1
+        let copied = eng.copiers[s].draft.len() > 0
         let right: u64 = 0
-        while right < eng.drafts && toks[first + right + 1] == ids[first + right] { right += 1 }
+        while right < drafted && toks[first + right + 1] == ids[first + right] { right += 1 }
         // The rows after the right drafts did not happen.
-        eng.lens[s] -= eng.drafts - right
+        eng.lens[s] -= drafted - right
         eng.ple_states[s] = blood_serve.ptxple.moved(before[i], toks[first..first + right + 1])
         eng.turns[s * 4] = (first + 1).to_u32()
         eng.turns[s * 4 + 1] = right.to_u32()
@@ -505,9 +580,10 @@ pub fn round(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Mod
             new_toks.push(ids[first + k])
             from.push((first + k).to_u32())
         }
+        blood_serve.copying.took(mut eng.copiers[s], if copied { drafted } else { 0 }, ids[first..first + right + 1])
         out.push(ids[first..first + right + 1].to_vec())
     }
-    draft(mut eng, new_seqs, new_toks, from)?
+    draft(mut eng, new_seqs, new_toks, from, eng.drafts)?
     out
 }
 
@@ -653,6 +729,71 @@ pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64, watched: bool, draft
         blood_serve.gpu.GpuError { why } => { say("bench: $why\n"); false }
         blood_serve.st.Err { why } => { say("bench: $why\n"); false }
         _ => { say("bench: a layer failed\n"); false }
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// The prompt tokens of a pass in `gputext`.
+priv const CHUNK: u64 = 1024
+
+/// Speed on a real text: `users` sequences that continue the text of a file, `n_new` tokens each,
+/// first without copied drafts and then with up to `copies` of them. Prints both speeds, how many
+/// of the tokens are the same, and the text of the first user.
+pub fn gputext(dir: str, path: str, users: u64, n_new: u64, copies: u64) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let tok = blood_serve.tokenizer.Tokenizer.load_dir(dir) catch { _ => { say("tokenizer: cannot load $dir\n"); return 1 } }
+    let text = std.sys.Fs.read_text(path) catch { _ => { say("cannot read $path\n"); return 1 } }
+    let ok: bool = try {
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let prompts: Vec<Vec<u32>> = []
+        let longest: u64 = 0
+        for u in 0..users {
+            // A first line of its own, so the users do not have the same text.
+            let ids = blood_serve.tokenizer.Tokenizer.encode(tok, "Request ${u + 1}.\n$text", false) catch { _ => fail blood_serve.gpu.GpuError { why: "encode" } }
+            if ids.len() > longest { longest = ids.len() }
+            prompts.push(ids)
+        }
+        let least = users * (copies + 1)
+        let nmax = if least < CHUNK { CHUNK } else { least }
+        let eng = open_with(files, m, 40, users, longest + n_new + copies + 2 * DRAFTS + 1, nmax, true, true)?
+        say("$users users, prompt $longest tokens, $n_new new tokens each, ledger ${eng.peak / 1048576} MiB\n")
+        let before: Vec<Vec<u32>> = []
+        for most in [0u64, copies] {
+            eng.copies = most
+            eng.drafts = if users >= 16 { 1 } else { 2 }
+            let got: Vec<Vec<u32>> = []
+            for u in 0..users {
+                reset_slot(mut eng, u)?
+                got.push([feed(mut eng, files, m, u.to_u32(), prompts[u], CHUNK)?])
+            }
+            let rounds: u64 = 0
+            let t = std.time.wall_ns().to_u64()
+            while true {
+                let who: Vec<u32> = []
+                let last: Vec<u32> = []
+                for u in 0..users { if got[u].len() < n_new { who.push(u.to_u32()); last.push(got[u][got[u].len() - 1]) } else { eng.turns[u * 4 + 1] = 0 } }
+                if who.len() == 0 { break }
+                let new = round(mut eng, files, m, who, last)?
+                for i in 0..who.len() { for id in new[i] { got[who[i]].push(id) } }
+                rounds += 1
+            }
+            let ns = std.time.wall_ns().to_u64() - t
+            let same: u64 = 0
+            for u in 0..users { for i in 0..n_new { if most > 0 && got[u][i] == before[u][i] { same += 1 } } }
+            say("copies=$most rounds=$rounds total_tok_s=${users * (n_new - 1) * 1000000000 / ns}")
+            if most > 0 {
+                say(" same_tokens=$same of ${users * n_new}\n${blood_serve.tokenizer.Tokenizer.decode(tok, got[0], false)}\n")
+            } else { say("\n") }
+            before = got
+        }
+        close(eng)
+        true
+    } catch {
+        blood_serve.gpu.GpuError { why } => { say("text: $why\n"); false }
+        blood_serve.st.Err { why } => { say("text: $why\n"); false }
+        _ => { say("text: a layer failed\n"); false }
     }
     if ok { 0 } else { 1 }
 }

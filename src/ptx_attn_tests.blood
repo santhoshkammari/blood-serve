@@ -54,7 +54,50 @@ test "attention block matches attention.blood within 1e-3 on real weights" {
             let (rel2, maxd2) = compare(gpu.view_of(), looped.view_of())
             dbg("batch vs loop relrms $rel2 maxdiff $maxd2")
             assert rel < 0.001
-            assert rel2 < 0.0001
+            // 16 rows in one call share their keys as FP16 numbers; a row on its own has exact products.
+            assert rel2 < 0.001
+        }
+    }
+}
+
+/// Past the budget each row keeps its own 512 pools. Rows in one call share their keys
+/// (`attn_rows`), rows in calls of their own don't (`attn_heads_1`), and the first call has fewer
+/// than eight rows for the last group.
+test "attention rows that share keys match rows on their own, short and long" {
+    provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let ids: Vec<u32> = []
+        for i in 0..5030 { ids.push((1000 + i * 7919 % 90000).to_u32()) }
+        let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
+        let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}${blood_serve.ptx_hyper.program()}"
+        let cuda = blood_serve.cuda.Cuda.open(program) catch { blood_serve.gpu.GpuError { why } => { let _ = dbg("open: $why"); fail blood_serve.gpu.GpuError { why } } }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, 5120)?
+            let many = blood_serve.ptx_attn.cache_new(5120)?
+            let single = blood_serve.ptx_attn.cache_new(5120)?
+            let at: u64 = 0
+            for (upto, last) in [(100u64, 29u64), (5000, 30)] {
+                let skipped = Vec.filled(1024 * 2048, 0.0f32)
+                while at < upto {
+                    let n = if upto - at < 1024 { upto - at } else { 1024 }
+                    blood_serve.ptx_attn.run(w, mut many, rope, at, x[at * 2048..(at + n) * 2048], n, mut skipped[0..n * 2048])?
+                    blood_serve.ptx_attn.run(w, mut single, rope, at, x[at * 2048..(at + n) * 2048], n, mut skipped[0..n * 2048])?
+                    at += n
+                }
+                let got = Vec.filled(last * 2048, 0.0f32)
+                blood_serve.ptx_attn.run(w, mut many, rope, at, x[at * 2048..(at + last) * 2048], last, mut got)?
+                let want = Vec.filled(last * 2048, 0.0f32)
+                for t in 0..last {
+                    let one = Vec.filled(2048, 0.0f32)
+                    blood_serve.ptx_attn.run(w, mut single, rope, at + t, x[(at + t) * 2048..(at + t + 1) * 2048], 1, mut one)?
+                    for j in 0..2048 { want[t * 2048 + j] = one[j] }
+                }
+                at += last
+                let (rel, most) = compare(want.view_of(), got.view_of())
+                dbg("up to $at: relrms $rel maxdiff $most")
+                assert rel < 0.001
+            }
         }
     }
 }

@@ -1,0 +1,37 @@
+/// Tests of the copied drafts, without a model: the text that comes is known.
+namespace blood_serve.copying_tests
+
+/// Gives `rest` to a copier that has `text`, as a model that checks each draft would. The rounds it took.
+fn rounds(text: [u32], rest: [u32]) -> u64 {
+    let c = blood_serve.copying.start()
+    blood_serve.copying.took(mut c, 0, text)
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < rest.len() {
+        blood_serve.copying.next(mut c, 64)
+        let right: u64 = 0
+        while right < c.draft.len() && at + right + 1 < rest.len() && c.draft[right] == rest[at + right] { right += 1 }
+        blood_serve.copying.took(mut c, c.draft.len(), rest[at..at + right + 1])
+        at += right + 1
+        n += 1
+    }
+    n
+}
+
+test "copying: a repeated text takes few rounds, and an edit made before is made in the drafts" {
+    let part: Vec<u32> = []
+    let edited: Vec<u32> = []
+    for i in 0..400u32 {
+        // Every 20th token is 7, which the edited text has as 8 and 9.
+        if i % 20 == 19 { part.push(7); edited.push(8); edited.push(9) } else { part.push(100 + i); edited.push(100 + i) }
+    }
+    let fresh: Vec<u32> = []
+    for i in 0..400u32 { fresh.push(1000 + i) }
+    let again = rounds(part, part)
+    let changed = rounds(part, edited)
+    let new = rounds(part, fresh)
+    dbg("rounds: again $again, edited $changed, new $new")
+    assert again <= 14
+    assert changed <= 24
+    assert new == 400
+}
