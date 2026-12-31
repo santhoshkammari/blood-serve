@@ -374,26 +374,37 @@ pub fn run(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens: u64,
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
-    go("attn_dot", tokens * QROWS, [xbuf, w.q, qfull, tokens * QROWS, tokens, EMBED, QROWS, 0])?
+    go("attn_dot", tokens * QROWS, [xbuf, w.q, qfull, tokens * QROWS, tokens, EMBED, EMBED, QROWS, 0])?
 
-    go("attn_dot", tokens * KROWS, [xbuf, w.k, ktmp, tokens * KROWS, tokens, EMBED, KROWS, 0])?
 
-    go("attn_dot", tokens * KROWS, [xbuf, w.v, c.v, tokens * KROWS, tokens, EMBED, KROWS, len])?
+    go("attn_dot", tokens * KROWS, [xbuf, w.k, ktmp, tokens * KROWS, tokens, EMBED, EMBED, KROWS, 0])?
 
-    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, IDX_HEADS * IDX_HEAD, 0])?
 
-    go("attn_dot", tokens * IDX_HEAD, [xbuf, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, c.raw, tokens * IDX_HEAD, tokens, EMBED, IDX_HEAD, len])?
+    go("attn_dot", tokens * KROWS, [xbuf, w.v, c.v, tokens * KROWS, tokens, EMBED, EMBED, KROWS, len])?
+
+
+    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEADS * IDX_HEAD, 0])?
+
+
+
+    go("attn_dot", tokens * IDX_HEAD, [xbuf, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, c.raw, tokens * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEAD, len])?
     go("attn_post", tokens * 22, [qfull, ktmp, iqraw, qn, iqbuf, c.k, w.q_norm, w.k_norm, w.iq_norm, rope, len, tokens * 22])?
+
 
     go("attn_pool", tokens, [c.raw, c.pooled, w.ik_norm, rope, len, tokens])?
 
+
     go("attn_scores", tokens * HEADS, [qn, c.k, probs, pmax, len, tokens * HEADS, c.slots])?
+
 
     go("attn_out", tokens * HEADS * 4, [probs, pmax, c.v, att, len, tokens * HEADS * 4, c.slots])?
 
+
     go("attn_gate", tokens * HEADS * HEAD, [att, qfull, tokens * HEADS * HEAD])?
 
-    go("attn_dot", tokens * EMBED, [att, w.o, obuf, tokens * EMBED, tokens, HEADS * HEAD, EMBED, 0])?
+
+    go("attn_dot", tokens * EMBED, [att, w.o, obuf, tokens * EMBED, tokens, HEADS * HEAD, HEADS * HEAD, EMBED, 0])?
+
 
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }

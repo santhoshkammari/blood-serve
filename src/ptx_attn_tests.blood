@@ -10,7 +10,7 @@ test "attention block matches attention.blood within 1e-3 on real weights" {
         let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
         let base = "model.language_model.layers.3.self_attn"
         // CPU weights: owned f32 decodes of the BF16 tensors.
-        let qv = dec(files, "$base.q_proj.weight")?
+        let qv = dec(files, "$base.q_proj.weight") catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("dec q failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
         let kv = dec(files, "$base.k_proj.weight")?
         let vv = dec(files, "$base.v_proj.weight")?
         let ov = dec(files, "$base.o_proj.weight")?
@@ -37,16 +37,16 @@ test "attention block matches attention.blood within 1e-3 on real weights" {
         let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}${blood_serve.ptx_hyper.program()}"
         let cuda = blood_serve.cuda.Cuda.open(program)?
         provide { blood_serve.cuda.Nvidia(cuda) } {
-            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, 64)?
-            let cache = blood_serve.ptx_attn.cache_new(64)?
+            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, 64) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("setup failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let cache = blood_serve.ptx_attn.cache_new(64) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("cache_new failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
             let gpu = Vec.filled(16 * 2048, 0.0f32)
-            blood_serve.ptx_attn.run(w, mut cache, rope, 0, x.view_of(), 16, mut gpu)?
+            blood_serve.ptx_attn.run(w, mut cache, rope, 0, x.view_of(), 16, mut gpu) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("run failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
             // 16 tokens in one call must equal 16 calls of one token.
-            let cache2 = blood_serve.ptx_attn.cache_new(64)?
+            let cache2 = blood_serve.ptx_attn.cache_new(64) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("cache2 failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
             let looped = Vec.filled(16 * 2048, 0.0f32)
             for t in 0..16 {
                 let one = Vec.filled(2048, 0.0f32)
-                blood_serve.ptx_attn.run(w, mut cache2, rope, t, x[t * 2048..(t + 1) * 2048], 1, mut one)?
+                blood_serve.ptx_attn.run(w, mut cache2, rope, t, x[t * 2048..(t + 1) * 2048], 1, mut one) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("loop run t=$t failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
                 for j in 0..2048 { looped[t * 2048 + j] = one[j] }
             }
             let (rel, maxd) = compare(cpu.view_of(), gpu.view_of())
@@ -143,12 +143,15 @@ test "diag" {
             let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
             defer { files.close() }
             let (w, rope) = blood_serve.ptx_attn.setup(files, 3, 64) catch { blood_serve.ptx_attn.Error { why } => { dbg("setup failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
-            let cache = blood_serve.ptx_attn.cache_new(64)?
+            let cache = blood_serve.ptx_attn.cache_new(64) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("cache_new failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
             let ids: [u32] = [760, 6511, 314, 9338, 369, 11751, 13, 198, 32, 13, 220, 96740, 417, 13, 198, 95895]
             let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
             let gpu = Vec.filled(16 * 2048, 0.0f32)
             blood_serve.ptx_attn.run(w, mut cache, rope, 0, x.view_of(), 16, mut gpu) catch { blood_serve.ptx_attn.Error { why } => { dbg("run failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
             let _ = dbg("diag gpu[0..3] ${gpu[0]} ${gpu[1]} ${gpu[2]}")
+            let one = Vec.filled(2048, 0.0f32)
+            blood_serve.ptx_attn.run(w, mut cache, rope, 1, x[2048..4096], 1, mut one) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("len1 run failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let _ = dbg("len1 one[0..3] ${one[0]} ${one[1]} ${one[2]}")
         }
     }
 }
