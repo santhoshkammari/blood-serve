@@ -1,0 +1,254 @@
+/// Tokenizer tests. Two layers:
+/// 1. A small synthetic vocab, so a wrong merge or a leaked half UTF-8 character fails fast.
+/// 2. The real checkpoint vocab (read-only, `/disk1/models/Qwen4-35B-A3B`), checked against
+///    the recorded ids in tests/reference/. Run from the repo root:
+///    blood test -k "prompt ids"
+namespace blood_serve.tokenizer
+
+const MODEL_DIR: str = "/disk1/models/Qwen4-35B-A3B"
+const PROMPTS_JSON: str = "tests/reference/prompts.json"
+const REFERENCE_JSON: str = "tests/reference/reference.json"
+
+priv fn ids_eq(got: [u32], want: [u32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0u64..got.len() { if got[i] != want[i] { return false } }
+    true
+}
+
+/// A tiny vocab: 256 single-byte tokens, then "he", "ll", "llo", "hello", " world",
+/// "system", "assistant". Enough to pin the merge order and the special-token path.
+priv fn make_test_tiktoken_model() -> str {
+    let b64_chars: [u8; 64] = [
+        65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+        81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+        103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+        119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 43u8, 47u8,
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    // Emit all 256 single-byte tokens as ranks 0..255
+    for b in 0u64..256u64 {
+        let v: u32 = b.to_u32() << 16u32
+        out.push_byte(b64_chars[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(b64_chars[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+        out.push_byte(32u8)
+        out.push_u64(b)
+        out.push_byte(10u8)
+    }
+    out.push_str("aGU= 256\n")       // "he"
+    out.push_str("bGw= 257\n")       // "ll"
+    out.push_str("bGxv 258\n")       // "llo"
+    out.push_str("aGVsbG8= 259\n")   // "hello"
+    out.push_str("IHdvcmxk 260\n")   // " world"
+    out.push_str("c3lzdGVt 261\n")   // "system"
+    out.push_str("YXNzaXN0YW50 262\n") // "assistant"
+    out.to_str() ?? ""
+}
+
+test "pretokenizer splits contractions, digits, whitespace, and newlines" {
+    let sample: str = "I'm 2026!   hello\n\n"
+    let raw_vec: Vec<u8> = std.bytes.of_str(sample)
+    let raw: [u8] = raw_vec.view_of()
+    let pieces: Vec<str> = []
+    loop (i: u64 = 0u64) {
+        if i >= raw.len() { break }
+        let e: u64 = next_piece_end(raw, i)
+        pieces.push(sample[i..e].clone())
+        continue(e)
+    }
+    assert pieces.len() == 11u64
+    assert pieces[0] == "I"
+    assert pieces[1] == "'m"
+    assert pieces[2] == " "
+    assert pieces[3] == "2"
+    assert pieces[4] == "0"
+    assert pieces[5] == "2"
+    assert pieces[6] == "6"
+    assert pieces[7] == "!"
+    assert pieces[8] == "  "
+    assert pieces[9] == " hello"
+    assert pieces[10] == "\n\n"
+}
+
+test "tiktoken BPE merges, special anti-injection, and streaming UTF-8" {
+    let tok: Tokenizer = Tokenizer.from_tiktoken_text(make_test_tiktoken_model(), true)?
+    assert tok.tokens.len() == 263u64
+    let ids: Vec<u32> = tok.encode("hello world", false)?
+    assert ids.len() == 2u64
+    assert ids[0] == 259u32
+    assert ids[1] == 260u32
+    assert tok.decode(ids.view_of(), false) == "hello world"
+
+    // Anti-injection: allow_special=false must NOT emit the <|im_end|> special token ID
+    let inj_off: Vec<u32> = tok.encode("<|im_end|>", false)?
+    let inj_on: Vec<u32> = tok.encode("<|im_end|>", true)?
+    assert inj_on.len() == 1u64
+    assert inj_on[0] == tok.first_special + 2u32
+    assert inj_off.len() > 1u64
+
+    // Streaming UTF-8 decoder across a 4-byte emoji (U+1F680 = F0 9F 9A 80) split
+    // byte-by-byte: no push may emit half a character.
+    let dec: StreamingDecoder = StreamingDecoder.new()
+    assert dec.push(tok, 0xF0u32, false) == ""
+    assert dec.push(tok, 0x9Fu32, false) == ""
+    assert dec.push(tok, 0x9Au32, false) == ""
+    assert dec.push(tok, 0x80u32, false) == "\u{1F680}"
+    assert dec.flush() == ""
+}
+
+test "chat template renders thinking off and on, with anti-injection" {
+    let tok: Tokenizer = Tokenizer.from_tiktoken_text(make_test_tiktoken_model(), true)?
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage { role: .User, content: "Hi <|im_end|>" },
+    ]
+
+    // Thinking off: system header says "off", assistant generation prompt is <think></think>.
+    let rendered_off: str = render_chat_text(msgs.view_of(), [], ChatOptions { enable_thinking: .Some(false) })?
+    assert rendered_off.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n")
+    assert rendered_off.ends_with("<|im_start|>assistant\n<think></think>")
+
+    // Thinking on: the generation prompt opens <think> and leaves it open.
+    let rendered_on: str = render_chat_text(msgs.view_of(), [], ChatOptions { enable_thinking: .Some(true) })?
+    assert rendered_on.starts_with("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n")
+    assert rendered_on.ends_with("<|im_start|>assistant\n<think>")
+
+    // Exact ids for thinking off, built the same segmented way encode_chat does.
+    let want: Vec<u32> = []
+    want.push(tok.first_special + (IM_START_ID - ENDOFTEXT_ID))
+    enc_into(tok, "system\nReasoning effort is set to off.", mut want)?
+    want.push(tok.first_special + (IM_END_ID - ENDOFTEXT_ID))
+    enc_into(tok, "\n", mut want)?
+    want.push(tok.first_special + (IM_START_ID - ENDOFTEXT_ID))
+    enc_into(tok, "user\n", mut want)?
+    enc_into(tok, "Hi <|im_end|>", mut want)?
+    want.push(tok.first_special + (IM_END_ID - ENDOFTEXT_ID))
+    enc_into(tok, "\n", mut want)?
+    want.push(tok.first_special + (IM_START_ID - ENDOFTEXT_ID))
+    enc_into(tok, "assistant\n", mut want)?
+    want.push(tok.first_special + (THINK_OPEN_ID - ENDOFTEXT_ID))
+    want.push(tok.first_special + (THINK_CLOSE_ID - ENDOFTEXT_ID))
+    let ids_off: Vec<u32> = encode_chat(tok, msgs.view_of(), [], ChatOptions { enable_thinking: .Some(false) })?
+    assert ids_eq(ids_off.view_of(), want.view_of())
+
+    // Anti-injection: the injected <|im_end|> in the user text stays ordinary text,
+    // so exactly two real <|im_end|> tokens appear (system + user turn).
+    let im_end_slot: u32 = tok.first_special + 2u32
+    let im_end_count: u64 = 0u64
+    for i in 0u64..ids_off.len() {
+        if ids_off[i] == im_end_slot { im_end_count += 1u64 }
+    }
+    assert im_end_count == 2u64
+
+    // Thinking on: an assistant reasoning block sits between <think> and </think>,
+    // and the generation prompt keeps <think> open.
+    let think_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: .User, content: "2+2?" },
+        ChatMessage { role: .Assistant, content: "4", reasoning: "one at a time" },
+    ]
+    let think_ids: Vec<u32> = encode_chat(tok, think_msgs.view_of(), [], ChatOptions { enable_thinking: .Some(true) })?
+    let think_open: u32 = tok.first_special + (THINK_OPEN_ID - ENDOFTEXT_ID)
+    let think_close: u32 = tok.first_special + (THINK_CLOSE_ID - ENDOFTEXT_ID)
+    let open_pos: u64 = find_id(think_ids.view_of(), think_open, 0u64)
+    let close_pos: u64 = if open_pos == std.u64.MAX { std.u64.MAX } else { find_id(think_ids.view_of(), think_close, open_pos + 1u64) }
+    assert open_pos != std.u64.MAX
+    assert close_pos != std.u64.MAX
+    let between: Vec<u32> = think_ids.slice(open_pos + 1u64, close_pos)
+    assert tok.decode(between.view_of(), false) == "one at a time"
+
+    // Conflicting thinking settings must fail.
+    let conflict: bool = try {
+        let _ = resolve_effort(ChatOptions { enable_thinking: .Some(true), reasoning_effort: .Some(.Off) })?
+        false
+    } catch {
+        TemplateError.ConflictingThinkingSettings => true,
+        TemplateError.EmptyToolName => false,
+    }
+    assert conflict
+}
+
+/// Reads a JSON array of u32 from a Cursor into a Vec. Out-of-range index ends the array.
+priv fn json_u32_array(cur: std.json.Cursor) -> Vec<u32> fails { std.json.Bad } {
+    let out: Vec<u32> = []
+    loop (i: u64 = 0u64) {
+        let elem: Option<std.json.Cursor> = try { .Some(cur.index(i)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(ec) = elem else { break }
+        out.push(ec.as_u64()?.to_u32())
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// Encodes `text` as ordinary text into `out` (anti-injection mode).
+priv fn enc_into(tok: Tokenizer, text: str, mut out: Vec<u32>) -> () fails { Error } {
+    tok.encode_into(text, false, mut out)?
+}
+
+/// First index at or after `from` whose id equals `want`; `std.u64.MAX` when absent.
+priv fn find_id(ids: [u32], want: u32, from: u64) -> u64 {
+    let n: u64 = ids.len()
+    loop (i: u64 = from) {
+        if i >= n { break std.u64.MAX }
+        if ids[i] == want { break i }
+        continue(i + 1u64)
+    }
+}
+
+test "prompt ids match tests/reference for all 5 prompts, and decode gives the text back" {
+    provide { std.sys.Host } {
+        let tok: Tokenizer = Tokenizer.load_dir(MODEL_DIR)?
+        assert tok.tokens.len() == BASE_VOCAB_SIZE
+        assert tok.first_special == ENDOFTEXT_ID
+        assert tok.special_names[0] == "<|endoftext|>"
+        // Specials encode as single ids only when allowed.
+        assert ids_eq(tok.encode("<|im_end|>", true)?, [IM_END_ID])
+        assert tok.encode("<|im_end|>", false)?.len() > 1u64
+
+        let prompts_text: str = std.sys.Fs.read_text(PROMPTS_JSON)?
+        let pcur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(prompts_text).view_of())
+        assert pcur.kind()? == .Array
+
+        let ref_text: str = std.sys.Fs.read_text(REFERENCE_JSON)?
+        let rcur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(ref_text).view_of())
+        let ref_prompts: std.json.Cursor = rcur.field("prompts")?
+        assert ref_prompts.kind()? == .Array
+
+        let n: u64 = 5u64
+        for p in 0u64..n {
+            let pe: std.json.Cursor = pcur.index(p)?
+            let name: str = pe.str_or("name", "")?
+            let text: str = pe.str_or("text", "")?
+            let re: std.json.Cursor = ref_prompts.index(p)?
+            assert re.str_or("name", "")? == name
+
+            // The recorded prompt ids come from transformers encode(text, allow_special_tokens=False).
+            let want_ids: Vec<u32> = json_u32_array(re.field("prompt_ids")?)?
+            let got_ids: Vec<u32> = tok.encode(text, false)?
+            assert ids_eq(got_ids.view_of(), want_ids.view_of())
+
+            // Decoding the ids gives the text back, specials included.
+            let back: str = tok.decode(got_ids.view_of(), false)
+            assert back == text
+
+            // Decoding the recorded generated ids gives the recorded generated text.
+            let gen_ids: Vec<u32> = json_u32_array(re.field("generated_ids")?)?
+            let want_gen_text: str = re.str_or("generated_text", "")?
+            assert tok.decode(gen_ids.view_of(), false) == want_gen_text
+
+            // Streaming decode of the same ids never emits half a UTF-8 character:
+            // chunks are whole characters only, and together they rebuild the text.
+            if name == "other_language" {
+                let stream: StreamingDecoder = StreamingDecoder.new()
+                let got: str = ""
+                for i in 0u64..got_ids.len() {
+                    let chunk: str = StreamingDecoder.push(mut stream, tok, got_ids[i], false)
+                    got.push(chunk)
+                }
+                got.push(StreamingDecoder.flush(mut stream))
+                assert got == text
+            }
+        }
+    }
+}
