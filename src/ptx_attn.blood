@@ -66,7 +66,7 @@ fn kern(name: str, count: u64, body: str) -> str {
         loads.push("ld.param.u64 %d$i, [a$i];\n")
     }
     let out = ".visible .entry $name(${std.text.join(params, ", ")}) {\n"
-    out.push(".reg .b64 %d<48>;\n.reg .b32 %r<120>;\n.reg .f32 %f<400>;\n.reg .b16 %h<40>;\n.reg .pred %p<20>;\n")
+    out.push(".reg .b64 %d<48>;\n.reg .b32 %r<120>;\n.reg .f32 %f<520>;\n.reg .b16 %h<40>;\n.reg .pred %p<20>;\n")
     out.push("$loads${body}ret;\n}\n")
     out
 }
@@ -236,7 +236,7 @@ fn out_program() -> str {
     b.push("mul.wide.u32 %d13, %r7, 256;\nadd.u64 %d12, %d12, %d13;\n")
     b.push("div.u32 %r8, %r6, 8;\nmul.lo.u32 %r8, %r8, 1024;\nmul.lo.u32 %r7, %r7, 256;\n")
     b.push("cvt.u32.u64 %r13, %d4;\nadd.u32 %r13, %r13, %r4;\nadd.u32 %r13, %r13, 1;\n")
-    b.push("cvt.u32.u64 %r9, %d4;\nadd.u32 %r9, %r9, %r4;\nmul.lo.u32 %r9, %r9, 2048;\nadd.u32 %r9, %r9, %r8;\nadd.u32 %r9, %r9, %r7;\n")
+    b.push("mov.u32 %r9, 0;\nadd.u32 %r9, %r9, %r8;\nadd.u32 %r9, %r9, %r7;\n")
     b.push("mul.lo.u32 %r14, %r4, 16;\nadd.u32 %r14, %r14, %r6;\n")
     b.push("cvt.u32.u64 %r15, %d6;\nmul.lo.u32 %r16, %r14, %r15;\nshl.b32 %r16, %r16, 2;\n")
     b.push("cvt.u64.u32 %d14, %r16;\nadd.u64 %d14, %d0, %d14;\n")
@@ -255,8 +255,8 @@ fn out_program() -> str {
     b.push("mov.u32 %r17, %r13;\n")
     b.push("keyloop:\n")
     b.push("ld.global.f32 %f2, [%d14];\nsub.rn.f32 %f2, %f2, %f0;\nmul.rn.f32 %f2, %f2, 0f3FB8AA3B;\nex2.approx.f32 %f2, %f2;\n")
-    b.push("ld.global.f32 %f3, [%d16];\n")
-    for j in 0..64u64 { b.push("fma.rn.f32 %f${300 + j}, %f2, %f3, %f${300 + j};\n") }
+    for j in 0..64u64 { b.push("ld.global.f32 %f${400 + j}, [%d16+${j * 4}];\n") }
+    for j in 0..64u64 { b.push("fma.rn.f32 %f${300 + j}, %f2, %f${400 + j}, %f${300 + j};\n") }
     b.push("add.u64 %d16, %d16, 2048;\n")
     b.push("add.u64 %d14, %d14, 4;\n")
     b.push("sub.u32 %r17, %r17, 1;\nsetp.ne.u32 %p2, %r17, 0;\n@%p2 bra keyloop;\n")
@@ -271,11 +271,10 @@ fn gate_program() -> str {
     b.push("div.u32 %r4, %r0, 4096;\nrem.u32 %r5, %r0, 4096;\n")
     b.push("div.u32 %r6, %r5, 256;\nrem.u32 %r7, %r5, 256;\n")
     b.push("mul.wide.u32 %d12, %r4, 32768;\nadd.u64 %d12, %d1, %d12;\n")
-    b.push("mul.wide.u32 %d13, %r6, 2048;\nadd.u64 %d12, %d12, %d13;\n")
-    b.push("mul.wide.u32 %d13, %r6, 1024;\nadd.u64 %d12, %d12, %d13;\n")
+    b.push("mul.wide.u32 %d13, %r6, 2048;\nadd.u64 %d12, %d12, %d13;\nadd.u64 %d12, %d12, 1024;\n")
     b.push("mul.wide.u32 %d14, %r7, 4;\nadd.u64 %d12, %d12, %d14;\n")
     b.push("ld.global.f32 %f0, [%d12];\n")
-    b.push("mul.rn.f32 %f0, %f0, 0fBF38AA3B;\nex2.approx.f32 %f0, %f0;\n")
+    b.push("mul.rn.f32 %f0, %f0, 0fBFB8AA3B;\nex2.approx.f32 %f0, %f0;\n")
     b.push("add.rn.f32 %f0, %f0, 0f3F800000;\ndiv.rn.f32 %f1, 0f3F800000, %f0;\n")
     b.push("mul.wide.u32 %d13, %r4, 16384;\nadd.u64 %d13, %d0, %d13;\nmul.wide.u32 %d14, %r5, 4;\nadd.u64 %d13, %d13, %d14;\n")
     b.push("ld.global.f32 %f2, [%d13];\nmul.rn.f32 %f2, %f2, %f1;\nst.global.f32 [%d13], %f2;\n")
@@ -383,7 +382,7 @@ pub fn run(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens: u64,
     go("attn_dot", tokens * KROWS, [xbuf, w.v, c.v, tokens * KROWS, tokens, EMBED, EMBED, KROWS, len])?
 
 
-    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEADS * IDX_HEAD, 0])?
+    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED, IQKROWS, 0])?
 
 
 
