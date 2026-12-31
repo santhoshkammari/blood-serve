@@ -102,6 +102,11 @@ attribution header; blood-serve edits are marked `blood-serve`):
 
 ## Read for reference, not copied
 
+- `github.com/jayleaton/qwen4-blood-spark` (Apache-2.0, commit
+  acbdb6cc25e3746411cbaaaa258e28932fcc079f) — `pkg/spec/scheduler.blood`, for the slot
+  lifecycle, chunked-prefill and prefix-cache shapes in `src/scheduler.blood`. No code copied
+  verbatim; the file rewrites the logic in pure Blood (128 slots, round-robin admission,
+  checkpoint-only cache restores) and drops the speculation and GPU services.
 - `github.com/jjang-ai/bloodengine` (MIT) — `native/cuda/spark/spark_qwen4.cuh`, for how a Qwen4
   forward pass is structured on NVIDIA GPUs.
 - `github.com/mixlayer/bloody-tokens` — `QWEN4.md` only. No licence was clear enough to copy code.
