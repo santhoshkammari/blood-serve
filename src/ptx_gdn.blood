@@ -69,6 +69,31 @@ priv fn bf16_dot(label: str, pairs: u64, wc: u64, xc: u64, ctr: u64) -> str {
     out
 }
 
+/// As `bf16_dot`, but four weight pairs per iteration with one `v4` load of the weights and two
+/// of the inputs, so a latency-bound dot moves four times the bytes per load instruction. The
+/// fma order is the same pair by pair, so the bits are the same as `bf16_dot`'s. `iters` is
+/// `pairs / 4`; `%r50` is scratch, `%f45` to `%f52` hold the inputs.
+priv fn bf16_dot4(label: str, iters: u64, wc: u64, xc: u64, ctr: u64) -> str {
+    let body = "ld.global.v4.b32 {%r40, %r41, %r42, %r43}, [%d$wc];\n"
+    body.push("ld.global.v4.f32 {%f45, %f46, %f47, %f48}, [%d$xc];\n")
+    body.push("ld.global.v4.f32 {%f49, %f50, %f51, %f52}, [%d$xc+16];\n")
+    for i in 0..4u64 {
+        let w = 40 + i
+        let x0 = 45 + i * 2
+        let x1 = x0 + 1
+        // Word `w` holds element 2i in its low half and 2i + 1 in its high half, as
+        // `bf16_pair` decodes one word; the two fma follow in the same order.
+        body.push("shl.b32 %r50, %r$w, 16;\nand.b32 %r$w, %r$w, 4294901760;\n")
+        body.push("mov.b32 %f42, %r$w;\nmov.b32 %f41, %r50;\n")
+        body.push("fma.rn.f32 %f0, %f41, %f$x0, %f0;\nfma.rn.f32 %f0, %f42, %f$x1, %f0;\n")
+    }
+    body.push("add.u64 %d$wc, %d$wc, 16;\nadd.u64 %d$xc, %d$xc, 32;\n")
+    body.push("add.u32 %r$ctr, %r$ctr, 1;\nsetp.ne.u32 %p2, %r$ctr, $iters;\n@%p2 bra $label;\n")
+    let out = "mov.f32 %f0, 0f00000000;\nmov.u32 %r$ctr, 0;\n$label:\n"
+    out.push(body)
+    out
+}
+
 /// The projection program: one thread per output row (`%r20`) per token (`%r21`). Rows 0..8192
 /// read `wqkv` into qkvz, 8192..12288 `wz` into qkvz, 12288..12320 `wbeta` into ba, and
 /// 12320..12352 `walpha` into ba+32, as `recurrent.project` does with separate projections.
@@ -88,7 +113,7 @@ priv fn proj_program() -> str {
     body.push("mul.wide.u32 %d22, %r21, ${EMBED_BYTES};\nadd.u64 %d22, %d0, %d22;\n")
     body.push("mul.wide.u32 %d23, %r25, ${EMBED_BF};\nadd.u64 %d23, %d20, %d23;\n")
     body.push("mov.u64 %d10, %d23;\nmov.u64 %d11, %d22;\n")
-    body.push(bf16_dot("gproj_loop", EMBED / 2, 10, 11, 35))
+    body.push(bf16_dot4("gproj_loop", EMBED / 8, 10, 11, 35))
     body.push("st.global.f32 [%d21], %f0;\nret;\n")
     body.push("gproj_ba:\n")
     body.push("mov.u64 %d21, %d6;\nmul.wide.u32 %d22, %r21, 256;\nadd.u64 %d21, %d21, %d22;\n")
@@ -397,7 +422,7 @@ priv fn out_program() -> str {
     body.push("mul.wide.u32 %d22, %r21, ${INNER_BYTES};\nadd.u64 %d22, %d22, %d21;\n") // gated for token
     body.push("mul.wide.u32 %d23, %r20, ${OUT_ROW};\nadd.u64 %d23, %d1, %d23;\n") // wout row
     body.push("mov.u64 %d10, %d23;\nmov.u64 %d11, %d22;\n")
-    body.push(bf16_dot("gout_loop", INNER / 2, 10, 11, 35))
+    body.push(bf16_dot4("gout_loop", INNER / 8, 10, 11, 35))
     body.push("mul.wide.u32 %d22, %r21, ${EMBED_BYTES};\nadd.u64 %d22, %d22, %d2;\n")
     body.push("mul.wide.u32 %d23, %r20, 4;\nadd.u64 %d23, %d22, %d23;\n")
     body.push("st.global.f32 [%d23], %f0;\n")
