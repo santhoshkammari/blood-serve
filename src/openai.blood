@@ -1,0 +1,398 @@
+/// OpenAI wire types for /v1/chat/completions and /v1/completions: request parsing and the
+/// JSON/SSE response builders. Adapted from jayleaton/qwen4-blood-spark pkg/server/types.blood
+/// (Apache-2.0, commit acbdb6cc); see THIRD_PARTY.md. Streaming here is token-by-token:
+/// the server calls the SSE builders once per generated token.
+namespace blood_serve.openai
+
+/// Model id reported by /health, /v1/models and echoed when the client sends none.
+pub const DEFAULT_MODEL: str = "qwen4-35b-a3b"
+
+/// Default generation cap when the client sends no max_tokens / max_completion_tokens.
+pub const DEFAULT_MAX_TOKENS: u64 = 256
+
+@derive(Copy, std.Show)
+pub enum ParseError {
+    /// The body is not valid JSON for this endpoint, or a field has the wrong shape or value.
+    Malformed,
+    /// A required field is missing.
+    Missing,
+}
+
+pub struct ChatMessage {
+    pub role: str,
+    pub content: str,
+}
+
+pub struct ChatRequest {
+    pub model: str,
+    pub messages: Vec<ChatMessage>,
+    pub stream: bool,
+    pub max_tokens: u64,
+    pub temperature: f64,
+    pub stop: Vec<str>,
+    /// stream_options.include_usage: put usage in the last SSE chunk.
+    pub include_usage: bool,
+}
+
+pub struct CompletionRequest {
+    pub model: str,
+    /// The prompt as text, when the client sent a string.
+    pub prompt: Option<str>,
+    /// The prompt as token ids, when the client sent an array of ints.
+    pub prompt_ids: Option<Vec<u32>>,
+    pub stream: bool,
+    pub max_tokens: u64,
+    pub temperature: f64,
+    pub stop: Vec<str>,
+    pub include_usage: bool,
+}
+
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+pub fn usage_new(prompt_tokens: u64, completion_tokens: u64) -> Usage {
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens + completion_tokens,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON string escaping (adapted from qwen4-blood-spark types.blood)
+// ---------------------------------------------------------------------------
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit((b >> 4) & 15))
+            out.push_byte(hex_digit(b & 15))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+}
+
+fn push_usage(mut out: std.bytes.Bytes, u: Usage) {
+    out.push_str(",\"usage\":{\"prompt_tokens\":")
+    out.push_u64(u.prompt_tokens)
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(u.completion_tokens)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(u.total_tokens)
+    out.push_str("}")
+}
+
+// ---------------------------------------------------------------------------
+// Request parsers (std.json.Cursor)
+// ---------------------------------------------------------------------------
+
+fn parse_max_tokens(cur: std.json.Cursor) -> u64 fails { ParseError, std.json.Bad } {
+    let a = cur.opt_u64("max_tokens")?
+    let b = cur.opt_u64("max_completion_tokens")?
+    let n = b ?? (a ?? DEFAULT_MAX_TOKENS)
+    if n == 0 { fail .Malformed }
+    n
+}
+
+fn parse_temperature(cur: std.json.Cursor) -> f64 fails { ParseError, std.json.Bad } {
+    let t = cur.opt_f64("temperature")? ?? 0.0
+    if t < 0.0 || t > 2.0 { fail .Malformed }
+    t
+}
+
+/// v0.2 serves one choice; `n` must be absent or 1.
+fn parse_n(cur: std.json.Cursor) -> u64 fails { ParseError, std.json.Bad } {
+    let n = cur.u64_or("n", 1)?
+    if n != 1 { fail .Malformed }
+    n
+}
+
+/// `stop`: absent, a string, or an array of strings.
+fn parse_stop(cur: std.json.Cursor) -> Vec<str> fails { ParseError, std.json.Bad } {
+    let out: Vec<str> = Vec.new()
+    let .Some(c) = cur.opt_field("stop")? else { return out }
+    let kind = c.kind()?
+    if kind == .Str {
+        out.push(c.as_str()?)
+        return out
+    }
+    if kind != .Array { fail .Malformed }
+    loop {
+        let .Some(ec) = c.next_elem()? else { break }
+        if ec.kind()? != .Str { fail .Malformed }
+        out.push(ec.as_str()?)
+    }
+    out
+}
+
+/// `stream_options.include_usage`.
+fn parse_include_usage(cur: std.json.Cursor) -> bool fails { ParseError, std.json.Bad } {
+    let .Some(c) = cur.opt_field("stream_options")? else { return false }
+    if c.kind()? != .Object { fail .Malformed }
+    c.bool_or("include_usage", false)?
+}
+
+fn parse_role(move s: str) -> str fails { ParseError } {
+    if s == "system" || s == "developer" || s == "user" || s == "assistant" || s == "tool" {
+        return s
+    }
+    fail .Malformed
+}
+
+pub fn parse_chat(body: str) -> ChatRequest fails { ParseError, std.json.Bad } {
+    let raw: Vec<u8> = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    if cur.kind()? != .Object { fail .Malformed }
+    let model = cur.str_or("model", DEFAULT_MODEL)?
+    let stream = cur.bool_or("stream", false)?
+    let max_tokens = parse_max_tokens(cur)?
+    let temperature = parse_temperature(cur)?
+    parse_n(cur)?
+    let stop = parse_stop(cur)?
+    let include_usage = parse_include_usage(cur)?
+    let mc = cur.field("messages")?
+    if mc.kind()? != .Array { fail .Malformed }
+    let messages: Vec<ChatMessage> = Vec.new()
+    loop {
+        let .Some(m) = mc.next_elem()? else { break }
+        if m.kind()? != .Object { fail .Malformed }
+        let role = parse_role(m.str_or("role", "")?)?
+        let content = m.str_or("content", "")?
+        messages.push(ChatMessage { role, content })
+    }
+    if messages.len() == 0 { fail .Missing }
+    ChatRequest {
+        model,
+        messages,
+        stream,
+        max_tokens,
+        temperature,
+        stop,
+        include_usage,
+    }
+}
+
+pub fn parse_completion(body: str) -> CompletionRequest fails { ParseError, std.json.Bad } {
+    let raw: Vec<u8> = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    if cur.kind()? != .Object { fail .Malformed }
+    let model = cur.str_or("model", DEFAULT_MODEL)?
+    let stream = cur.bool_or("stream", false)?
+    let max_tokens = parse_max_tokens(cur)?
+    let temperature = parse_temperature(cur)?
+    parse_n(cur)?
+    let stop = parse_stop(cur)?
+    let include_usage = parse_include_usage(cur)?
+    let .Some(pc) = cur.opt_field("prompt")? else { fail .Missing }
+    let kind = pc.kind()?
+    if kind == .Str {
+        return CompletionRequest {
+            model,
+            prompt: .Some(pc.as_str()?),
+            prompt_ids: .None,
+            stream,
+            max_tokens,
+            temperature,
+            stop,
+            include_usage,
+        }
+    }
+    if kind != .Array { fail .Malformed }
+    let ids: Vec<u32> = Vec.new()
+    loop {
+        let .Some(ec) = pc.next_elem()? else { break }
+        let v = ec.as_u64()?
+        if v > 4294967295 { fail .Malformed }
+        ids.push(v.to_u32())
+    }
+    if ids.len() == 0 { fail .Missing }
+    CompletionRequest {
+        model,
+        prompt: .None,
+        prompt_ids: .Some(ids),
+        stream,
+        max_tokens,
+        temperature,
+        stop,
+        include_usage,
+    }
+}
+
+/// The prompt text of a chat request: message contents joined. v0.2 has no chat template;
+/// the tokenizer layer adds one when it lands.
+pub fn chat_text(msgs: [ChatMessage]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..msgs.len() {
+        out.push_str(msgs[i].content)
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Response builders
+// ---------------------------------------------------------------------------
+
+pub fn error_json(message: str, err_type: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"error\":{\"message\":")
+    push_json_str(mut out, message)
+    out.push_str(",\"type\":")
+    push_json_str(mut out, err_type)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+pub fn health_json(model: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"status\":\"ok\",\"ready\":true,\"engine\":\"blood-serve\",\"model\":")
+    push_json_str(mut out, model)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+pub fn models_json(model: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
+    push_json_str(mut out, model)
+    out.push_str(",\"object\":\"model\",\"owned_by\":\"blood-serve\"}]}")
+    out.into_str_lossy()
+}
+
+pub fn chat_response_json(id: str, model: str, content: str, finish: str, u: Usage) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"id\":")
+    push_json_str(mut out, id)
+    out.push_str(",\"object\":\"chat.completion\",\"model\":")
+    push_json_str(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    push_json_str(mut out, content)
+    out.push_str("},\"finish_reason\":")
+    push_json_str(mut out, finish)
+    out.push_str("}]")
+    push_usage(mut out, u)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+pub fn completion_response_json(id: str, model: str, content: str, finish: str, u: Usage) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"id\":")
+    push_json_str(mut out, id)
+    out.push_str(",\"object\":\"text_completion\",\"model\":")
+    push_json_str(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,\"text\":")
+    push_json_str(mut out, content)
+    out.push_str(",\"finish_reason\":")
+    push_json_str(mut out, finish)
+    out.push_str("}]")
+    push_usage(mut out, u)
+    out.push_str("}")
+    out.into_str_lossy()
+}
+
+/// One SSE frame: `data: <json>\n\n`.
+fn sse_frame(json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(json.len() + 16)
+    out.push_str("data: ")
+    out.push_str(json)
+    out.push_str("\n\n")
+    out.into_str_lossy()
+}
+
+fn chunk_head(mut out: std.bytes.Bytes, id: str, model: str, object: str) {
+    out.push_str("{\"id\":")
+    push_json_str(mut out, id)
+    out.push_str(",\"object\":\"")
+    out.push_str(object)
+    out.push_str("\",\"model\":")
+    push_json_str(mut out, model)
+    out.push_str(",\"choices\":[")
+}
+
+/// Chat stream: the first frame, with the assistant role delta.
+pub fn sse_chat_role(id: str, model: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    chunk_head(mut out, id, model, "chat.completion.chunk")
+    out.push_str("{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}")
+    out.push_str("]}")
+    sse_frame(out.into_str_lossy())
+}
+
+/// Chat stream: one content delta.
+pub fn sse_chat_delta(id: str, model: str, content: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    chunk_head(mut out, id, model, "chat.completion.chunk")
+    out.push_str("{\"index\":0,\"delta\":{\"content\":")
+    push_json_str(mut out, content)
+    out.push_str("},\"finish_reason\":null}")
+    out.push_str("]}")
+    sse_frame(out.into_str_lossy())
+}
+
+/// Chat stream: the last chunk, with finish_reason and usage when asked.
+pub fn sse_chat_final(id: str, model: str, finish: str, u: Option<Usage>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    chunk_head(mut out, id, model, "chat.completion.chunk")
+    out.push_str("{\"index\":0,\"delta\":{},\"finish_reason\":")
+    push_json_str(mut out, finish)
+    out.push_str("]}")
+    match u {
+        .Some(ux) => push_usage(mut out, ux),
+        .None => {}
+    }
+    out.push_str("}")
+    sse_frame(out.into_str_lossy())
+}
+
+/// Completion stream: one text delta.
+pub fn sse_completion_delta(id: str, model: str, text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    chunk_head(mut out, id, model, "text_completion")
+    out.push_str("{\"index\":0,\"text\":")
+    push_json_str(mut out, text)
+    out.push_str(",\"finish_reason\":null}")
+    out.push_str("]}")
+    sse_frame(out.into_str_lossy())
+}
+
+/// Completion stream: the last chunk, with finish_reason and usage when asked.
+pub fn sse_completion_final(id: str, model: str, finish: str, u: Option<Usage>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    chunk_head(mut out, id, model, "text_completion")
+    out.push_str("{\"index\":0,\"text\":\"\",\"finish_reason\":")
+    push_json_str(mut out, finish)
+    out.push_str("]}")
+    match u {
+        .Some(ux) => push_usage(mut out, ux),
+        .None => {}
+    }
+    out.push_str("}")
+    sse_frame(out.into_str_lossy())
+}
+
+/// The SSE terminator.
+pub fn sse_done() -> str {
+    "data: [DONE]\n\n"
+}

@@ -99,6 +99,12 @@ attribution header; blood-serve edits are marked `blood-serve`):
 - The linear `std.ReadMap` lifetime pattern in `src/safetensors.blood` (a `linear struct` holding a
   `Vec.new_linear`, `errdefer` close, `push_linear`) follows `engine/eng-safetensors/model.blood`
   and `engine/eng-model/model.blood`.
+- `src/http.blood` and `src/openai.blood` — adapted from `jayleaton/qwen4-blood-spark` (Apache-2.0),
+  `pkg/server` (`http_server.blood`, `handler.blood`, `types.blood`) at commit
+  `acbdb6cc25e3746411cbaaaa258e28932fcc079f` (clone in `/disk2/santhosh/external-repos/`). Taken:
+  the single-readiness-queue event loop shape (token scheme, accept/flush/hang-up helpers, also
+  modelled on the toolchain's `kqueue_server` example) and the OpenAI JSON/SSE builder layout.
+  Rewritten for Blood 0.0.28: streaming state machine, stop sequences, usage, 4xx handling.
 
 ## Read for reference, not copied
 
