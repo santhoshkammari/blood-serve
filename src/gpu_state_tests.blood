@@ -95,6 +95,7 @@ test "gdn layer 0: one pass of 8 sequences equals solo runs, reused slot starts 
                 let n: u64 = lens[s] * 2048
                 let (rel, _) = relerr(got[offs[s] * 2048..offs[s] * 2048 + n], solo[offs[s] * 2048..offs[s] * 2048 + n])
                 dbg("seq $s len ${lens[s]}: relrms $rel")
+                assert rel < 1.0e-5 // also fails on NaN
                 if rel > worst { worst = rel }
             }
             assert worst < 1.0e-5
@@ -161,6 +162,7 @@ test "attn layer 3: one pass of 8 sequences equals solo runs, reused slot starts
                 let n: u64 = lens[s] * 2048
                 let (rel, _) = relerr(got[offs[s] * 2048..offs[s] * 2048 + n], solo[offs[s] * 2048..offs[s] * 2048 + n])
                 dbg("seq $s len ${lens[s]}: relrms $rel")
+                assert rel < 1.0e-5 // also fails on NaN
                 if rel > worst { worst = rel }
             }
             assert worst < 1.0e-5

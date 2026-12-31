@@ -80,6 +80,7 @@ test "gpu ple matches cpu ple on prompt 0" {
                 }
                 let rel = num.sqrt() / den.sqrt()
                 dbg("token $t rel=$rel")
+                assert rel < 1.0e-3 // also fails on NaN
                 if rel > worst { worst = rel }
             }
             assert worst < 1.0e-3
