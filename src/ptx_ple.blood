@@ -165,16 +165,36 @@ priv fn launch(d: Dev, emb: [f32], places: [u32], ring_at: u64, ring_stride: u64
     blood_serve.gpu.Accelerator.start("ple_conv", (STREAMS, n), (256, 1), [x_at, gated, normalized, d.taps, ring_at, ring_stride, seqs, seqs + n * 4, n])?
 }
 
-/// Looks up the rows of `token` after the two tokens `st` remembers, and gathers its embedding.
-/// Returns the place of the oldest values in the sequence's ring, which moves on by one.
-priv fn look_up(files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: blood_serve.ple.Table, mut st: blood_serve.ple.State, token: u32, mut emb: [f32]) -> u32
-    fails { blood_serve.ple.Error, blood_serve.st.Err } {
-    let rows = Vec.filled(16, 0u64)
+/// The table rows of one token.
+priv const HEADS: u64 = 16
+
+/// Writes the table rows of `token` after the two tokens `st` remembers. Returns the place of the
+/// oldest values in the sequence's ring, which moves on by one.
+priv fn step(w: blood_serve.ple.Weights, mut st: blood_serve.ple.State, token: u32, mut rows: [u64]) -> u32 {
     blood_serve.ple.indices(w, mut st, token, mut rows)
-    blood_serve.ple.gather(files, t, rows, mut emb)?
     let oldest = st.oldest
     st.oldest = (oldest + 1) % HISTORY
     oldest.to_u32()
+}
+
+/// Says that the table's rows are read here and there. Without it the kernel reads 128 KB from the
+/// disk for each row of 256 bytes.
+pub fn scattered(files: blood_serve.st.Files, t: blood_serve.ple.Table) needs { blood_serve.gpu.Accelerator } fails { blood_serve.st.Err } {
+    for shard in t.fidx { blood_serve.gpu.Accelerator.scattered(blood_serve.st.bytes(files, shard)?) }
+}
+
+/// Gathers the table rows, all at the same time: a row that no one asked for lately comes from the
+/// disk, and one after the other that took 230 ms for a pass of 128 tokens.
+priv fn gather(files: blood_serve.st.Files, t: blood_serve.ple.Table, rows: [u64], mut emb: [f32])
+    needs { std.tasks.Tasks } fails { blood_serve.ple.Error, blood_serve.st.Err } {
+    let width = D / HEADS
+    std.tasks.par_for_chunks_mut(mut emb, width, |i: u64, mut row: [f32]| -> () {
+        // A task cannot fail; it marks its row, and the loop below meets the same error again.
+        blood_serve.ple.gather(files, t, rows[i..i + 1], mut row) catch { _ => { row[0] = 0.0f32 / 0.0f32 } }
+    })
+    for i in 0..rows.len() {
+        if emb[i * width] != emb[i * width] { blood_serve.ple.gather(files, t, rows[i..i + 1], mut emb[i * width..(i + 1) * width])? }
+    }
 }
 
 /// What `run` gives back: wall-clock nanoseconds of the whole call, of the CPU lookup, and of
@@ -188,13 +208,15 @@ pub struct Run {
 /// One PLE step over the next `tokens` of one sequence, whose ring is the device's own, on the
 /// residual at `x_at` (8192 floats a token, changed in place). Waits until it is done.
 pub fn run(d: Dev, files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: blood_serve.ple.Table, mut st: blood_serve.ple.State, tokens: [u32], x_at: u64) -> Run
-    needs { blood_serve.gpu.Accelerator, std.sys.Clock }
+    needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err } {
     let n = tokens.len()
     let t0 = std.time.wall_ns().to_u64()
     let emb = Vec.filled(n * D, 0.0f32)
     let places = Vec.filled(n * 2, 0u32)
-    for r in 0..n { places[n + r] = look_up(files, w, t, mut st, tokens[r], mut emb.slice_mut(r * D, (r + 1) * D))? }
+    let rows = Vec.filled(n * HEADS, 0u64)
+    for r in 0..n { places[n + r] = step(w, mut st, tokens[r], mut rows.slice_mut(r * HEADS, (r + 1) * HEADS)) }
+    gather(files, t, rows.view_of(), mut emb)?
     let t1 = std.time.wall_ns().to_u64()
     launch(d, emb, places, d.history, 0, x_at)?
     let one = Vec.filled(1, 0.0f32)
@@ -207,14 +229,16 @@ pub fn run(d: Dev, files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: b
 /// context is `sts[seqs[r]]` and whose ring is at `ring_at + seqs[r] * ring_stride`.
 pub fn run_seqs(d: Dev, files: blood_serve.st.Files, w: blood_serve.ple.Weights, t: blood_serve.ple.Table,
     mut sts: Vec<blood_serve.ple.State>, ring_at: u64, ring_stride: u64, seqs: [u32], tokens: [u32], x_at: u64)
-    needs { blood_serve.gpu.Accelerator }
+    needs { blood_serve.gpu.Accelerator, std.tasks.Tasks }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err } {
     let n = tokens.len()
     let emb = Vec.filled(n * D, 0.0f32)
     let places = Vec.filled(n * 2, 0u32)
+    let rows = Vec.filled(n * HEADS, 0u64)
     for r in 0..n {
         places[r] = seqs[r]
-        places[n + r] = look_up(files, w, t, mut sts[seqs[r]], tokens[r], mut emb.slice_mut(r * D, (r + 1) * D))?
+        places[n + r] = step(w, mut sts[seqs[r]], tokens[r], mut rows.slice_mut(r * HEADS, (r + 1) * HEADS))
     }
+    gather(files, t, rows.view_of(), mut emb)?
     launch(d, emb, places, ring_at, ring_stride, x_at)?
 }

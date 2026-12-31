@@ -17,6 +17,9 @@ pub shareable service Accelerator {
     fn read_floats(mut d: [f32], at: u64) -> () fails { blood_serve.gpu.GpuError }
     /// Starts a program after those started before. Threads in a group share what they load.
     fn start(name: str, groups: (u64, u64), threads: (u64, u64), args: [u64]) -> () fails { blood_serve.gpu.GpuError }
+    /// Tells the kernel that a mapped file is read here and there, so that it does not read ahead.
+    /// No GPU work, but foreign code, and all of that is behind this service.
+    fn scattered(map: [u8]) -> ()
 }
 
 /// For computers without a GPU.
@@ -28,6 +31,7 @@ pub layer Absent(): Accelerator {
     fn write_numbers(_at: u64, _d: [u32]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
     fn read_floats(mut _d: [f32], _at: u64) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
     fn start(_name: str, _groups: (u64, u64), _threads: (u64, u64), _args: [u64]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
+    fn scattered(_map: [u8]) -> () {}
 }
 
 fn missing() -> GpuError { GpuError { why: "there is no GPU" } }

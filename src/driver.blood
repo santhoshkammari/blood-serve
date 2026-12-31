@@ -11,6 +11,7 @@ pub shareable extern service Driver {
     fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym";
     /// Copies `size` bytes to memory of this computer that the driver gave.
     fn copy(to: u64, @ptr from: [u64], size: u64) -> u64 = "memcpy";
+    fn advise(@ptr map: [u8], size: u64, advice: i32) -> i32 = "madvise";
     @indirect fn nothing(f: u64) -> i32;
     @indirect fn flags(f: u64, a: u32) -> i32;
     @indirect fn number(f: u64, a: u64) -> i32;
@@ -35,6 +36,8 @@ pub shareable extern service Driver {
 
 /// Why there is no GPU on most computers.
 pub const NO_DRIVER: str = "NVIDIA's driver is not installed"
+
+const MADV_RANDOM: i32 = 1
 
 /// Most numbers that a program takes.
 const MOST_ARGS: u64 = 64
@@ -216,6 +219,10 @@ pub layer Nvidia(c: Cuda): blood_serve.gpu.Accelerator needs { Driver } {
         }
         fail blood_serve.gpu.GpuError { why: "there is no program $name" }
     }
+    fn scattered(map: [u8]) -> () {
+        // Only advice: a kernel that does not take it still gives the right bytes, but later.
+        let _ = Driver.advise(map, map.len(), MADV_RANDOM)
+    }
 }
 
 /// `Accelerator` over another one that also measures every program with two events. Starting the
@@ -242,6 +249,7 @@ pub layer Watched(t: Timer, move log: std.sync.Mutex<Vec<(str, u64, u64)>>): blo
         timer_mark(t, after)?
         log.with { mut l => l.push((name.clone(), before, after)) }
     }
+    fn scattered(map: [u8]) -> () { blood_serve.gpu.Accelerator.scattered(map) }
 }
 
 fn report(t: Timer, seen: Vec<(str, u64, u64)>) needs { Driver, std.os.Libc } fails { blood_serve.gpu.GpuError } {
