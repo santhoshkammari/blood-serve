@@ -47,7 +47,7 @@ fn norm_program() -> str {
     b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r14, 2048;\n")
     b.push("sqloop:\nld.global.f32 %f1, [%d12];\nfma.rn.f32 %f0, %f1, %f1, %f0;\nadd.u64 %d12, %d12, 4;\n")
     b.push("sub.u32 %r14, %r14, 1;\nsetp.ne.u32 %p1, %r14, 0;\n@%p1 bra sqloop;\n")
-    b.push("div.rn.f32 %f1, %f0, 0f44000000;\nadd.rn.f32 %f1, %f1, 0f358637BD;\nrsqrt.approx.f32 %f2, %f1;\n")
+    b.push("div.rn.f32 %f1, %f0, 0f45000000;\nadd.rn.f32 %f1, %f1, 0f358637BD;\nrsqrt.approx.f32 %f2, %f1;\n")
     b.push("mul.wide.u32 %d12, %r4, 32768;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d13, %r5, 8192;\nadd.u64 %d12, %d12, %d13;\n")
     b.push("mul.wide.u32 %d13, %r5, 8192;\nadd.u64 %d14, %d1, %d13;\nmul.wide.u32 %d15, %r4, 32768;\nadd.u64 %d14, %d14, %d15;\n")
     b.push("mul.wide.u32 %d15, %r5, 4096;\nadd.u64 %d16, %d2, %d15;\n")
@@ -68,7 +68,7 @@ fn silu_program() -> str {
     b.push("div.u32 %r4, %r0, 256;\nrem.u32 %r5, %r0, 256;\n")
     b.push("mul.wide.u32 %d12, %r4, 1040;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d13, %r5, 4;\nadd.u64 %d12, %d12, %d13;\n")
     b.push("ld.global.f32 %f0, [%d12];\nmul.rn.f32 %f0, %f0, 0f3E800000;\n")
-    b.push("mul.rn.f32 %f1, %f0, 0fBF38AA3B;\nex2.approx.f32 %f1, %f1;\nadd.rn.f32 %f1, %f1, 0f3F800000;\ndiv.rn.f32 %f2, 0f3F800000, %f1;\n")
+    b.push("mul.rn.f32 %f1, %f0, 0fBFB8AA3B;\nex2.approx.f32 %f1, %f1;\nadd.rn.f32 %f1, %f1, 0f3F800000;\ndiv.rn.f32 %f2, 0f3F800000, %f1;\n")
     b.push("mul.rn.f32 %f0, %f0, %f2;\nst.global.f32 [%d12], %f0;\n")
     kern("hyper_silu", 2, b)
 }
@@ -78,14 +78,14 @@ fn out_program() -> str {
     // %d0 u, %d1 gate, %d2 lo, %d3 out, %d4 logits, %d5 total
     let b = place("%d5")
     b.push("div.u32 %r4, %r0, 2048;\nrem.u32 %r5, %r0, 2048;\n")
-    b.push("mul.wide.u32 %d12, %r4, 32768;\nadd.u64 %d12, %d0, %d12;\nadd.u64 %d13, %d1, %d12;\n")
+    b.push("mul.wide.u32 %d12, %r4, 32768;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d14, %r4, 32768;\nadd.u64 %d13, %d1, %d14;\n")
     b.push("mul.wide.u32 %d14, %r5, 4;\nadd.u64 %d12, %d12, %d14;\nadd.u64 %d13, %d13, %d14;\n")
     b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r14, 0;\n")
     b.push("sloop:\n")
-    b.push("ld.global.f32 %f1, [%d12];\n")
-    b.push("mul.wide.u32 %d15, %r14, 8192;\nadd.u64 %d16, %d13, %d15;\n")
+    b.push("mul.wide.u32 %d15, %r14, 8192;\nadd.u64 %d16, %d13, %d15;\nadd.u64 %d17, %d12, %d15;\n")
+    b.push("ld.global.f32 %f1, [%d17];\n")
     b.push("ld.global.f32 %f2, [%d16];\n")
-    b.push("mul.rn.f32 %f2, %f2, 0fBF38AA3B;\nex2.approx.f32 %f2, %f2;\nadd.rn.f32 %f2, %f2, 0f3F800000;\ndiv.rn.f32 %f3, 0f3F800000, %f2;\n")
+    b.push("mul.rn.f32 %f2, %f2, 0fBFB8AA3B;\nex2.approx.f32 %f2, %f2;\nadd.rn.f32 %f2, %f2, 0f3F800000;\ndiv.rn.f32 %f3, 0f3F800000, %f2;\n")
     b.push("mul.rn.f32 %f1, %f1, %f3;\nadd.rn.f32 %f0, %f0, %f1;\n")
     b.push("add.u32 %r14, %r14, 1;\nsetp.ne.u32 %p1, %r14, 4;\n@%p1 bra sloop;\n")
     b.push("mul.rn.f32 %f0, %f0, 0f3E800000;\n")
@@ -146,11 +146,17 @@ pub fn run(w: Weights, x: [f32], tokens: u64, mut out: [f32], mut logits: [f32])
     let lbuf = reserve(tokens * 16)?
     blood_serve.gpu.Accelerator.write_floats(xbuf, x) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     go("hyper_norm", tokens * 4, [xbuf, u, w.norm, tokens * 4])?
-    go("attn_dot", tokens * 256, [u, w.down, lo, tokens * 256, tokens, 8192, 8192, 1040, 0])?
-    go("attn_dot", tokens * 4, [u, w.inject, lo + 1024, tokens * 4, tokens, 8192, 8192, 1040, 0])?
+
+    go("attn_dot", tokens * 256, [u, w.down, lo, tokens * 256, tokens, 8192, 8192, 260, 0])?
+
+    go("attn_dot", tokens * 4, [u, w.inject, lo + 1024, tokens * 4, tokens, 8192, 8192, 260, 0])?
+
     go("hyper_silu", tokens * 256, [lo, tokens * 256])?
-    go("attn_dot", tokens * 8192, [lo, w.up, gate, tokens * 8192, tokens, 256, 1040, 8192, 0])?
+
+    go("attn_dot", tokens * 8192, [lo, w.up, gate, tokens * 8192, tokens, 256, 260, 8192, 0])?
+
     go("hyper_out", tokens * 2048, [u, gate, lo, obuf, lbuf, tokens * 2048])?
+
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     blood_serve.gpu.Accelerator.read_floats(mut logits, lbuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     for a in [u, lo, gate, xbuf, obuf, lbuf] { blood_serve.gpu.Accelerator.release(a) }

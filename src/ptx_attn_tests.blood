@@ -82,17 +82,20 @@ test "mixer matches q4moe.mix within 1e-3 on real weights" {
         let cpu = Vec.filled(16 * 2048, 0.0f32)
         let clog = Vec.filled(16 * 4, 0.0f32)
         let s = q4moe.Scratch.new()
+        // The mix calls consume their slice arguments; keep a readable copy of the logits.
+        let clogc = Vec.filled(16 * 4, 0.0f32)
         for t in 0..16 { q4moe.mix(mix, x[t * 8192..(t + 1) * 8192], mut s, mut cpu[t * 2048..(t + 1) * 2048], mut clog[t * 4..(t + 1) * 4], 1) }
+        for i in 0..16 * 4 { clogc[i] = clog[i] }
         let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}${blood_serve.ptx_hyper.program()}"
         let cuda = blood_serve.cuda.Cuda.open(program)?
         provide { blood_serve.cuda.Nvidia(cuda) } {
-            let hw = blood_serve.ptx_hyper.setup(files, 3)?
+            let hw = blood_serve.ptx_hyper.setup(files, 3) catch { blood_serve.ptx_hyper.Error { why } => { let _ = dbg("mix setup failed: $why"); fail blood_serve.ptx_hyper.Error { why } } }
             let gpu = Vec.filled(16 * 2048, 0.0f32)
             let glog = Vec.filled(16 * 4, 0.0f32)
-            blood_serve.ptx_hyper.run(hw, x.view_of(), 16, mut gpu, mut glog)?
+            blood_serve.ptx_hyper.run(hw, x.view_of(), 16, mut gpu, mut glog) catch { blood_serve.ptx_hyper.Error { why } => { let _ = dbg("mix run failed: $why"); fail blood_serve.ptx_hyper.Error { why } } }
             let (rel, maxd) = compare(cpu.view_of(), gpu.view_of())
-            let (relg, maxdg) = compare(clog.view_of(), glog.view_of())
-            dbg("mix relrms $rel maxdiff $maxd logits relrms $relg")
+            let (relg, maxdg) = compare(clogc.view_of(), glog.view_of())
+            dbg("mix relrms $rel maxdiff $maxd logits relrms $relg maxdiff $maxdg")
             assert rel < 0.001
             assert relg < 0.001
         }
@@ -131,27 +134,4 @@ fn compare(a: [f32], b: [f32]) -> (f32, f32) {
     let rr = (sq / a.len().to_f32()).sqrt()
     let br = (bsq / a.len().to_f32()).sqrt()
     if br == 0.0 { (rr, maxd) } else { (rr / br, maxd) }
-}
-test "diag" {
-    provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
-        let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}${blood_serve.ptx_hyper.program()}"
-        let fd = std.sys.Fs.open("/tmp/opencode/ptx_dump.ptx", std.sys.OpenHow.Truncate)?
-        try { std.sys.Fs.write_all(fd, program)? } catch { std.sys.IoError { .. } => () }
-        std.sys.Fs.close_quiet(move fd)
-        let cuda = blood_serve.cuda.Cuda.open(program) catch { blood_serve.gpu.GpuError { why } => { dbg("open failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
-        provide { blood_serve.cuda.Nvidia(cuda) } {
-            let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
-            defer { files.close() }
-            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, 64) catch { blood_serve.ptx_attn.Error { why } => { dbg("setup failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
-            let cache = blood_serve.ptx_attn.cache_new(64) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("cache_new failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
-            let ids: [u32] = [760, 6511, 314, 9338, 369, 11751, 13, 198, 32, 13, 220, 96740, 417, 13, 198, 95895]
-            let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
-            let gpu = Vec.filled(16 * 2048, 0.0f32)
-            blood_serve.ptx_attn.run(w, mut cache, rope, 0, x.view_of(), 16, mut gpu) catch { blood_serve.ptx_attn.Error { why } => { dbg("run failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
-            let _ = dbg("diag gpu[0..3] ${gpu[0]} ${gpu[1]} ${gpu[2]}")
-            let one = Vec.filled(2048, 0.0f32)
-            blood_serve.ptx_attn.run(w, mut cache, rope, 1, x[2048..4096], 1, mut one) catch { blood_serve.ptx_attn.Error { why } => { let _ = dbg("len1 run failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
-            let _ = dbg("len1 one[0..3] ${one[0]} ${one[1]} ${one[2]}")
-        }
-    }
 }
