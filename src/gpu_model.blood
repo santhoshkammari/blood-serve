@@ -4,10 +4,8 @@
 /// branch and the experts each read what the last one wrote, and only the layer's input and
 /// output cross the bus. The MoE route, its counting sort and the attention cache stay on the
 /// device too; `run` starts every program of the layer without waiting, and `run_timed` waits
-/// after each one for profiling. One place still touches the host:
-///
-/// - Layer 1's PLE has no GPU program yet, so its residual rows go to the host, `ple.apply`
-///   adds the n-gram contribution, and the rows go back.
+/// after each one for profiling. Layer 1's PLE runs the `blood_serve.ptxple` programs; only its
+/// n-gram row lookup (a table gather, not arithmetic) happens on the host.
 ///
 /// Weights are the checkpoint's BF16, uploaded once per loaded layer. A layer is about 1.7 GB,
 /// so callers load one layer at a time, run it, and free it before the next.
@@ -175,6 +173,7 @@ pub fn programs() -> str fails { blood_serve.gpu.GpuError } {
     let out = blood_serve.ptxgdn.program()
     out.push(blood_serve.ptx_moe.programs()[blood_serve.ptx.HEAD.len()..])
     out.push(gain_patched(blood_serve.ptx_attn.program())?)
+    out.push(blood_serve.ptxple.program()[blood_serve.ptx.HEAD.len()..])
     out.push(part_program())
     out.push(apply_program())
     out.push(down_program())
@@ -299,6 +298,7 @@ pub struct Layer {
     pub attn_len: u64,
     pub attn_scr: Option<AttnScratch>,
     pub ple_state: blood_serve.ple.State,
+    pub ple_dev: Option<blood_serve.ptxple.Dev>,
     pub moe: blood_serve.ptx_moe.Dev,
     pub moe_bufs: blood_serve.ptx_moe.Bufs,
     pub attn_mix: MixerDev,
@@ -353,6 +353,11 @@ pub fn load(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nma
         scr = .Some(s)
     }
     let ple = blood_serve.ple.State.new()
+    let ple_dev: Option<blood_serve.ptxple.Dev> = if phys == m.ple_at {
+        .Some(blood_serve.ptxple.init(m.ple.weights)?)
+    } else {
+        .None
+    }
     let experts = q4moe.Moe {
         router: b.router, gate: b.gate, up: b.up, down: b.down,
         shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
@@ -381,7 +386,7 @@ pub fn load(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nma
     blood_serve.gpu.Accelerator.write_floats(ffn_mix.norm, gain(files, "$mp.hc_norm.weight", WIDE)?)?
     let l = Layer {
         phys, recurrent: rec, gdn, attn_w: aw, attn_rope: rope, attn_gcache: gc, attn_len: 0, attn_scr: scr,
-        ple_state: ple, moe, moe_bufs: bufs, attn_mix, ffn_mix,
+        ple_state: ple, ple_dev, moe, moe_bufs: bufs, attn_mix, ffn_mix,
         x: take(mut allocs, nmax * WIDE * 4)?,
         U: take(mut allocs, nmax * WIDE * 4)?,
         partials: take(mut allocs, nmax * 128 * 4)?,
@@ -492,8 +497,8 @@ priv fn attn_dev(w: blood_serve.ptx_attn.Weights, c: blood_serve.ptx_attn.Cache,
 
 /// Runs the layer over the `n` rows of `WIDE` f32 in `l.x`, in place, waiting after every
 /// program so each one's wall-clock nanoseconds go to `parts`: the profiled version of `run`.
-/// The residual never crosses the bus between the mixer, the branch and the experts; only
-/// layer 1's PLE, which has no GPU program yet, touches the host.
+/// The residual never crosses the bus between the mixer, the branch and the experts; layer 1's
+/// PLE runs its five programs on the device, and only the n-gram row lookup gathers on the host.
 pub fn run_timed(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, tokens: [u32], n: u64) -> Run
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
@@ -501,12 +506,14 @@ pub fn run_timed(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mo
     let t0 = std.time.wall_ns().to_u64()
     if l.phys == m.ple_at {
         let tp = std.time.wall_ns().to_u64()
-        let xh = Vec.filled(n * WIDE, 0.0f32)
-        blood_serve.gpu.Accelerator.read_floats(mut xh, l.x)?
-        blood_serve.ple.apply(files, m.ple.weights, m.ple.table, mut l.ple_state, tokens, mut xh, 1)?
-        blood_serve.gpu.Accelerator.write_floats(l.x, xh)?
-        let t1 = std.time.wall_ns().to_u64()
-        parts.push(("ple_cpu", t1 - tp))
+        if l.ple_dev is .Some(d) {
+            let dv = d.clone()
+            let pr = blood_serve.ptxple.run(mut dv, files, m.ple.weights, m.ple.table, mut l.ple_state, tokens, l.x)?
+            l.ple_dev = .Some(dv)
+            let t1 = std.time.wall_ns().to_u64()
+            parts.push(("ple_lookup", pr.lookup_ns))
+            parts.push(("ple_device", t1 - tp - pr.lookup_ns))
+        }
     }
     mix(l, l.attn_mix, n, mut parts)?
     let tp = std.time.wall_ns().to_u64()
@@ -546,22 +553,20 @@ pub fn run_timed(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mo
 /// and the next block's residual goes out, and between the mixer, the branch and the experts
 /// it never crosses the bus. Every program of the layer is started in stream order without
 /// waiting, and the device is waited on once at the end; `total_ns` is the wall clock of the
-/// whole call. The MoE route and its counting sort stay on the device, and the full-attention
-/// layers run the ptx-attn programs with their cache on the device. Only layer 1's PLE, which
-/// has no GPU program yet, touches the host. `l.attn_len` grows by `n`.
+/// whole call. The MoE route and its counting sort stay on the device, the full-attention
+/// layers run the ptx-attn programs with their cache on the device, and layer 1's PLE runs the
+/// ptxple programs (only its n-gram row lookup gathers on the host). `l.attn_len` grows by `n`.
 pub fn run(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, tokens: [u32], n: u64) -> Run
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
     let parts: Vec<(str, u64)> = []
     let t0 = std.time.wall_ns().to_u64()
     if l.phys == m.ple_at {
-        let tp = std.time.wall_ns().to_u64()
-        let xh = Vec.filled(n * WIDE, 0.0f32)
-        blood_serve.gpu.Accelerator.read_floats(mut xh, l.x)?
-        blood_serve.ple.apply(files, m.ple.weights, m.ple.table, mut l.ple_state, tokens, mut xh, 1)?
-        blood_serve.gpu.Accelerator.write_floats(l.x, xh)?
-        let t1 = std.time.wall_ns().to_u64()
-        parts.push(("ple_cpu", t1 - tp))
+        if l.ple_dev is .Some(d) {
+            let dv = d.clone()
+            let _ = blood_serve.ptxple.run(mut dv, files, m.ple.weights, m.ple.table, mut l.ple_state, tokens, l.x)?
+            l.ple_dev = .Some(dv)
+        }
     }
     mix_go(l, l.attn_mix, n)?
     if l.gdn is .Some(d) {
@@ -589,6 +594,7 @@ pub fn read(at: u64, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails
 /// included.
 pub fn free(l: Layer) needs { blood_serve.gpu.Accelerator } {
     if l.gdn is .Some(d) { blood_serve.ptxgdn.free(d) }
+    if l.ple_dev is .Some(d) { blood_serve.ptxple.free(d) }
     if l.attn_gcache is .Some(cch) { for at in [cch.k, cch.v, cch.raw, cch.pooled] { blood_serve.gpu.Accelerator.release(at) } }
     if l.attn_w is .Some(w) {
         for at in [w.q, w.k, w.v, w.o, w.q_norm, w.k_norm, w.iqk, w.iq_norm, w.ik_norm] { blood_serve.gpu.Accelerator.release(at) }
