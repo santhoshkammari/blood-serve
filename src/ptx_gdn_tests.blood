@@ -1,0 +1,67 @@
+/// The GDN block on the GPU against the CPU version in `recurrent.blood`, on the real layer 0
+/// weights: the same 16 tokens in one call must match the CPU within 1e-3 relative error, and
+/// 16 tokens in one call must match 16 calls of one token. Needs the checkpoint and a GPU; on a
+/// machine without either, `blood test -k` this name fails on purpose, like `blockcheck` does.
+namespace blood_serve.ptxgdn
+
+test "gdn block on layer 0 weights matches the CPU recurrent step" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        // 16 tokens: prompt 0's five ids, then eleven more valid ones.
+        let ids: [u32] = [760, 6511, 314, 9338, 369, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100]
+        // The block sees 2048-wide rows; one stream of each token's embedding row.
+        let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
+        // The CPU reference: the same weights through `recurrent.blood`, token by token.
+        let m = blood_serve.q4.bind_model(files, 1)?
+        let r = m.recs[0]
+        let w = recurrent.Weights {
+            inputs: r.inputs,
+            kernel: recurrent.Kernel { conv: r.conv, a: r.a, dt: r.dt, norm: r.norm },
+            out: r.out,
+        }
+        let cache = recurrent.Cache.new(m.delta, 1, 1, .Exact)?
+        let want = Vec.filled(16 * 2048, 0.0f32)
+        cache.eval(0, 0, w, x, mut want, 1)?
+        // The GPU block: weights up once, state stays on the device between calls.
+        let cuda = blood_serve.cuda.Cuda.open(program()) catch { blood_serve.gpu.GpuError { why } => { dbg("open: $why"); fail blood_serve.gpu.GpuError { why } } }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let dev = init(files, 0, 32)?
+            let got = run(dev, x)?
+            // The same block, one token per call, on its own state.
+            let dev1 = init(files, 0, 1)?
+            let step = Vec.filled(16 * 2048, 0.0f32)
+            for t in 0..16 {
+                let o = run(dev1, x[t * 2048..(t + 1) * 2048])?
+                for j in 0..2048 { step[t * 2048 + j] = o[j] }
+            }
+            free(dev)
+            free(dev1)
+            // One call against the CPU, and one call against sixteen single-token calls.
+            let sumsq: f32 = 0.0
+            let refsq: f32 = 0.0
+            let maxd: f32 = 0.0
+            for i in 0..want.len() {
+                let d = got[i] - want[i]
+                sumsq += d * d
+                refsq += want[i] * want[i]
+                let ad = if d < 0.0 { -d } else { d }
+                if ad > maxd { maxd = ad }
+            }
+            let relrms = (sumsq / want.len().to_f32()).sqrt() / (refsq / want.len().to_f32()).sqrt()
+            let gsum: f32 = 0.0
+            for i in 0..got.len() { gsum += got[i] * got[i] }
+            dbg("gpu vs cpu: relrms=${relrms} maxdiff=${maxd} gmtrms=${(gsum / got.len().to_f32()).sqrt()} wmtrms=${(refsq / want.len().to_f32()).sqrt()}")
+            assert relrms < 1.0e-3
+            let stepd: f32 = 0.0
+            for i in 0..got.len() {
+                let d = got[i] - step[i]
+                let ad = if d < 0.0 { -d } else { d }
+                if ad > stepd { stepd = ad }
+            }
+            dbg("one call vs 16 steps: maxdiff=${stepd}")
+            assert stepd < 1.0e-5
+        }
+    }
+}
