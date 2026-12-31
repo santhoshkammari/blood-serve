@@ -132,3 +132,23 @@ fn compare(a: [f32], b: [f32]) -> (f32, f32) {
     let br = (bsq / a.len().to_f32()).sqrt()
     if br == 0.0 { (rr, maxd) } else { (rr / br, maxd) }
 }
+test "diag" {
+    provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
+        let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}${blood_serve.ptx_hyper.program()}"
+        let fd = std.sys.Fs.open("/tmp/opencode/ptx_dump.ptx", std.sys.OpenHow.Truncate)?
+        try { std.sys.Fs.write_all(fd, program)? } catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.close_quiet(move fd)
+        let cuda = blood_serve.cuda.Cuda.open(program) catch { blood_serve.gpu.GpuError { why } => { dbg("open failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+            defer { files.close() }
+            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, 64) catch { blood_serve.ptx_attn.Error { why } => { dbg("setup failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let cache = blood_serve.ptx_attn.cache_new(64)?
+            let ids: [u32] = [760, 6511, 314, 9338, 369, 11751, 13, 198, 32, 13, 220, 96740, 417, 13, 198, 95895]
+            let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
+            let gpu = Vec.filled(16 * 2048, 0.0f32)
+            blood_serve.ptx_attn.run(w, mut cache, rope, 0, x.view_of(), 16, mut gpu) catch { blood_serve.ptx_attn.Error { why } => { dbg("run failed: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let _ = dbg("diag gpu[0..3] ${gpu[0]} ${gpu[1]} ${gpu[2]}")
+        }
+    }
+}

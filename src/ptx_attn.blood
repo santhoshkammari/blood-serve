@@ -82,9 +82,9 @@ fn dot_program() -> str {
     // %d0 x, %d1 w, %d2 out, %d3 total, %d4 tokens, %d5 cols, %d6 x_stride, %d7 out_stride, %d8 off
     let b = place("%d3")
     b.push("cvt.u32.u64 %r10, %d4;\ndiv.u32 %r5, %r0, %r10;\nmul.lo.u32 %r6, %r5, %r10;\nsub.u32 %r7, %r0, %r6;\n")
-    b.push("cvt.u64.u32 %d12, %r7;\ncvt.u32.u64 %r11, %d6;\nmul.lo.u64 %d12, %d12, %r11;\nadd.u64 %d12, %d0, %d12;\n")
+    b.push("cvt.u64.u32 %d12, %r7;\ncvt.u32.u64 %r11, %d6;\nmul.lo.u32 %r11, %r11, 4;\ncvt.u64.u32 %d13, %r11;\nmul.lo.u64 %d12, %d12, %d13;\nadd.u64 %d12, %d0, %d12;\n")
     b.push("cvt.u32.u64 %r8, %d5;\nmul.lo.u32 %r9, %r5, %r8;\nadd.u32 %r9, %r9, %r9;\ncvt.u64.u32 %d13, %r9;\nadd.u64 %d13, %d1, %d13;\n")
-    b.push("add.u32 %r7, %r7, %d8;\ncvt.u64.u32 %d14, %r7;\ncvt.u32.u64 %r11, %d7;\nmul.lo.u64 %d14, %d14, %r11;\n")
+    b.push("cvt.u32.u64 %r11, %d8;\nadd.u32 %r7, %r7, %r11;\ncvt.u64.u32 %d14, %r7;\ncvt.u32.u64 %r13, %d7;\nmul.lo.u32 %r13, %r13, 4;\ncvt.u64.u32 %d15, %r13;\nmul.lo.u64 %d14, %d14, %d15;\n")
     b.push("add.u64 %d14, %d2, %d14;\nmul.wide.u32 %d15, %r5, 4;\nadd.u64 %d14, %d14, %d15;\n")
     b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r12, %r8;\n")
     b.push("dotloop:\nld.global.f32 %f1, [%d12];\n")
@@ -155,7 +155,7 @@ fn pool_program() -> str {
     let b = place("%d5")
     b.push("cvt.u32.u64 %r13, %d4;\nadd.u32 %r13, %r13, %r0;\n")
     b.push("and.b32 %r14, %r13, 3;\nadd.u32 %r14, %r14, 1;\nand.b32 %r14, %r14, 3;\nsetp.ne.u32 %p0, %r14, 0;\n@%p0 ret;\n")
-    b.push("sub.u32 %r17, %r13, 3;\nmul.lo.u32 %r18, %r17, 512;\nmul.lo.u32 %r19, %r13, 512;\nadd.u32 %r19, %r19, 512;\n")
+    b.push("sub.u32 %r17, %r13, 3;\nmul.lo.u32 %r18, %r17, 512;\nmul.lo.u32 %r19, %r13, 512;\n")
     b.push("cvt.u64.u32 %d20, %r18;\nadd.u64 %d20, %d0, %d20;\n")
     b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r16, 128;\n")
     b.push("sqloop:\n")
@@ -187,14 +187,13 @@ fn pool_program() -> str {
     b.push("add.u64 %d20, %d20, 4;\nadd.u64 %d21, %d21, 4;\nadd.u64 %d22, %d22, 2;\n")
     b.push("add.u32 %r16, %r16, 1;\nsetp.ne.u32 %p1, %r16, 32;\n@%p1 bra pairloop;\n")
     b.push("add.u64 %d20, %d20, 128;\nadd.u64 %d21, %d21, 128;\nadd.u64 %d22, %d22, 64;\n")
-    b.push("mov.u32 %r16, 0;\n")
     b.push("tailloop:\n")
     b.push("ld.global.f32 %f1, [%d20];\nld.global.f32 %f6, [%d20+512];\nld.global.f32 %f7, [%d20+1024];\nld.global.f32 %f8, [%d20+1536];\n")
     b.push("add.rn.f32 %f1, %f1, %f6;\nadd.rn.f32 %f7, %f7, %f8;\nadd.rn.f32 %f1, %f1, %f7;\nmul.rn.f32 %f1, %f1, 0f3E800000;\n")
     b.push("ld.global.u16 %h0, [%d22];\ncvt.u32.u16 %r19, %h0;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f3, %r19;\n")
     b.push("mul.rn.f32 %f1, %f1, %f5;\nmul.rn.f32 %f1, %f1, %f3;\nst.global.f32 [%d21], %f1;\n")
     b.push("add.u64 %d20, %d20, 4;\nadd.u64 %d21, %d21, 4;\nadd.u64 %d22, %d22, 2;\n")
-    b.push("add.u32 %r16, %r16, 1;\nsetp.ne.u32 %p1, %r16, 64;\n@%p1 bra tailloop;\n")
+    b.push("add.u32 %r16, %r16, 1;\nsetp.ne.u32 %p1, %r16, 96;\n@%p1 bra tailloop;\n")
     kern("attn_pool", 6, b)
 }
 
@@ -207,11 +206,11 @@ fn scores_program() -> str {
     b.push("div.u32 %r4, %r0, 16;\nmul.lo.u32 %r5, %r4, 16;\nsub.u32 %r6, %r0, %r5;\n")
     b.push("mul.wide.u32 %d12, %r4, 16384;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d13, %r6, 1024;\nadd.u64 %d12, %d12, %d13;\n")
     b.push("cvt.u32.u64 %r13, %d4;\nadd.u32 %r13, %r13, %r4;\nadd.u32 %r13, %r13, 1;\n")
-    b.push("div.u32 %r14, %r6, 8;\nmul.lo.u32 %r14, %r14, 256;\n")
+    b.push("div.u32 %r14, %r6, 8;\nmul.lo.u32 %r14, %r14, 1024;\ncvt.u64.u32 %d14, %r14;\n")
     b.push("mov.f32 %f0, 0fFF800000;\nmov.u32 %r15, 0;\n")
     b.push("keyloop:\n")
     b.push("mul.wide.u32 %d15, %r15, 2048;\nadd.u64 %d15, %d1, %d15;\nadd.u64 %d15, %d15, %d14;\n")
-    b.push("mov.u64 %d16, %d15;\nmov.u64 %d17, %d12;\nmov.f32 %f1, 0f00000000;\nmov.u32 %r16, 64;\n")
+    b.push("mov.u64 %d16, %d15;\nmov.u64 %d17, %d12;\nmov.f32 %f1, 0f00000000;\nmov.u32 %r16, 256;\n")
     b.push("dotloop:\n")
     b.push("ld.global.f32 %f2, [%d17];\nld.global.f32 %f3, [%d16];\nfma.rn.f32 %f1, %f2, %f3, %f1;\n")
     b.push("add.u64 %d17, %d17, 4;\nadd.u64 %d16, %d16, 4;\n")
@@ -221,7 +220,7 @@ fn scores_program() -> str {
     b.push("cvt.u32.u64 %r18, %d6;\n")
     b.push("mul.lo.u32 %r19, %r17, %r18;\nadd.u32 %r19, %r19, %r15;\nshl.b32 %r19, %r19, 2;\n")
     b.push("cvt.u64.u32 %d18, %r19;\nadd.u64 %d18, %d2, %d18;\nst.global.f32 [%d18], %f1;\n")
-    b.push("setp.gt.f32 %p2, %f1, %f0;\nsel.f32 %f0, %f1, %f0, %p2;\n")
+    b.push("max.f32 %f0, %f1, %f0;\n")
     b.push("add.u32 %r15, %r15, 1;\nsetp.ne.u32 %p3, %r15, %r13;\n@%p3 bra keyloop;\n")
     b.push("add.u32 %r17, %r5, %r6;\n")
     b.push("mul.wide.u32 %d18, %r17, 4;\nadd.u64 %d18, %d3, %d18;\nst.global.f32 [%d18], %f0;\n")
@@ -235,32 +234,33 @@ fn out_program() -> str {
     b.push("div.u32 %r4, %r0, 64;\nrem.u32 %r5, %r0, 64;\ndiv.u32 %r6, %r5, 4;\nrem.u32 %r7, %r5, 4;\n")
     b.push("mul.wide.u32 %d12, %r4, 16384;\nadd.u64 %d12, %d3, %d12;\nmul.wide.u32 %d13, %r6, 1024;\nadd.u64 %d12, %d12, %d13;\n")
     b.push("mul.wide.u32 %d13, %r7, 256;\nadd.u64 %d12, %d12, %d13;\n")
-    b.push("div.u32 %r8, %r6, 8;\nmul.lo.u32 %r8, %r8, 256;\nadd.u32 %r8, %r8, %r7;\n")
+    b.push("div.u32 %r8, %r6, 8;\nmul.lo.u32 %r8, %r8, 1024;\nmul.lo.u32 %r7, %r7, 256;\n")
     b.push("cvt.u32.u64 %r13, %d4;\nadd.u32 %r13, %r13, %r4;\nadd.u32 %r13, %r13, 1;\n")
+    b.push("cvt.u32.u64 %r9, %d4;\nadd.u32 %r9, %r9, %r4;\nmul.lo.u32 %r9, %r9, 2048;\nadd.u32 %r9, %r9, %r8;\nadd.u32 %r9, %r9, %r7;\n")
     b.push("mul.lo.u32 %r14, %r4, 16;\nadd.u32 %r14, %r14, %r6;\n")
     b.push("cvt.u32.u64 %r15, %d6;\nmul.lo.u32 %r16, %r14, %r15;\nshl.b32 %r16, %r16, 2;\n")
     b.push("cvt.u64.u32 %d14, %r16;\nadd.u64 %d14, %d0, %d14;\n")
     b.push("mul.wide.u32 %d15, %r14, 4;\nadd.u64 %d15, %d1, %d15;\nld.global.f32 %f0, [%d15];\n")
-    b.push("mov.f32 %f1, 0f00000000;\nmov.u32 %r17, 0;\n")
+    b.push("mov.f32 %f1, 0f00000000;\nmov.u32 %r17, %r13;\n")
     b.push("sumloop:\n")
     b.push("ld.global.f32 %f2, [%d14];\nsub.rn.f32 %f2, %f2, %f0;\nmul.rn.f32 %f2, %f2, 0f3FB8AA3B;\nex2.approx.f32 %f2, %f2;\nadd.rn.f32 %f1, %f1, %f2;\n")
     b.push("add.u64 %d14, %d14, 4;\n")
     b.push("sub.u32 %r17, %r17, 1;\nsetp.ne.u32 %p1, %r17, 0;\n@%p1 bra sumloop;\n")
     b.push("div.rn.f32 %f1, 0f3F800000, %f1;\n")
     let acc = ""
-    for j in 0..64u64 { acc.push("mov.f32 %f$(300+$j), 0f00000000;\n") }
+    for j in 0..64u64 { acc.push("mov.f32 %f${300 + j}, 0f00000000;\n") }
     b.push(acc)
-    b.push("mul.wide.u32 %d16, %r8, 4;\nadd.u64 %d16, %d2, %d16;\n")
+    b.push("cvt.u64.u32 %d16, %r9;\nadd.u64 %d16, %d2, %d16;\n")
     b.push("cvt.u64.u32 %d17, %r16;\nadd.u64 %d14, %d0, %d17;\n")
-    b.push("mov.u32 %r17, 0;\n")
+    b.push("mov.u32 %r17, %r13;\n")
     b.push("keyloop:\n")
     b.push("ld.global.f32 %f2, [%d14];\nsub.rn.f32 %f2, %f2, %f0;\nmul.rn.f32 %f2, %f2, 0f3FB8AA3B;\nex2.approx.f32 %f2, %f2;\n")
     b.push("ld.global.f32 %f3, [%d16];\n")
-    for j in 0..64u64 { b.push("fma.rn.f32 %f$(300+$j), %f2, %f3, %f$(300+$j);\n") }
-    b.push("add.u64 %d16, %d16, 8192;\n")
+    for j in 0..64u64 { b.push("fma.rn.f32 %f${300 + j}, %f2, %f3, %f${300 + j};\n") }
+    b.push("add.u64 %d16, %d16, 2048;\n")
     b.push("add.u64 %d14, %d14, 4;\n")
     b.push("sub.u32 %r17, %r17, 1;\nsetp.ne.u32 %p2, %r17, 0;\n@%p2 bra keyloop;\n")
-    for j in 0..64u64 { b.push("mul.rn.f32 %f$(300+$j), %f$(300+$j), %f1;\nst.global.f32 [%d12+${j * 4}], %f$(300+$j);\n") }
+    for j in 0..64u64 { b.push("mul.rn.f32 %f${300 + j}, %f${300 + j}, %f1;\nst.global.f32 [%d12+${j * 4}], %f${300 + j};\n") }
     kern("attn_out", 7, b)
 }
 
@@ -284,7 +284,7 @@ fn gate_program() -> str {
 
 /// Every program of the attention block, as one PTX text.
 pub fn program() -> str {
-    "${blood_serve.ptx.HEAD}${dot_program()}${post_program()}${pool_program()}${scores_program()}${out_program()}${gate_program()}"
+    "${dot_program()}${post_program()}${pool_program()}${scores_program()}${out_program()}${gate_program()}"
 }
 
 /// The rope table: 64 floats a position, pair `j` at `[pos * 64 + j * 2]` and `+ 1`, the cos and
@@ -374,17 +374,27 @@ pub fn run(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens: u64,
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
-    go("attn_dot", tokens * QROWS, [xbuf, w.q, qfull, tokens * QROWS, tokens, EMBED, EMBED * 4, QROWS * 4, 0])?
-    go("attn_dot", tokens * KROWS, [xbuf, w.k, ktmp, tokens * KROWS, tokens, EMBED, EMBED * 4, KROWS * 4, 0])?
-    go("attn_dot", tokens * KROWS, [xbuf, w.v, c.v, tokens * KROWS, tokens, EMBED, EMBED * 4, KROWS * 4, len])?
-    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED * 4, IDX_HEADS * IDX_HEAD * 4, 0])?
-    go("attn_dot", tokens * IDX_HEAD, [xbuf, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, c.raw, tokens * IDX_HEAD, tokens, EMBED, EMBED * 4, IDX_HEAD * 4, len])?
+    go("attn_dot", tokens * QROWS, [xbuf, w.q, qfull, tokens * QROWS, tokens, EMBED, QROWS, 0])?
+
+    go("attn_dot", tokens * KROWS, [xbuf, w.k, ktmp, tokens * KROWS, tokens, EMBED, KROWS, 0])?
+
+    go("attn_dot", tokens * KROWS, [xbuf, w.v, c.v, tokens * KROWS, tokens, EMBED, KROWS, len])?
+
+    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, IDX_HEADS * IDX_HEAD, 0])?
+
+    go("attn_dot", tokens * IDX_HEAD, [xbuf, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, c.raw, tokens * IDX_HEAD, tokens, EMBED, IDX_HEAD, len])?
     go("attn_post", tokens * 22, [qfull, ktmp, iqraw, qn, iqbuf, c.k, w.q_norm, w.k_norm, w.iq_norm, rope, len, tokens * 22])?
+
     go("attn_pool", tokens, [c.raw, c.pooled, w.ik_norm, rope, len, tokens])?
-    go("attn_scores", tokens * HEADS, [qn, c.k, probs, pmax, len, tokens, c.slots])?
-    go("attn_out", tokens * HEADS * 4, [probs, pmax, c.v, att, len, tokens, c.slots])?
+
+    go("attn_scores", tokens * HEADS, [qn, c.k, probs, pmax, len, tokens * HEADS, c.slots])?
+
+    go("attn_out", tokens * HEADS * 4, [probs, pmax, c.v, att, len, tokens * HEADS * 4, c.slots])?
+
     go("attn_gate", tokens * HEADS * HEAD, [att, qfull, tokens * HEADS * HEAD])?
-    go("attn_dot", tokens * EMBED, [att, w.o, obuf, tokens * EMBED, tokens, HEADS * HEAD, HEADS * HEAD * 4, EMBED * 4, 0])?
+
+    go("attn_dot", tokens * EMBED, [att, w.o, obuf, tokens * EMBED, tokens, HEADS * HEAD, EMBED, 0])?
+
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
 }

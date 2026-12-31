@@ -102,7 +102,7 @@ fn out_program() -> str {
 
 /// Every program of the mixer, as one PTX text.
 pub fn program() -> str {
-    "${blood_serve.ptx.HEAD}${norm_program()}${silu_program()}${out_program()}"
+    "${norm_program()}${silu_program()}${out_program()}"
 }
 
 fn reserve(bytes: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { Error } {
