@@ -1,0 +1,157 @@
+/// PTX programs for one Qwen4Exp hyper-connection mixer: 4 streams of 2048, low rank 256, plus
+/// the 4 injection logits. The maths follows `q4moe.mix`: every stream is RMS-normalised on its
+/// own and scaled by its norm gain (stored as `1 + weight`), `down(U) / streams` splits into the
+/// rank part and the injection logits, the rank part goes through SiLU and `up`, and the output
+/// is the mean over streams of `U * sigmoid(gate)`. BF16 weights, FP32 sums.
+///
+/// The matrix products reuse `attn_dot` from `blood_serve.ptx_attn`: the test loads both
+/// programs into one module.
+namespace blood_serve.ptx_hyper
+
+/// The mixer's weights on the GPU.
+@derive(Copy)
+pub struct Weights {
+    pub norm: u64,
+    pub down: u64,
+    pub inject: u64,
+    pub up: u64,
+}
+
+pub struct Error { pub why: str }
+
+fn bad(move why: str) -> Error { Error { why } }
+
+fn kern(name: str, count: u64, body: str) -> str {
+    let params: Vec<str> = []
+    let loads = ""
+    for i in 0..count {
+        params.push(".param .u64 a$i")
+        loads.push("ld.param.u64 %d$i, [a$i];\n")
+    }
+    let out = ".visible .entry $name(${std.text.join(params, ", ")}) {\n"
+    out.push(".reg .b64 %d<48>;\n.reg .b32 %r<120>;\n.reg .f32 %f<100>;\n.reg .b16 %h<40>;\n.reg .pred %p<20>;\n")
+    out.push("$loads${body}ret;\n}\n")
+    out
+}
+
+fn place(total: str) -> str {
+    "mov.u32 %r0, %ctaid.x;\nmov.u32 %r1, %ntid.x;\nmov.u32 %r2, %tid.x;\nmad.lo.u32 %r0, %r1, %r0, %r2;\ncvt.u32.u64 %r3, $total;\nsetp.ge.u32 %p0, %r0, %r3;\n@%p0 ret;\n"
+}
+
+/// One stream of one token: RMS norm over 2048 with the gain `1 + weight`, written to `u`.
+fn norm_program() -> str {
+    // %d0 x, %d1 u, %d2 norm, %d3 total
+    let b = place("%d3")
+    b.push("div.u32 %r4, %r0, 4;\nrem.u32 %r5, %r0, 4;\n")
+    b.push("mul.wide.u32 %d12, %r4, 32768;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d13, %r5, 8192;\nadd.u64 %d12, %d12, %d13;\n")
+    b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r14, 2048;\n")
+    b.push("sqloop:\nld.global.f32 %f1, [%d12];\nfma.rn.f32 %f0, %f1, %f1, %f0;\nadd.u64 %d12, %d12, 4;\n")
+    b.push("sub.u32 %r14, %r14, 1;\nsetp.ne.u32 %p1, %r14, 0;\n@%p1 bra sqloop;\n")
+    b.push("div.rn.f32 %f1, %f0, 0f44000000;\nadd.rn.f32 %f1, %f1, 0f358637BD;\nrsqrt.approx.f32 %f2, %f1;\n")
+    b.push("mul.wide.u32 %d12, %r4, 32768;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d13, %r5, 8192;\nadd.u64 %d12, %d12, %d13;\n")
+    b.push("mul.wide.u32 %d13, %r5, 8192;\nadd.u64 %d14, %d1, %d13;\nmul.wide.u32 %d15, %r4, 32768;\nadd.u64 %d14, %d14, %d15;\n")
+    b.push("mul.wide.u32 %d15, %r5, 4096;\nadd.u64 %d16, %d2, %d15;\n")
+    b.push("mov.u32 %r17, 0;\n")
+    b.push("wloop:\n")
+    b.push("ld.global.f32 %f1, [%d12];\n")
+    b.push("ld.global.u16 %h0, [%d16];\ncvt.u32.u16 %r18, %h0;\nshl.b32 %r18, %r18, 16;\nmov.b32 %f3, %r18;\n")
+    b.push("add.rn.f32 %f3, %f3, 0f3F800000;\nmul.rn.f32 %f1, %f1, %f2;\nmul.rn.f32 %f1, %f1, %f3;\nst.global.f32 [%d14], %f1;\n")
+    b.push("add.u64 %d12, %d12, 4;\nadd.u64 %d14, %d14, 4;\nadd.u64 %d16, %d16, 2;\n")
+    b.push("add.u32 %r17, %r17, 1;\nsetp.ne.u32 %p1, %r17, 2048;\n@%p1 bra wloop;\n")
+    kern("hyper_norm", 4, b)
+}
+
+/// `lo[i] = silu(lo[i] / streams)` over the rank part; the injection rows stay untouched.
+fn silu_program() -> str {
+    // %d0 lo, %d1 total
+    let b = place("%d1")
+    b.push("div.u32 %r4, %r0, 256;\nrem.u32 %r5, %r0, 256;\n")
+    b.push("mul.wide.u32 %d12, %r4, 1040;\nadd.u64 %d12, %d0, %d12;\nmul.wide.u32 %d13, %r5, 4;\nadd.u64 %d12, %d12, %d13;\n")
+    b.push("ld.global.f32 %f0, [%d12];\nmul.rn.f32 %f0, %f0, 0f3E800000;\n")
+    b.push("mul.rn.f32 %f1, %f0, 0fBF38AA3B;\nex2.approx.f32 %f1, %f1;\nadd.rn.f32 %f1, %f1, 0f3F800000;\ndiv.rn.f32 %f2, 0f3F800000, %f1;\n")
+    b.push("mul.rn.f32 %f0, %f0, %f2;\nst.global.f32 [%d12], %f0;\n")
+    kern("hyper_silu", 2, b)
+}
+
+/// The mean over streams of `u * sigmoid(gate)`, times `1 / streams`, and the injection logits.
+fn out_program() -> str {
+    // %d0 u, %d1 gate, %d2 lo, %d3 out, %d4 logits, %d5 total
+    let b = place("%d5")
+    b.push("div.u32 %r4, %r0, 2048;\nrem.u32 %r5, %r0, 2048;\n")
+    b.push("mul.wide.u32 %d12, %r4, 32768;\nadd.u64 %d12, %d0, %d12;\nadd.u64 %d13, %d1, %d12;\n")
+    b.push("mul.wide.u32 %d14, %r5, 4;\nadd.u64 %d12, %d12, %d14;\nadd.u64 %d13, %d13, %d14;\n")
+    b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r14, 0;\n")
+    b.push("sloop:\n")
+    b.push("ld.global.f32 %f1, [%d12];\n")
+    b.push("mul.wide.u32 %d15, %r14, 8192;\nadd.u64 %d16, %d13, %d15;\n")
+    b.push("ld.global.f32 %f2, [%d16];\n")
+    b.push("mul.rn.f32 %f2, %f2, 0fBF38AA3B;\nex2.approx.f32 %f2, %f2;\nadd.rn.f32 %f2, %f2, 0f3F800000;\ndiv.rn.f32 %f3, 0f3F800000, %f2;\n")
+    b.push("mul.rn.f32 %f1, %f1, %f3;\nadd.rn.f32 %f0, %f0, %f1;\n")
+    b.push("add.u32 %r14, %r14, 1;\nsetp.ne.u32 %p1, %r14, 4;\n@%p1 bra sloop;\n")
+    b.push("mul.rn.f32 %f0, %f0, 0f3E800000;\n")
+    b.push("mul.wide.u32 %d13, %r4, 8192;\nadd.u64 %d13, %d3, %d13;\nmul.wide.u32 %d14, %r5, 4;\nadd.u64 %d13, %d13, %d14;\n")
+    b.push("st.global.f32 [%d13], %f0;\n")
+    b.push("setp.ge.u32 %p2, %r5, 4;\n@%p2 ret;\n")
+    b.push("mul.wide.u32 %d13, %r4, 1040;\nadd.u64 %d13, %d2, %d13;\n")
+    b.push("add.u64 %d13, %d13, 1024;\nmul.wide.u32 %d14, %r5, 4;\nadd.u64 %d13, %d13, %d14;\n")
+    b.push("ld.global.f32 %f0, [%d13];\nmul.rn.f32 %f0, %f0, 0f3E800000;\n")
+    b.push("mul.wide.u32 %d13, %r4, 16;\nadd.u64 %d13, %d4, %d13;\n")
+    b.push("mul.wide.u32 %d14, %r5, 4;\nadd.u64 %d13, %d13, %d14;\nst.global.f32 [%d13], %f0;\n")
+    kern("hyper_out", 6, b)
+}
+
+/// Every program of the mixer, as one PTX text.
+pub fn program() -> str {
+    "${blood_serve.ptx.HEAD}${norm_program()}${silu_program()}${out_program()}"
+}
+
+fn reserve(bytes: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { Error } {
+    blood_serve.gpu.Accelerator.reserve(bytes) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+}
+
+fn go(name: str, total: u64, args: [u64]) needs { blood_serve.gpu.Accelerator } fails { Error } {
+    let threads: u64 = 256
+    let groups = (total + threads - 1) / threads
+    blood_serve.gpu.Accelerator.start(name, (groups, 1), (threads, 1), args) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+}
+
+fn put(files: blood_serve.st.Files, name: str) -> u64 needs { blood_serve.gpu.Accelerator } fails { Error } {
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail bad("$why") }
+    let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail bad("$why") }
+    let at = reserve(l.len)?
+    blood_serve.gpu.Accelerator.write(at, data[l.at..l.at + l.len]) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+    at
+}
+
+/// Uploads one block's hyper-connection weights as their BF16 bytes.
+pub fn setup(files: blood_serve.st.Files, layer: u64) -> Weights needs { blood_serve.gpu.Accelerator } fails { Error } {
+    let base = "model.language_model.layers.$layer.attn_hyper_connection"
+    Weights {
+        norm: put(files, "$base.hc_norm.weight")?,
+        down: put(files, "$base.input_mix_weight_down.weight")?,
+        inject: put(files, "$base.block_inject_weight.weight")?,
+        up: put(files, "$base.input_mix_weight_up.weight")?,
+    }
+}
+
+/// The mixer over `tokens` rows of `x` (each `streams * 2048` wide): `out` gets the mixed rows
+/// and `logits` the injection logits, one per stream per token.
+pub fn run(w: Weights, x: [f32], tokens: u64, mut out: [f32], mut logits: [f32]) needs { blood_serve.gpu.Accelerator } fails { Error } {
+    if tokens == 0 { return }
+    let u = reserve(tokens * 32768)?
+    let lo = reserve(tokens * 1040)?
+    let gate = reserve(tokens * 32768)?
+    let xbuf = reserve(tokens * 32768)?
+    let obuf = reserve(tokens * 8192)?
+    let lbuf = reserve(tokens * 16)?
+    blood_serve.gpu.Accelerator.write_floats(xbuf, x) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+    go("hyper_norm", tokens * 4, [xbuf, u, w.norm, tokens * 4])?
+    go("attn_dot", tokens * 256, [u, w.down, lo, tokens * 256, tokens, 8192, 32768, 1040, 0])?
+    go("attn_dot", tokens * 4, [u, w.inject, lo + 1024, tokens * 4, tokens, 8192, 32768, 1040, 0])?
+    go("hyper_silu", tokens * 256, [lo, tokens * 256])?
+    go("attn_dot", tokens * 8192, [lo, w.up, gate, tokens * 8192, tokens, 256, 1040, 32768, 0])?
+    go("hyper_out", tokens * 2048, [u, gate, lo, obuf, lbuf, tokens * 2048])?
+    blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+    blood_serve.gpu.Accelerator.read_floats(mut logits, lbuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+    for a in [u, lo, gate, xbuf, obuf, lbuf] { blood_serve.gpu.Accelerator.release(a) }
+}
