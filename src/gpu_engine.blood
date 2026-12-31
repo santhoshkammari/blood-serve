@@ -94,8 +94,11 @@ priv fn layer_bytes(phys: u64, nmax: u64) -> u64 {
     } else {
         // The attention weights: q, k, v, o, the two norms, the fused indexer, its two norms, rope.
         b += 8192 * 2048 * 2 + 512 * 2048 * 2 * 2 + 4096 * 2048 * 2 + 256 * 2 * 2 + 640 * 2048 * 2 + 128 * 2 * 2 + nmax * 64 * 4
-        // The attention scratch: qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax.
-        b += nmax * (8192 * 4 + 512 * 4 + 640 * 4 + 16 * 256 * 4 + 4 * 128 * 4 + 16 * 256 * 4 + 16 * nmax * 4 + 16 * 4)
+        // The attention scratch: qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, then the
+        // selection's iscore, selbuf, kept and counts.
+        let mk = blood_serve.ptx_attn.MAXKEEP
+        b += nmax * (8192 * 4 + 512 * 4 + 640 * 4 + 16 * 256 * 4 + 4 * 128 * 4 + 16 * 256 * 4 + 16 * mk * 4 + 16 * 4)
+        b += nmax * (((nmax + 3) / 4) * 4 + (blood_serve.ptx_attn.SELPOOLS + 128) * 4 + mk * 4 + 4)
     }
     if phys == 1 {
         // Layer 1's PLE: the two projections, the three norms, the conv, the scratch, the ring.
