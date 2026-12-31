@@ -1,0 +1,7 @@
+Package {
+    name: "blood-serve"
+    entry: "blood_serve.main"
+    toolchain: "0.0.28"
+    caps: [.Fs, .Process, .Stdio, .Env]
+    ffi: Ffi { symbols: ["dlopen", "dlsym", "memcpy", "@indirect"] }
+}

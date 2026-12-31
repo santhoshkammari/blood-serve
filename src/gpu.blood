@@ -1,0 +1,33 @@
+/// The GPU through an `Accelerator`, which `blood_serve.cuda` implements with NVIDIA's driver.
+/// Pure Blood: the driver library and Linux are the only things outside Blood that the program uses.
+namespace blood_serve.gpu
+
+/// Something the GPU's driver refused.
+@derive(Show)
+pub struct GpuError { pub why: str }
+
+/// A GPU with the PTX programs of `blood_serve.ptx`. Addresses are those of its own memory.
+pub shareable service Accelerator {
+    fn reserve(bytes: u64) -> u64 fails { blood_serve.gpu.GpuError }
+    fn release(at: u64) -> ()
+    fn write(at: u64, d: [u8]) -> () fails { blood_serve.gpu.GpuError }
+    fn write_floats(at: u64, d: [f32]) -> () fails { blood_serve.gpu.GpuError }
+    fn write_numbers(at: u64, d: [u32]) -> () fails { blood_serve.gpu.GpuError }
+    /// Waits until everything started before is done.
+    fn read_floats(mut d: [f32], at: u64) -> () fails { blood_serve.gpu.GpuError }
+    /// Starts a program after those started before. Threads in a group share what they load.
+    fn start(name: str, groups: (u64, u64), threads: (u64, u64), args: [u64]) -> () fails { blood_serve.gpu.GpuError }
+}
+
+/// For computers without a GPU.
+pub layer Absent(): Accelerator {
+    fn reserve(_bytes: u64) -> u64 fails { blood_serve.gpu.GpuError } { fail missing() }
+    fn release(_at: u64) -> () {}
+    fn write(_at: u64, _d: [u8]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
+    fn write_floats(_at: u64, _d: [f32]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
+    fn write_numbers(_at: u64, _d: [u32]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
+    fn read_floats(mut _d: [f32], _at: u64) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
+    fn start(_name: str, _groups: (u64, u64), _threads: (u64, u64), _args: [u64]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
+}
+
+fn missing() -> GpuError { GpuError { why: "there is no GPU" } }

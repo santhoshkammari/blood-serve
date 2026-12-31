@@ -1,0 +1,43 @@
+/// blood-serve: loads Qwen4-35B-A3B and generates text for one user, greedy. v0.1: correctness first.
+namespace blood_serve
+
+/// Prints `s`, ignoring a failed write.
+fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { .. } => {} } }
+
+/// One PTX program that copies floats, to prove the driver path works.
+fn hello_program() -> str {
+    let b = "mov.u32 %r20, %ctaid.x;\nmov.u32 %r23, %ntid.x;\nmov.u32 %r24, %tid.x;\nmad.lo.u32 %r20, %r23, %r20, %r24;\n"
+    b.push("setp.ge.u32 %p0, %r20, %r0;\n@%p0 ret;\n")
+    b.push("mul.wide.u32 %d40, %r20, 4;\nadd.u64 %d41, %d0, %d40;\nld.global.f32 %f0, [%d41];\n")
+    b.push("add.u64 %d42, %d1, %d40;\nst.global.f32 [%d42], %f0;\n")
+    blood_serve.ptx.kernel("copy", 3, b)
+}
+
+fn hello_gpu() -> bool needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let count: u64 = 1024
+    let input = blood_serve.gpu.Accelerator.reserve(count * 4)?
+    let out = blood_serve.gpu.Accelerator.reserve(count * 4)?
+    let data: Vec<f32> = Vec.filled(count, 0.0f32)
+    for i in 0..count { data[i] = i.to_f32() * 0.5 }
+    blood_serve.gpu.Accelerator.write_floats(input, data)?
+    let threads: u64 = 256
+    let groups = (count + threads - 1) / threads
+    blood_serve.gpu.Accelerator.start("copy", (groups, 1), (threads, 1), [input, out, count])?
+    let got: Vec<f32> = Vec.filled(count, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut got, out)?
+    blood_serve.gpu.Accelerator.release(out)
+    blood_serve.gpu.Accelerator.release(input)
+    for i in 0..count { if got[i] != data[i] { return false } }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, blood_serve.cuda.Driver, std.os.Libc } {
+        let program = "${blood_serve.ptx.HEAD}${hello_program()}"
+        let cuda = blood_serve.cuda.Cuda.open(program) catch { e => { say("gpu: ${e.why}"); return 1 } }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let ok: bool = try { hello_gpu()? } catch { blood_serve.gpu.GpuError { why } => { say("gpu: $why"); false } }
+            if ok { say("gpu: copy kernel ran, 1024 floats ok\n"); 0 } else { say("gpu: copy kernel gave wrong values\n"); 1 }
+        }
+    }
+}
