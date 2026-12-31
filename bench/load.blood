@@ -154,7 +154,7 @@ fn json_round(r: RoundFig) -> str {
 fn json_agent(users: u64, tok_s: f64, decode: f64, ttft: f64, ttft_max: f64, lo: f64, hi: f64, rounds: Vec<RoundFig>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str("  \"${users}\"")
-    out.push_str(" {\n    \"tok_s\": ")
+    out.push_str(": {\n    \"tok_s\": ")
     out.push_str(fmt_num(tok_s))
     out.push_str(",\n    \"decode_tok_s\": ")
     out.push_str(fmt_num(decode))
@@ -182,9 +182,9 @@ fn json_agent(users: u64, tok_s: f64, decode: f64, ttft: f64, ttft_max: f64, lo:
 
 fn json_result(cmd: str, users: u64, fig_bytes: std.bytes.Bytes, cold_ms: f64, failed: u64, prompt_tokens: u64, sample: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(16384)
-    out.push_str("{\n  \"cmd\": ")
+    out.push_str("{\n  \"cmd\": \"")
     json_escape(mut out, cmd)
-    out.push_str(",\n  \"cold_ttft_ms\": ")
+    out.push_str("\",\n  \"cold_ttft_ms\": ")
     out.push_str(fmt_num(cold_ms))
     out.push_str(",\n  \"failed\": ")
     out.push_str(fmt_int(failed))
