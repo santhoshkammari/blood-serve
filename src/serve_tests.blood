@@ -1,11 +1,11 @@
 /// Serve tests: the real codec and engine. The recorded answers in tests/reference are known
 /// wrong — their script fed the last prompt token twice, and `qwen4.generate` (d842b35) copies
 /// it until the v0.1 worker fixes both — so these tests pin THIS engine's corrected stepping
-/// (first token from the prefill's last-position logits) instead of the recorded ids, and print
-/// the token ids and their decoded text: the live server check compares the HTTP stream against
-/// exactly that. Run natively (`blood test -k <name>`); each engine test binds the real
-/// checkpoint (original BF16 weights) and runs prefill plus seven decode passes, so it takes
-/// minutes on CPU.
+/// (first token from the prefill's last-position logits) against captured goldens instead of
+/// the recorded ids, and print the token ids and their decoded text: the live server check
+/// compares the HTTP stream against exactly that. Run natively (`blood test -k <name>`); each
+/// engine test binds the real checkpoint (original BF16 weights) and runs prefill plus seven
+/// decode passes, so it takes minutes on CPU.
 namespace blood_serve.engine
 
 const TEST_MODEL_DIR: str = "/disk1/models/Qwen4-35B-A3B"
@@ -65,7 +65,11 @@ test "cpu engine emits the corrected first tokens for prompt 0" {
             let sess = blood_serve.engine.Engine.start(blood_serve.engine.GenRequest { prompt_ids: [760u32, 6511u32, 314u32, 9338u32, 369u32].to_vec(), max_tokens: 8, temperature: 0.0 }) ?
             let ids = drive(mut sess, 8)?
             report("raw", ids)?
-            assert ids.len() == 8
+            // Golden: captured 2026-12-31 from this engine on the original BF16 checkpoint;
+            // first token 11751 is the seqcheck anchor (corrected stepping, no re-feed).
+            let gold: [u32] = [11751u32, 13u32, 561u32, 6511u32, 314u32, 9338u32, 369u32, 524u32]
+            assert ids.len() == gold.len()
+            for i in 0..gold.len() { assert ids[i] == gold[i] }
         }
     }
 }
@@ -85,7 +89,10 @@ test "chat prompt runs through parse_chat, chat_text and the same engine" {
                 let sess = blood_serve.engine.Engine.start(blood_serve.engine.GenRequest { prompt_ids: prompt_ids, max_tokens: 8, temperature: 0.0 }) ?
                 let ids = drive(mut sess, 8)?
                 report("chat", ids)?
-                assert ids.len() == 8
+                // Golden: captured 2026-12-31; chat path emits a leading newline token (271).
+                let gold: [u32] = [271u32, 760u32, 6511u32, 314u32, 9338u32, 369u32, 11751u32, 13u32]
+                assert ids.len() == gold.len()
+                for i in 0..gold.len() { assert ids[i] == gold[i] }
             }
         }
     }
