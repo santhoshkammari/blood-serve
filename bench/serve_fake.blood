@@ -1,0 +1,29 @@
+/// The blood-serve HTTP server with the test fake engine, so bench/load.blood has a
+/// server to measure without a GPU. Build and run:
+///   blood build bench/serve_fake.blood -o /tmp/blood-serve-fake
+///   /tmp/blood-serve-fake [port]        (default 18321; the load tests use 18300-18399)
+/// The fake engine emits "Hello" (5 tokens) per request and the fake codec counts
+/// printable ASCII bytes as tokens, so usage numbers are small but real.
+namespace blood_serve.fakeserve
+
+pub fn main() -> u8 needs { std.sys.Poll, std.sys.Net, std.sys.Env, std.os.Libc } {
+    let args = std.os.args()
+    let port: u16 = 18321
+    if args.len() > 0 {
+        let p = std.num.parse_u64(args[0]) catch { _ => 18321 }
+        if p >= 1 && p <= 65535 { port = p.to_u16() }
+    }
+    provide { std.sys.Net.Live, std.sys.Poll.Live, blood_serve.engine.FakeEngine, blood_serve.engine.FakeCodec } {
+        let stopped: Option<std.sys.IoError> = try {
+            blood_serve.http.serve(port)?
+            .None
+        } catch { err => .Some(err) }
+        match stopped {
+            .Some(_) => {
+                try { std.os.print("serve_fake: server stopped\n")? } catch { std.os.Errno { .. } => {} }
+                1
+            },
+            .None => 0,
+        }
+    }
+}
