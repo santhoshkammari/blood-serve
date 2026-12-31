@@ -1,29 +1,10 @@
 /// Binds the Qwen4-35B-A3B safetensors tensors (transformers names) to the hemogoblin Qwen4 parts.
-/// Every matrix is a `mats.AnyMat` view over the mapped shards; the bind itself borrows the
-/// mappings for as long as the model lives, exactly as hemogoblin's `eng-q4` bind borrows its files.
+/// The tensor-view helpers (`bf16_mat`, `floats`, `neg_exp`, `tensor`) live in `blood_serve.q4`
+/// next to the bind, because Blood 0.0.28 only propagates a `from { files }` borrow within one
+/// namespace. This file keeps only `start`, the embedding residual, which returns an owned Vec.
 /// Dimension facts come from the checkpoint's config.json (hidden 2048, 4 streams, rank 256,
 /// 256 experts top-8 of width 512, GDN 16 key / 32 value heads of 128, 16 attention heads of 256).
 namespace blood_serve.bind
-
-/// A plain `[outputs, inputs]` BF16 tensor as a Dense view.
-pub fn bf16_mat(files: blood_serve.st.Files, name: str, inputs: u64, outputs: u64) -> blood_serve.mats.BF16 fails { blood_serve.st.Err } {
-    let l = blood_serve.st.loc(files, name)?
-    if l.shape.len() != 2 || l.shape[0] != outputs || l.shape[1] != inputs { fail blood_serve.st.Err { why: "$name has an unexpected shape" } }
-    let data = blood_serve.st.bytes(files, l.shard)?[l.at..l.at + l.len]
-    blood_serve.mats.BF16 { data, inputs, outputs }
-}
-
-/// A dense view wrapped for the generic parts.
-pub fn dense(files: blood_serve.st.Files, name: str, inputs: u64, outputs: u64) -> blood_serve.mats.AnyMat fails { blood_serve.st.Err } {
-    blood_serve.mats.AnyMat.Dense(bf16_mat(files, name, inputs, outputs)?)
-}
-
-/// `n` BF16 values decoded to f32.
-pub fn floats(files: blood_serve.st.Files, name: str, n: u64) -> Vec<f32> fails { blood_serve.st.Err } {
-    let l = blood_serve.st.loc(files, name)?
-    let data = blood_serve.st.bytes(files, l.shard)?
-    blood_serve.st.f32s(data, l.at, n)
-}
 
 /// The residual the tokens start from: each token's embedding row copied once per stream, so
 /// `x` is `tokens.len() * streams * embed` floats. This is `hidden[0]` of the reference.

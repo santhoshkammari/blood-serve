@@ -42,6 +42,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         let hidden = if args.len() > 2 { args[2] } else { "/disk2/santhosh/blood-serve-data/reference/hidden_prompt0.bin" }
         return embedcheck(dir, hidden)
     }
+    if args.len() > 0 && args[0] == "blockcheck" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        let hidden = if args.len() > 2 { args[2] } else { "/disk2/santhosh/blood-serve-data/reference/hidden_prompt0.bin" }
+        return provide { std.tasks.PoolTasks } { blockcheck(dir, hidden) }
+    }
     provide { std.Unsafe, blood_serve.cuda.Driver, std.os.Libc } {
         let program = "${blood_serve.ptx.HEAD}${hello_program()}"
         let cuda = blood_serve.cuda.Cuda.open(program) catch { e => { say("gpu: ${e.why}"); return 1 } }
@@ -86,4 +91,40 @@ fn embedcheck(dir: str, hidden: str) -> u8 needs { std.sys.Fs, std.os.Libc } {
     say("x[0..4]: ${x[0]} ${x[1]} ${x[2]} ${x[3]}\n")
     say("ref[0..4]: ${blood_serve.st.bf16(bin, 0)} ${blood_serve.st.bf16(bin, 2)} ${blood_serve.st.bf16(bin, 4)} ${blood_serve.st.bf16(bin, 6)}\n")
     if maxd < 0.001 { 0 } else { 1 }
+}
+
+/// Temporary: run GDN block 0 on prompt 0's ids and compare the resulting wide residual against
+/// the reference hidden[1] (the state after layer 0). hidden_prompt0.bin part 0 is [5,8192] BF16
+/// (81920 bytes), so part 1 starts at byte 81920 and holds 5*8192 BF16 values.
+fn blockcheck(dir: str, hidden: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let ids: [u32] = [760, 6511, 314, 9338, 369]
+    let x0 = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4) catch { blood_serve.st.Err { why } => { say("start: $why\n"); return 1 } }
+    let m = blood_serve.q4.bind_model(files, 1) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
+    let st = blood_serve.q4.State.new(m) catch { _ => { say("state: bad config\n"); return 1 } }
+    let x = x0
+    let ok: bool = try { blood_serve.q4.block(m, mut st, 0, ids, mut x, 1)?; true }
+        catch { _ => { say("block: recurrent error\n"); false } }
+    if !ok { return 1 }
+    let bin = std.sys.Fs.read(hidden) catch { std.sys.IoError { .. } => { say("cannot read $hidden\n"); return 1 } }
+    let part1 = 5 * 8192 * 2
+    let maxd: f32 = 0.0
+    let maxi: u64 = 0
+    let sumsq: f32 = 0.0
+    let refsq: f32 = 0.0
+    for i in 0..x.len() {
+        let r = blood_serve.st.bf16(bin, part1 + i * 2)
+        let d = x[i] - r
+        let ad = if d < 0.0 { -d } else { d }
+        if ad > maxd { maxd = ad; maxi = i }
+        sumsq += d * d
+        refsq += r * r
+    }
+    let rms = (sumsq / x.len().to_f32()).sqrt()
+    let rrms = (refsq / x.len().to_f32()).sqrt()
+    say("block0 vs hidden[1]: n=${x.len()} maxdiff=$maxd at $maxi relrms=${rms / rrms}\n")
+    say("x[0..3]: ${x[0]} ${x[1]} ${x[2]}\n")
+    say("ref[0..3]: ${blood_serve.st.bf16(bin, part1)} ${blood_serve.st.bf16(bin, part1 + 2)} ${blood_serve.st.bf16(bin, part1 + 4)}\n")
+    if rms / rrms < 0.02 { 0 } else { 1 }
 }

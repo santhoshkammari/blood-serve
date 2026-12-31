@@ -1,0 +1,212 @@
+/// Qwen4-35B-A3B as the hemogoblin parts see it: a `Model` of bound blocks, a `State` of caches,
+/// and the per-block orchestration (hyper-connection mix -> GDN/attention branch -> inject ->
+/// hyper-connection mix -> MoE -> inject). v0.1 binds one block at a time and checks each against
+/// the reference hidden states. Dimensions: embed 2048, 4 streams (wide 8192), rank 256, 256
+/// experts top-8 of width 512, GDN 16 key / 32 value heads of 128, 40 layers (full attention at
+/// 3,7,...,39).
+namespace blood_serve.q4
+
+/// A plain `[outputs, inputs]` BF16 tensor as a Dense view borrowed from `files`. Takes a
+/// resolved `Loc`, never a name string: Blood 0.0.28 refuses a `from { files }` call whose
+/// arguments include a temporary or local string (hemogoblin eng-q4 README, "Blood limitations").
+/// The caller resolves the name with `st.loc` first, which returns an owned `Loc`.
+priv fn bf16_mat(files: blood_serve.st.Files, l: blood_serve.st.Loc, inputs: u64, outputs: u64) -> blood_serve.mats.BF16 from { files } fails { blood_serve.st.Err } {
+    if l.shape.len() != 2 || l.shape[0] != outputs || l.shape[1] != inputs { fail blood_serve.st.Err { why: "unexpected shape" } }
+    let data = blood_serve.st.bytes(files, l.shard)?[l.at..l.at + l.len]
+    blood_serve.mats.BF16 { data, inputs, outputs }
+}
+
+/// Like `bf16_mat` but without the 2-D shape check, for tensors stored with an extra leading
+/// axis that flattens directly to `[outputs, inputs]` row-major (the expert `down_proj` is
+/// `[experts, d, ff]` which is `[experts*d, ff]`).
+priv fn bf16_flat(files: blood_serve.st.Files, l: blood_serve.st.Loc, inputs: u64, outputs: u64) -> blood_serve.mats.BF16 from { files } fails { blood_serve.st.Err } {
+    blood_serve.mats.BF16 { data: blood_serve.st.bytes(files, l.shard)?[l.at..l.at + l.len], inputs, outputs }
+}
+
+/// `n` BF16 values decoded to f32 (owned). Resolves the name itself, so a temporary string is
+/// fine: this returns an owned Vec, not a view.
+priv fn floats(files: blood_serve.st.Files, name: str, n: u64) -> Vec<f32> fails { blood_serve.st.Err } {
+    let l = blood_serve.st.loc(files, name)?
+    let data = blood_serve.st.bytes(files, l.shard)?
+    blood_serve.st.f32s(data, l.at, n)
+}
+
+/// `n` BF16 values decoded to f32 and mapped through `-exp(x)`; the GDN kernel's decay `a` is
+/// stored as `A_log` and the part wants `-exp(A_log)` (owned).
+priv fn neg_exp(files: blood_serve.st.Files, name: str, n: u64) -> Vec<f32> fails { blood_serve.st.Err } {
+    let v = floats(files, name, n)?
+    let out = Vec.filled(n, 0.0f32)
+    for i in 0..n { out[i] = -v[i].exp() }
+    out
+}
+
+/// A fused `[experts, 2*ff, inputs]` expert tensor as a strided view (takes a resolved `Loc`).
+priv fn fused_mat(files: blood_serve.st.Files, l: blood_serve.st.Loc, inputs: u64, ff: u64, block: u64, outputs: u64) -> blood_serve.mats.ExpertFused from { files } fails { blood_serve.st.Err } {
+    blood_serve.mats.ExpertFused { data: blood_serve.st.bytes(files, l.shard)?[l.at..l.at + l.len], inputs, ff, block, outputs }
+}
+
+/// `n` BF16 values decoded to f32 and shifted by `1.0`, the gain form `Qwen4MoeTextRMSNorm` uses
+/// (`hidden * (1 + weight)`, weight init 0). Owned, so a name string is fine. Used for every
+/// hyper-connection norm; the GDN norm is `RMSNormGated` (raw weight) and uses `floats` instead.
+priv fn floats_gain(files: blood_serve.st.Files, name: str, n: u64) -> Vec<f32> fails { blood_serve.st.Err } {
+    let l = blood_serve.st.loc(files, name)?
+    let data = blood_serve.st.bytes(files, l.shard)?
+    let v = blood_serve.st.f32s(data, l.at, n)
+    let out = Vec.filled(n, 0.0f32)
+    for i in 0..n { out[i] = 1.0 + v[i] }
+    out
+}
+
+/// One hyper-connection mixer: a per-residual norm and a down/up pair around a low-rank gate.
+pub struct Mix {
+    pub norm: Vec<f32>,
+    pub down: blood_serve.mats.AnyMat,
+    pub up: blood_serve.mats.AnyMat,
+}
+
+pub fn Mix.view(m: Mix) -> q4moe.Mixer<blood_serve.mats.AnyMat> {
+    q4moe.Mixer { norm: m.norm, down: m.down, up: m.up }
+}
+
+/// One GDN block's recurrent weights. The kernel coefficients are owned `Vec<f32>`; the
+/// `recurrent.Kernel` (whose fields are `[f32]` slices) is built at eval time from them, exactly
+/// as hemogoblin does, so the slices borrow the model's own storage and not a temporary.
+pub struct Recurrent {
+    pub inputs: recurrent.Projections<blood_serve.mats.AnyMat>,
+    pub conv: Vec<f32>,
+    pub a: Vec<f32>,
+    pub dt: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub out: blood_serve.mats.AnyMat,
+}
+
+/// One decoder block. `recurrent` picks the GDN branch; `at` indexes the branch weights.
+pub struct Block {
+    pub attn: Mix,
+    pub ffn: Mix,
+    pub recurrent: bool,
+    pub at: u64,
+    pub router: blood_serve.mats.AnyMat,
+    pub gate: blood_serve.mats.AnyMat,
+    pub up: blood_serve.mats.AnyMat,
+    pub down: blood_serve.mats.AnyMat,
+    pub shared_router: Vec<f32>,
+    pub shared_gate: blood_serve.mats.AnyMat,
+    pub shared_up: blood_serve.mats.AnyMat,
+    pub shared_down: blood_serve.mats.AnyMat,
+}
+
+/// The bound model: embedding name, stream/layer counts and every block. Borrows the mappings.
+pub struct Model {
+    pub embed: u64,
+    pub streams: u64,
+    pub vocab: u64,
+    pub used: u64,
+    pub eps: f32,
+    pub delta: recurrent.Config,
+    pub embd: str,
+    pub blocks: Vec<Block>,
+    pub recs: Vec<Recurrent>,
+}
+
+/// What one sequence keeps between tokens: the GDN cache and the MoE scratch.
+pub struct State {
+    pub recurrent: recurrent.Cache,
+    pub scratch: q4moe.Scratch,
+}
+
+pub fn State.new(m: Model) -> State fails { recurrent.Error } {
+    State { recurrent: recurrent.Cache.new(m.delta, 1, 1, .Exact)?, scratch: q4moe.Scratch.new() }
+}
+
+/// The bound model for `layers` GDN blocks starting at layer 0 (the block-0 check binds one).
+/// Constructed inline, like hemogoblin's `bind`: every tensor name is resolved to an owned `Loc`
+/// with `st.loc` before a `from { files }` view helper (`bf16_mat`/`fused_mat`) sees it, so no
+/// temporary or local string reaches a view-returning call (hemogoblin eng-q4 README, the
+/// `BorrowedReturn`/`LenderKilled` limitations). `floats`/`neg_exp` return owned Vecs, so they may
+/// take names directly.
+pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { files } fails { blood_serve.st.Err } {
+    let blocks: Vec<Block> = []
+    let recs: Vec<Recurrent> = []
+    for i in 0..layers {
+        let base = "model.language_model.layers.$i"
+        let lp = "$base.attn_hyper_connection"
+        let mp = "$base.mlp_hyper_connection"
+        let la = "$base.linear_attn"
+        let mlp = "$base.mlp"
+        blocks.push(Block {
+            attn: Mix {
+                norm: floats_gain(files, "$lp.hc_norm.weight", 8192)?,
+                down: blood_serve.mats.AnyMat.Concat(blood_serve.mats.Concat2 {
+                    a: bf16_mat(files, blood_serve.st.loc(files, "$lp.input_mix_weight_down.weight")?, 8192, 256)?,
+                    b: bf16_mat(files, blood_serve.st.loc(files, "$lp.block_inject_weight.weight")?, 8192, 4)?,
+                }),
+                up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$lp.input_mix_weight_up.weight")?, 256, 8192)?),
+            },
+            ffn: Mix {
+                norm: floats_gain(files, "$mp.hc_norm.weight", 8192)?,
+                down: blood_serve.mats.AnyMat.Concat(blood_serve.mats.Concat2 {
+                    a: bf16_mat(files, blood_serve.st.loc(files, "$mp.input_mix_weight_down.weight")?, 8192, 256)?,
+                    b: bf16_mat(files, blood_serve.st.loc(files, "$mp.block_inject_weight.weight")?, 8192, 4)?,
+                }),
+                up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mp.input_mix_weight_up.weight")?, 256, 8192)?),
+            },
+            recurrent: true,
+            at: i,
+            router: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.gate.weight")?, 2048, 256)?),
+            gate: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 0, 131072)?),
+            up: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 512, 131072)?),
+            down: blood_serve.mats.AnyMat.Dense(bf16_flat(files, blood_serve.st.loc(files, "$mlp.experts.down_proj")?, 512, 524288)?),
+            shared_router: floats(files, "$mlp.shared_expert_gate.weight", 2048)?,
+            shared_gate: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.gate_proj.weight")?, 2048, 512)?),
+            shared_up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.up_proj.weight")?, 2048, 512)?),
+            shared_down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.down_proj.weight")?, 512, 2048)?),
+        })
+        recs.push(Recurrent {
+            inputs: recurrent.Projections.Separate {
+                qkv: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_qkv.weight")?, 2048, 8192)?),
+                z: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_z.weight")?, 2048, 4096)?),
+                beta: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_b.weight")?, 2048, 32)?),
+                alpha: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_a.weight")?, 2048, 32)?),
+            },
+            conv: floats(files, "$la.conv1d.weight", 32768)?,
+            a: neg_exp(files, "$la.A_log", 32)?,
+            dt: floats(files, "$la.dt_bias", 32)?,
+            norm: floats(files, "$la.norm.weight", 128)?,
+            out: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.out_proj.weight")?, 4096, 2048)?),
+        })
+    }
+    Model {
+        embed: 2048, streams: 4, vocab: 248320, used: 8, eps: 1.0e-6,
+        delta: recurrent.Config { family: .Qwen4Exp, embed: 2048, head_size: 128, key_heads: 16, value_heads: 32, norm_eps: 1.0e-6 },
+        embd: "model.language_model.embed_tokens.weight",
+        blocks, recs,
+    }
+}
+
+/// Runs GDN block `phys` on the wide residual `x` of `tokens`, in place style: returns the new `x`.
+pub fn block(m: Model, mut st: State, phys: u64, tokens: [u32], mut x: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { recurrent.Error } {
+    let n = tokens.len()
+    let b = m.blocks[phys]
+    let d = m.embed
+    let mixed = Vec.filled(n * d, 0.0f32)
+    let inject = Vec.filled(n * m.streams, 0.0f32)
+    q4moe.mix_all(b.attn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
+    let out = Vec.filled(n * d, 0.0f32)
+    let r = m.recs[b.at]
+    let w = recurrent.Weights {
+        inputs: r.inputs,
+        kernel: recurrent.Kernel { conv: r.conv, a: r.a, dt: r.dt, norm: r.norm },
+        out: r.out,
+    }
+    st.recurrent.eval(0, 0, w, mixed, mut out, workers)?
+    q4moe.inject_all(mut x, out, inject, n)
+    q4moe.mix_all(b.ffn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
+    let experts = q4moe.Moe {
+        router: b.router, gate: b.gate, up: b.up, down: b.down,
+        shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
+    }
+    q4moe.moe_all(experts, m.used, mixed, mut st.scratch, mut out, workers)
+    q4moe.inject_all(mut x, out, inject, n)
+}
