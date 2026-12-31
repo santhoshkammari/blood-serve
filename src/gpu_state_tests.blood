@@ -1,0 +1,190 @@
+/// Many sequences in one pass: the GDN block (layer 0) and the attention block (layer 3), each
+/// run once over tokens of 8 sequences of different lengths, must give every sequence the same
+/// output as running that sequence alone, within 1e-5 relative error; and a slot that is zeroed
+/// and used again must start clean, matching a fresh solo run. Needs a GPU and the checkpoint;
+/// on a machine without either, `blood test -k` this name fails on purpose.
+namespace blood_serve.gpustate
+
+/// 8 sequences of different lengths, 36 tokens in all.
+fn lens() -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity<u64>(8)
+    v.push(5u64); v.push(3u64); v.push(7u64); v.push(2u64); v.push(6u64); v.push(4u64); v.push(1u64); v.push(8u64)
+    v
+}
+
+fn offs() -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity<u64>(8)
+    v.push(0u64); v.push(5u64); v.push(8u64); v.push(15u64); v.push(17u64); v.push(23u64); v.push(27u64); v.push(28u64)
+    v
+}
+
+fn ids() -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity<u32>(36)
+    for t in 0..36 { v.push((700 + t * 37).to_u32()) }
+    v
+}
+
+const TOTAL: u64 = 36
+
+/// The per-token sequence numbers and positions of the batch above.
+fn batch_seqs(lens: [u64], offs: [u64]) -> Vec<u32> {
+    let seqs: Vec<u32> = Vec.with_capacity<u32>(TOTAL)
+    for s in 0..8 {
+        for t in offs[s]..offs[s] + lens[s] { seqs.push(s.to_u32()) }
+    }
+    seqs
+}
+
+fn batch_pos(lens: [u64]) -> Vec<u32> {
+    let pos: Vec<u32> = Vec.with_capacity<u32>(TOTAL)
+    for s in 0..8 {
+        for t in 0..lens[s] { pos.push(t.to_u32()) }
+    }
+    pos
+}
+
+/// Relative RMS error of `a` against `b`, and the largest absolute difference.
+fn relerr(a: [f32], b: [f32]) -> (f32, f32) {
+    let sq: f32 = 0.0
+    let bsq: f32 = 0.0
+    let maxd: f32 = 0.0
+    for i in 0..a.len() {
+        let d = a[i] - b[i]
+        let ad = if d < 0.0 { -d } else { d }
+        if ad > maxd { maxd = ad }
+        sq += d * d
+        bsq += b[i] * b[i]
+    }
+    let rr = (sq / a.len().to_f32()).sqrt()
+    let br = (bsq / a.len().to_f32()).sqrt()
+    if br == 0.0 { (rr, maxd) } else { (rr / br, maxd) }
+}
+
+test "gdn layer 0: one pass of 8 sequences equals solo runs, reused slot starts clean" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let lens = lens()
+        let offs = offs()
+        let all_ids = ids()
+        let x = blood_serve.bind.start(files, all_ids.view_of(), "model.language_model.embed_tokens.weight", 2048, 1)?
+        let seqs = batch_seqs(lens.view_of(), offs.view_of())
+        let zeros: Vec<u32> = Vec.filled(TOTAL, 0u32)
+        let cuda = blood_serve.cuda.Cuda.open(blood_serve.ptxgdn.program()) catch { blood_serve.gpu.GpuError { why } => { dbg("open: $why"); fail blood_serve.gpu.GpuError { why } } }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            // Solo: one Dev per sequence, its tokens in one call.
+            let solo = Vec.filled(TOTAL * 2048, 0.0f32)
+            for s in 0..8 {
+                let dev = blood_serve.ptxgdn.init(files, 0, lens[s])?
+                let o = blood_serve.ptxgdn.run(dev, x[offs[s] * 2048..(offs[s] + lens[s]) * 2048])?
+                for i in 0..lens[s] * 2048 { solo[offs[s] * 2048 + i] = o[i] }
+                blood_serve.ptxgdn.free(dev)
+            }
+            // Batch: one pool, one pass, 36 tokens of 8 sequences.
+            let pool = pool_new(1, 0, 8, 8)?
+            let pass = pass_new(TOTAL)?
+            pass_write(pass, seqs.view_of(), zeros.view_of())?
+            let dev = blood_serve.ptxgdn.init_with_state(files, 0, TOTAL, gdn_hist_at(pool, 0), gdn_mat_at(pool, 0))?
+            let got = Vec.filled(TOTAL * 2048, 0.0f32)
+            blood_serve.gpu.Accelerator.write_floats(dev.xbuf, x.view_of())?
+            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, TOTAL, seqs_at(pass), pool.seq_bytes, pool.seq_bytes)?
+            blood_serve.gpu.Accelerator.read_floats(mut got, dev.out)?
+            // Each sequence against its solo run.
+            let worst: f32 = 0.0
+            for s in 0..8 {
+                let n: u64 = lens[s] * 2048
+                let (rel, _) = relerr(got[offs[s] * 2048..offs[s] * 2048 + n], solo[offs[s] * 2048..offs[s] * 2048 + n])
+                dbg("seq $s len ${lens[s]}: relrms $rel")
+                if rel > worst { worst = rel }
+            }
+            assert worst < 1.0e-5
+            // A freed slot used again: zero slot 3 (it held the 2-token sequence), then run a
+            // fresh 5-token sequence there; it must match a solo run on fresh state.
+            zero_slot(pool, 3)?
+            let reuse_ids: Vec<u32> = Vec.with_capacity<u32>(5)
+            reuse_ids.push(11u32); reuse_ids.push(22u32); reuse_ids.push(33u32); reuse_ids.push(44u32); reuse_ids.push(55u32)
+            let rx = blood_serve.bind.start(files, reuse_ids.view_of(), "model.language_model.embed_tokens.weight", 2048, 1)?
+            let rdev = blood_serve.ptxgdn.init(files, 0, 5)?
+            let rsolo = blood_serve.ptxgdn.run(rdev, rx.view_of())?
+            blood_serve.ptxgdn.free(rdev)
+            let rpass = pass_new(5)?
+            let rseqs: Vec<u32> = Vec.with_capacity<u32>(5)
+            let rpos: Vec<u32> = Vec.with_capacity<u32>(5)
+            for i in 0..5 { rseqs.push(3u32); rpos.push(i.to_u32()) }
+            pass_write(rpass, rseqs.view_of(), rpos.view_of())?
+            blood_serve.gpu.Accelerator.write_floats(dev.xbuf, rx.view_of())?
+            let rgot = Vec.filled(5 * 2048, 0.0f32)
+            blood_serve.ptxgdn.run_seqs_at(dev, dev.xbuf, dev.out, 5, seqs_at(rpass), pool.seq_bytes, pool.seq_bytes)?
+            blood_serve.gpu.Accelerator.read_floats(mut rgot, dev.out)?
+            let (reld, maxd) = relerr(rgot.view_of(), rsolo.view_of())
+            dbg("reused slot 3 vs fresh: relrms $reld maxdiff $maxd")
+            assert reld < 1.0e-5
+            blood_serve.ptxgdn.free(dev)
+            pass_free(pass)
+            pass_free(rpass)
+            pool_free(pool)
+        }
+    }
+}
+
+test "attn layer 3: one pass of 8 sequences equals solo runs, reused slot starts clean" {
+    provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let lens = lens()
+        let offs = offs()
+        let all_ids = ids()
+        let x = blood_serve.bind.start(files, all_ids.view_of(), "model.language_model.embed_tokens.weight", 2048, 1)?
+        let seqs = batch_seqs(lens.view_of(), offs.view_of())
+        let pos = batch_pos(lens.view_of())
+        let slots: u64 = 64
+        let program = "${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}"
+        let cuda = blood_serve.cuda.Cuda.open(program)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, slots) catch { blood_serve.ptx_attn.Error { why } => { dbg("setup: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            // Solo: one cache per sequence.
+            let solo = Vec.filled(TOTAL * 2048, 0.0f32)
+            for s in 0..8 {
+                let cache = blood_serve.ptx_attn.cache_new(slots) catch { blood_serve.ptx_attn.Error { why } => { dbg("cache_new $s: $why"); fail blood_serve.ptx_attn.Error { why } } }
+                let o = Vec.filled(lens[s] * 2048, 0.0f32)
+                blood_serve.ptx_attn.run(w, mut cache, rope, 0, x[offs[s] * 2048..(offs[s] + lens[s]) * 2048], lens[s], mut o) catch { blood_serve.ptx_attn.Error { why } => { dbg("solo run $s: $why"); fail blood_serve.ptx_attn.Error { why } } }
+                for i in 0..lens[s] * 2048 { solo[offs[s] * 2048 + i] = o[i] }
+            }
+            // Batch: one pool, one pass.
+            let pool = pool_new(0, 1, slots, 8)?
+            let pass = pass_new(TOTAL)?
+            let got = Vec.filled(TOTAL * 2048, 0.0f32)
+            blood_serve.ptx_attn.run_seqs(w, rope, attn_k_at(pool, 0), attn_v_at(pool, 0), attn_raw_at(pool, 0), attn_pooled_at(pool, 0),
+                pool.seq_bytes, slots, pass.at, seqs.view_of(), pos.view_of(), x.view_of(), TOTAL, mut got) catch { blood_serve.ptx_attn.Error { why } => { dbg("run_seqs: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let worst: f32 = 0.0
+            for s in 0..8 {
+                let n: u64 = lens[s] * 2048
+                let (rel, _) = relerr(got[offs[s] * 2048..offs[s] * 2048 + n], solo[offs[s] * 2048..offs[s] * 2048 + n])
+                dbg("seq $s len ${lens[s]}: relrms $rel")
+                if rel > worst { worst = rel }
+            }
+            assert worst < 1.0e-5
+            // A freed slot used again: zero slot 5, run a fresh 6-token sequence there.
+            zero_slot(pool, 5)?
+            let reuse_ids: Vec<u32> = Vec.with_capacity<u32>(6)
+            for i in 0..6 { reuse_ids.push((7 + i * 10).to_u32()) }
+            let rx = blood_serve.bind.start(files, reuse_ids.view_of(), "model.language_model.embed_tokens.weight", 2048, 1)?
+            let rcache = blood_serve.ptx_attn.cache_new(slots) catch { blood_serve.ptx_attn.Error { why } => { dbg("reuse cache_new: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let rsolo = Vec.filled(6 * 2048, 0.0f32)
+            blood_serve.ptx_attn.run(w, mut rcache, rope, 0, rx.view_of(), 6, mut rsolo) catch { blood_serve.ptx_attn.Error { why } => { dbg("reuse solo: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let rpass = pass_new(6)?
+            let rseqs: Vec<u32> = Vec.with_capacity<u32>(6)
+            let rpos: Vec<u32> = Vec.with_capacity<u32>(6)
+            for i in 0..6 { rseqs.push(5u32); rpos.push(i.to_u32()) }
+            let rgot = Vec.filled(6 * 2048, 0.0f32)
+            blood_serve.ptx_attn.run_seqs(w, rope, attn_k_at(pool, 0), attn_v_at(pool, 0), attn_raw_at(pool, 0), attn_pooled_at(pool, 0),
+                pool.seq_bytes, slots, rpass.at, rseqs.view_of(), rpos.view_of(), rx.view_of(), 6, mut rgot) catch { blood_serve.ptx_attn.Error { why } => { dbg("reuse run_seqs: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let (reld, maxd) = relerr(rgot.view_of(), rsolo.view_of())
+            dbg("reused slot 5 vs fresh: relrms $reld maxdiff $maxd")
+            assert reld < 1.0e-5
+            pass_free(pass)
+            pass_free(rpass)
+            pool_free(pool)
+        }
+    }
+}
