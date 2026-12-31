@@ -23,6 +23,14 @@ priv fn bf16_flat(files: blood_serve.st.Files, l: blood_serve.st.Loc, inputs: u6
     blood_serve.mats.BF16 { data: blood_serve.st.bytes(files, l.shard)?[l.at..l.at + l.len], inputs, outputs }
 }
 
+/// A `[outputs, inputs]` BF16 sub-view starting `first` elements into a larger row-major tensor
+/// (the indexer's fused `index_qk_proj` `[640, 2048]` holds query rows `[0, 512)` then key rows
+/// `[512, 640)`). `first` counts elements, not bytes; BF16 is 2 bytes.
+priv fn bf16_slice(files: blood_serve.st.Files, l: blood_serve.st.Loc, first: u64, inputs: u64, outputs: u64) -> blood_serve.mats.BF16 from { files } fails { blood_serve.st.Err } {
+    let base = l.at + first * 2
+    blood_serve.mats.BF16 { data: blood_serve.st.bytes(files, l.shard)?[base..base + inputs * outputs * 2], inputs, outputs }
+}
+
 /// `n` BF16 values decoded to f32 (owned). Resolves the name itself, so a temporary string is
 /// fine: this returns an owned Vec, not a view.
 priv fn floats(files: blood_serve.st.Files, name: str, n: u64) -> Vec<f32> fails { blood_serve.st.Err } {
@@ -80,6 +88,29 @@ pub struct Recurrent {
     pub out: blood_serve.mats.AnyMat,
 }
 
+/// One full-attention block's weights. `q` rows hold one head's query then its gate; `iq`/`ik`
+/// are the two halves of the indexer's fused `index_qk_proj`. The four norms carry the `(1+w)`
+/// gain `Qwen4MoeTextRMSNorm` applies, bound as owned `Vec<f32>`.
+pub struct Indexed {
+    pub q: blood_serve.mats.AnyMat,
+    pub k: blood_serve.mats.AnyMat,
+    pub v: blood_serve.mats.AnyMat,
+    pub output: blood_serve.mats.AnyMat,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub iq: blood_serve.mats.AnyMat,
+    pub ik: blood_serve.mats.AnyMat,
+    pub iq_norm: Vec<f32>,
+    pub ik_norm: Vec<f32>,
+}
+
+/// Which cache a block failed in. Both wrapped causes are `Copy` unit enums.
+@derive(Copy)
+pub enum Error {
+    Recurrent { cause: recurrent.Error },
+    Attention { cause: attention.Error },
+}
+
 /// One decoder block. `recurrent` picks the GDN branch; `at` indexes the branch weights.
 pub struct Block {
     pub attn: Mix,
@@ -104,19 +135,30 @@ pub struct Model {
     pub used: u64,
     pub eps: f32,
     pub delta: recurrent.Config,
+    pub softmax: attention.Config,
+    pub indexer: attention.Indexer,
     pub embd: str,
     pub blocks: Vec<Block>,
     pub recs: Vec<Recurrent>,
+    pub indexed: Vec<Indexed>,
+    pub head: Mix,
+    pub output: blood_serve.mats.AnyMat,
 }
 
-/// What one sequence keeps between tokens: the GDN cache and the MoE scratch.
+/// What one sequence keeps between tokens: the GDN cache, the attention KV/indexer cache, and the
+/// MoE scratch. `slots` is how many blocks run per token, so every layer gets its own cache slot.
 pub struct State {
     pub recurrent: recurrent.Cache,
+    pub attention: attention.Cache,
     pub scratch: q4moe.Scratch,
 }
 
-pub fn State.new(m: Model) -> State fails { recurrent.Error } {
-    State { recurrent: recurrent.Cache.new(m.delta, 1, 1, .Exact)?, scratch: q4moe.Scratch.new() }
+pub fn State.new(m: Model, slots: u64) -> State fails { Error } {
+    State {
+        recurrent: recurrent.Cache.new(m.delta, slots, 1, .Exact) catch { cause => fail .Recurrent { cause } },
+        attention: attention.Cache.new(m.softmax, slots, 1) catch { cause => fail .Attention { cause } },
+        scratch: q4moe.Scratch.new(),
+    }
 }
 
 /// The bound model for `layers` GDN blocks starting at layer 0 (the block-0 check binds one).
@@ -128,12 +170,45 @@ pub fn State.new(m: Model) -> State fails { recurrent.Error } {
 pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { files } fails { blood_serve.st.Err } {
     let blocks: Vec<Block> = []
     let recs: Vec<Recurrent> = []
+    let indexed: Vec<Indexed> = []
     for i in 0..layers {
         let base = "model.language_model.layers.$i"
         let lp = "$base.attn_hyper_connection"
         let mp = "$base.mlp_hyper_connection"
         let la = "$base.linear_attn"
+        let sa = "$base.self_attn"
         let mlp = "$base.mlp"
+        let full = i % 4 == 3
+        let recurs = i % 4 != 3
+        let at: u64 = if full { indexed.len() } else { recs.len() }
+        if full {
+            indexed.push(Indexed {
+                q: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.q_proj.weight")?, 2048, 8192)?),
+                k: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.k_proj.weight")?, 2048, 512)?),
+                v: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.v_proj.weight")?, 2048, 512)?),
+                output: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.o_proj.weight")?, 4096, 2048)?),
+                q_norm: floats_gain(files, "$sa.q_norm.weight", 256)?,
+                k_norm: floats_gain(files, "$sa.k_norm.weight", 256)?,
+                iq: blood_serve.mats.AnyMat.Dense(bf16_slice(files, blood_serve.st.loc(files, "$sa.indexer.index_qk_proj.weight")?, 0, 2048, 512)?),
+                ik: blood_serve.mats.AnyMat.Dense(bf16_slice(files, blood_serve.st.loc(files, "$sa.indexer.index_qk_proj.weight")?, 512, 2048, 128)?),
+                iq_norm: floats_gain(files, "$sa.indexer.q_layernorm.weight", 128)?,
+                ik_norm: floats_gain(files, "$sa.indexer.k_layernorm.weight", 128)?,
+            })
+        } else {
+            recs.push(Recurrent {
+                inputs: recurrent.Projections.Separate {
+                    qkv: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_qkv.weight")?, 2048, 8192)?),
+                    z: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_z.weight")?, 2048, 4096)?),
+                    beta: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_b.weight")?, 2048, 32)?),
+                    alpha: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_a.weight")?, 2048, 32)?),
+                },
+                conv: floats(files, "$la.conv1d.weight", 32768)?,
+                a: neg_exp(files, "$la.A_log", 32)?,
+                dt: floats(files, "$la.dt_bias", 32)?,
+                norm: floats(files, "$la.norm.weight", 128)?,
+                out: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.out_proj.weight")?, 4096, 2048)?),
+            })
+        }
         blocks.push(Block {
             attn: Mix {
                 norm: floats_gain(files, "$lp.hc_norm.weight", 8192)?,
@@ -151,8 +226,8 @@ pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { file
                 }),
                 up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mp.input_mix_weight_up.weight")?, 256, 8192)?),
             },
-            recurrent: true,
-            at: i,
+            recurrent: recurs,
+            at: at,
             router: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.gate.weight")?, 2048, 256)?),
             gate: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 0, 131072)?),
             up: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 512, 131072)?),
@@ -162,31 +237,29 @@ pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { file
             shared_up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.up_proj.weight")?, 2048, 512)?),
             shared_down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.down_proj.weight")?, 512, 2048)?),
         })
-        recs.push(Recurrent {
-            inputs: recurrent.Projections.Separate {
-                qkv: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_qkv.weight")?, 2048, 8192)?),
-                z: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_z.weight")?, 2048, 4096)?),
-                beta: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_b.weight")?, 2048, 32)?),
-                alpha: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.in_proj_a.weight")?, 2048, 32)?),
-            },
-            conv: floats(files, "$la.conv1d.weight", 32768)?,
-            a: neg_exp(files, "$la.A_log", 32)?,
-            dt: floats(files, "$la.dt_bias", 32)?,
-            norm: floats(files, "$la.norm.weight", 128)?,
-            out: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.out_proj.weight")?, 4096, 2048)?),
-        })
     }
     Model {
         embed: 2048, streams: 4, vocab: 248320, used: 8, eps: 1.0e-6,
         delta: recurrent.Config { family: .Qwen4Exp, embed: 2048, head_size: 128, key_heads: 16, value_heads: 32, norm_eps: 1.0e-6 },
+        softmax: attention.Config { embed: 2048, heads: 16, kv_heads: 2, head_size: 256, rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 },
+        indexer: attention.Indexer { heads: 4, head_size: 128, top_k: 2048 },
         embd: "model.language_model.embed_tokens.weight",
-        blocks, recs,
+        blocks, recs, indexed,
+        head: Mix {
+            norm: floats_gain(files, "model.language_model.hyper_connection_mixer.hc_norm.weight", 8192)?,
+            down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")?, 8192, 256)?),
+            up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")?, 256, 8192)?),
+        },
+        output: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "lm_head.weight")?, 2048, 248320)?),
     }
 }
 
 /// Runs GDN block `phys` on the wide residual `x` of `tokens`, in place style: returns the new `x`.
-pub fn block(m: Model, mut st: State, phys: u64, tokens: [u32], mut x: [f32], workers: u64)
-    needs { std.tasks.Tasks } fails { recurrent.Error } {
+/// Runs block `phys` on the wide residual `x` of `tokens`, in place style: returns the new `x`.
+/// GDN layers read the recurrent cache; full-attention layers (i%4==3) read the attention cache.
+/// `slot` is this layer's cache slot, so every layer keeps its own K/V and recurrent state.
+pub fn block(m: Model, mut st: State, phys: u64, slot: u64, tokens: [u32], mut x: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { Error } {
     let n = tokens.len()
     let b = m.blocks[phys]
     let d = m.embed
@@ -194,13 +267,22 @@ pub fn block(m: Model, mut st: State, phys: u64, tokens: [u32], mut x: [f32], wo
     let inject = Vec.filled(n * m.streams, 0.0f32)
     q4moe.mix_all(b.attn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
     let out = Vec.filled(n * d, 0.0f32)
-    let r = m.recs[b.at]
-    let w = recurrent.Weights {
-        inputs: r.inputs,
-        kernel: recurrent.Kernel { conv: r.conv, a: r.a, dt: r.dt, norm: r.norm },
-        out: r.out,
+    if b.recurrent {
+        let r = m.recs[b.at]
+        let w = recurrent.Weights {
+            inputs: r.inputs,
+            kernel: recurrent.Kernel { conv: r.conv, a: r.a, dt: r.dt, norm: r.norm },
+            out: r.out,
+        }
+        st.recurrent.eval(slot, 0, w, mixed, mut out, workers) catch { cause => fail .Recurrent { cause } }
+    } else {
+        let i = m.indexed[b.at]
+        let w = attention.Weights {
+            q: i.q, k: i.k, v: i.v, output: i.output, q_norm: i.q_norm, k_norm: i.k_norm,
+            indexer: .Some(attention.IndexerWeights { q: i.iq, k: i.ik, q_norm: i.iq_norm, k_norm: i.ik_norm, config: m.indexer }),
+        }
+        st.attention.eval(slot, 0, w, mixed, mut out, workers) catch { cause => fail .Attention { cause } }
     }
-    st.recurrent.eval(0, 0, w, mixed, mut out, workers)?
     q4moe.inject_all(mut x, out, inject, n)
     q4moe.mix_all(b.ffn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
     let experts = q4moe.Moe {
@@ -209,4 +291,51 @@ pub fn block(m: Model, mut st: State, phys: u64, tokens: [u32], mut x: [f32], wo
     }
     q4moe.moe_all(experts, m.used, mixed, mut st.scratch, mut out, workers)
     q4moe.inject_all(mut x, out, inject, n)
+}
+
+/// Greedy: the index of the largest logit.
+priv fn greedy(logits: [f32]) -> u32 requires logits.len() > 0 {
+    let best: u64 = 0
+    for i in 1..logits.len() { if logits[i] > logits[best] { best = i } }
+    best.to_u32()
+}
+
+/// The wide residual after every block: start from the embedding, then run all blocks in order,
+/// each on its own cache slot. `x` is `tokens.len() * streams * embed` floats.
+pub fn hidden(files: blood_serve.st.Files, m: Model, tokens: [u32], workers: u64) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error, blood_serve.st.Err } {
+    let slots = m.blocks.len()
+    let st = State.new(m, slots)?
+    let x = blood_serve.bind.start(files, tokens, m.embd, m.embed, m.streams)?
+    for i in 0..slots { block(m, mut st, i, i, tokens, mut x, workers)? }
+    x
+}
+
+/// Logits for each token's finished wide residual in `x`, `m.vocab` floats a token.
+pub fn logits(m: Model, mut st: State, x: [f32], mut out: [f32], workers: u64) needs { std.tasks.Tasks } {
+    q4moe.head_all(m.head.view(), m.output, x, mut st.scratch, mut out, workers)
+}
+
+/// Greedy generation: prefill `tokens`, then emit `n_new` more. Returns only the generated ids.
+pub fn generate(files: blood_serve.st.Files, m: Model, tokens: [u32], n_new: u64, workers: u64) -> Vec<u32>
+    needs { std.tasks.Tasks } fails { Error, blood_serve.st.Err } requires tokens.len() > 0 {
+    let slots = m.blocks.len()
+    let wide = m.embed * m.streams
+    let vocab = m.vocab
+    let st = State.new(m, slots)?
+    let lg = Vec.filled(vocab, 0.0f32)
+    let x = blood_serve.bind.start(files, tokens, m.embd, m.embed, m.streams)?
+    for i in 0..slots { block(m, mut st, i, i, tokens, mut x, workers)? }
+    logits(m, mut st, x[x.len() - wide..x.len()], mut lg, workers)
+    let next = greedy(lg.view_of())
+    let gen: Vec<u32> = []
+    for step in 0..n_new {
+        gen.push(next)
+        let cur: [u32] = [next]
+        let xc = blood_serve.bind.start(files, cur, m.embd, m.embed, m.streams)?
+        for i in 0..slots { block(m, mut st, i, i, cur, mut xc, workers)? }
+        logits(m, mut st, xc[xc.len() - wide..xc.len()], mut lg, workers)
+        next = greedy(lg.view_of())
+    }
+    gen
 }
