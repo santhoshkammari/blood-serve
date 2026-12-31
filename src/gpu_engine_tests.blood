@@ -131,9 +131,9 @@ test "gpu engine batch: six sequences in one pass give their solo tokens" {
     }
 }
 
-/// The large tiles of the products only run with this many tokens in a pass. Both runs get the
+/// The large tiles of the products only run with this many tokens in a pass. All runs get the
 /// same tokens, so one near tie that falls the other way does not change what follows.
-test "gpu engine full pass: 64 sequences give their solo tokens" {
+test "gpu engine full pass: 64 and 192 sequences give their solo tokens" {
     provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
         let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
         defer { files.close() }
@@ -143,9 +143,9 @@ test "gpu engine full pass: 64 sequences give their solo tokens" {
         programs.push(layers[blood_serve.ptx.HEAD.len()..])
         let cuda = blood_serve.cuda.Cuda.open(programs)?
         provide { blood_serve.cuda.Nvidia(cuda) } {
-            let users = 64u64
+            let users = 192u64
             let steps = 8u64
-            let eng = open(files, m, 40, users, CTX, NMAX, true)?
+            let eng = open(files, m, 40, users, CTX, users, true)?
             // Each sequence alone: a prompt of two tokens, then its own choices.
             let solo: Vec<u32> = []
             for u in 0..users {
@@ -158,26 +158,28 @@ test "gpu engine full pass: 64 sequences give their solo tokens" {
                     solo.push(next[0])
                 }
             }
-            // All together, 64 rows in every pass.
-            for u in 0..users { reset_slot(mut eng, u)? }
-            let who: Vec<u32> = []
-            for u in 0..users { who.push(u.to_u32()) }
+            // Many together, a row each in every pass.
             let wrong: u64 = 0
-            for step in 0..steps + 1 {
-                let toks: Vec<u32> = []
-                for u in 0..users { toks.push(if step == 0 { (1000 + u * 37).to_u32() } else if step == 1 { 6511 } else { solo[u * steps + step - 2] }) }
-                let (ids, _, _) = pass_batch(mut eng, files, m, who.view_of(), toks.view_of())?
-                if step > 0 {
-                    for u in 0..users {
-                        if ids[u] != solo[u * steps + step - 1] {
-                            wrong += 1
-                            std.os.print("sequence $u token ${step - 1}: together ${ids[u]} alone ${solo[u * steps + step - 1]}\n")?
+            for many in [64u64, users] {
+                for u in 0..many { reset_slot(mut eng, u)? }
+                let who: Vec<u32> = []
+                for u in 0..many { who.push(u.to_u32()) }
+                for step in 0..steps + 1 {
+                    let toks: Vec<u32> = []
+                    for u in 0..many { toks.push(if step == 0 { (1000 + u * 37).to_u32() } else if step == 1 { 6511 } else { solo[u * steps + step - 2] }) }
+                    let (ids, _, _) = pass_batch(mut eng, files, m, who.view_of(), toks.view_of())?
+                    if step > 0 {
+                        for u in 0..many {
+                            if ids[u] != solo[u * steps + step - 1] {
+                                wrong += 1
+                                std.os.print("$many users, sequence $u token ${step - 1}: together ${ids[u]} alone ${solo[u * steps + step - 1]}\n")?
+                            }
                         }
                     }
                 }
             }
             close(eng)
-            std.os.print("$wrong of ${users * steps} tokens differ\n")?
+            std.os.print("$wrong of ${(64 + users) * steps} tokens differ\n")?
             assert wrong == 0
         }
     }

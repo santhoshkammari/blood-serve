@@ -10,6 +10,9 @@
 /// (`ptx.halves`). One load of the weights serves a tile of up to 64 tokens, which is where a pass
 /// of many users gets its speed: the weights cross the memory bus once a tile, not once a token.
 ///
+/// Passes of many users also have staged programs, for matrices of many rows: a group reads and
+/// splits the inputs of its tile once, into shared memory, and all its rows use them from there.
+///
 /// The order of the additions is not the CPU's, so results differ from it in the last bits.
 namespace blood_serve.ptx_split
 
@@ -65,7 +68,35 @@ priv const BUSY: u64 = 60
 pub fn programs(name: str, cols: u64, silu: bool) -> str {
     let out = single(name, cols, silu)
     for t in TILES { out.push(tiled(name, cols, silu, t)) }
+    if cols >= 2048 && !silu {
+        for t in STAGED { out.push(staged(name, cols, t, 8)) }
+        out.push(staged(name, cols, STAGED[0], 4))
+    }
     out
+}
+
+/// The tiles of the programs that keep their inputs in shared memory.
+priv const STAGED: [u64; 3] = [32, 64, 128]
+
+/// The processors of the GPU. A group of a staged program needs most of one.
+priv const PROCESSORS: u64 = 188
+
+/// The staged tile for a pass of `n` tokens over `rows` rows, and the warps of a group; tile 0 to
+/// use `tile`. As measured: many rows take the largest tile there are tokens for, and few rows
+/// need more tokens before they fill the GPU, and small groups.
+priv fn stage(rows: u64, n: u64) -> (u64, u64) {
+    if rows < 2048 || n <= 16 { return (0, 0) }
+    if rows < 8192 { return if n > 128 { (STAGED[0], 4) } else { (0, 0) } }
+    let best = STAGED[0]
+    for t in STAGED { if t < n * 2 { best = t } }
+    // Groups run in waves, and a last one of a few groups takes as long as a full one.
+    (best, if waves(rows, n, best, 9) < waves(rows, n, best, 8) { 9 } else { 8 })
+}
+
+/// How many times the groups of a staged program fill the GPU.
+priv fn waves(rows: u64, n: u64, tokens: u64, warps: u64) -> u64 {
+    let groups = (rows + warps * 16 - 1) / (warps * 16) * ((n + tokens - 1) / tokens)
+    (groups + PROCESSORS - 1) / PROCESSORS
 }
 
 /// Warps that share the columns of a row in a tiled program: all eight, or for short rows one.
@@ -74,6 +105,11 @@ priv fn sharing(cols: u64) -> u64 { if cols >= 2048 { 8 } else { 1 } }
 /// Starts the product of `rows` rows of `w`, `cols` wide, with the `n` rows at `x`, `x_stride` bytes apart.
 pub fn start(name: str, x: u64, x_stride: u64, w: u64, rows: u64, n: u64, o: To)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let (s, warps) = if o.short { (0u64, 0u64) } else { stage(rows, n) }
+    if s > 0 {
+        let high = warps * 16
+        return blood_serve.gpu.Accelerator.start("${name}_staged_${s}_${if warps < 8 { "4" } else { "8" }}", ((rows + high - 1) / high, (n + s - 1) / s), (warps * 32, 1), args(x, x_stride, w, rows, n, o))?
+    }
     let t = tile(rows, n)
     let high = if t == 1 { ROWS } else if o.short { 128 } else { 16 }
     blood_serve.gpu.Accelerator.start("${name}_$t", ((rows + high - 1) / high, (n + t - 1) / t), (256, 1), args(x, x_stride, w, rows, n, o))?
@@ -160,6 +196,50 @@ fn tiled(name: str, cols: u64, silu: bool, tokens: u64) -> str {
     blood_serve.ptx.kernel("${name}_$tokens", 15, b)
 }
 
+// A group has 16 rows a warp and takes `tokens` tokens. It works on 8192 inputs at a time: the
+// threads of its first `fill` warps split them in BF16 halves (`ptx.halves`) and leave them in shared memory, in blocks
+// of 1024 bytes, one for eight tokens `s` and 32 columns `c`, 32 bytes a lane. Then each warp
+// multiplies all of them with its rows. So the inputs are read once a group and not once a warp.
+fn staged(name: str, cols: u64, tokens: u64, fill: u64) -> str {
+    let sets = tokens / 8
+    let steps = 32 / sets
+    let wide = steps * 32
+    let each = 32 / fill
+    let b = ".shared .align 16 .b8 sh[32768];\nmov.u32 %r28, %tid.x;\nshr.u32 %r24, %r28, 5;\nand.b32 %r21, %r28, 31;\nshr.u32 %r22, %r21, 2;\nand.b32 %r23, %r21, 3;\nmov.u32 %r20, %ctaid.x;\n"
+    b.push("mov.u32 %r30, %ntid.x;\nshr.u32 %r30, %r30, 5;\nmul.lo.u32 %r20, %r20, %r30;\nadd.u32 %r20, %r20, %r24;\nshl.b32 %r20, %r20, 4;\nsetp.ge.u32 %p7, %r24, $fill;\n")
+    b.push("sub.u32 %r25, %r4, 1;\nsub.u32 %r26, %r3, 1;\nmov.u32 %r29, %ctaid.y;\nmul.lo.u32 %r29, %r29, $tokens;\nmul.wide.u32 %d22, %r23, 16;\nmul.wide.u32 %d23, %r23, 32;\n")
+    for r in 0..2u64 {
+        b.push("add.u32 %r30, %r20, %r22;\nadd.u32 %r30, %r30, ${r * 8};\nmin.u32 %r30, %r30, %r25;\nmul.wide.u32 %d${20 + r}, %r30, ${cols * 2};\nadd.u64 %d${20 + r}, %d${20 + r}, %d22;\nadd.u64 %d${20 + r}, %d${20 + r}, %d1;\n")
+    }
+    // The warp fills `each` blocks: `%d(30 + i)` the lane's inputs for block `each * warp + i`, `%r32` its place in the first.
+    b.push("mov.u32 %r31, sh;\nshl.b32 %r32, %r21, 5;\nadd.u32 %r31, %r31, %r32;\nmul.lo.u32 %r32, %r24, ${each * 1024};\nadd.u32 %r32, %r32, %r31;\nmul.lo.u32 %r33, %r24, $each;\n")
+    for i in 0..each {
+        b.push("add.u32 %r34, %r33, $i;\ndiv.u32 %r30, %r34, $steps;\nrem.u32 %r34, %r34, $steps;\nshl.b32 %r30, %r30, 3;\nadd.u32 %r30, %r30, %r22;\nadd.u32 %r30, %r30, %r29;\nmin.u32 %r30, %r30, %r26;\n")
+        b.push("mul.wide.u32 %d${30 + i}, %r30, %r5;\nmul.wide.u32 %d24, %r34, 128;\nadd.u64 %d${30 + i}, %d${30 + i}, %d24;\nadd.u64 %d${30 + i}, %d${30 + i}, %d23;\nadd.u64 %d${30 + i}, %d${30 + i}, %d0;\n")
+    }
+    b.push("${blood_serve.ptx.clear_floats(0, sets * 4)}mov.u32 %r27, ${cols / wide};\nrounds:\n")
+    for u in 0..steps { for r in 0..2u64 { b.push(blood_serve.ptx.load4("b32", "%r", 60 + u * 8 + r * 4, "%d${20 + r}", u * 64)) } }
+    b.push("@%p7 bra filled;\n")
+    for i in 0..each { b.push(blood_serve.ptx.load_floats(100 + i * 8, 8, "%d${30 + i}", 0)) }
+    for i in 0..each {
+        b.push(blood_serve.ptx.halves(100 + i * 8, 190, 170, 190))
+        for h in 0..2u64 { b.push("st.shared.v4.b32 [%r32+${i * 1024 + h * 16}], {%r${190 + h * 4}, %r${191 + h * 4}, %r${192 + h * 4}, %r${193 + h * 4}};\n") }
+    }
+    b.push("filled:\nbar.sync 0;\n")
+    for s in 0..sets {
+        for u in 0..steps {
+            for h in 0..2u64 { b.push("ld.shared.v4.b32 {%r${150 + h * 4}, %r${151 + h * 4}, %r${152 + h * 4}, %r${153 + h * 4}}, [%r31+${(s * steps + u) * 1024 + h * 16}];\n") }
+            b.push("${blood_serve.ptx.tensor(s * 4, 60 + u * 8, 150)}${blood_serve.ptx.tensor(s * 4, 60 + u * 8, 154)}")
+        }
+    }
+    b.push("bar.sync 0;\n")
+    for r in 0..2u64 { b.push("add.u64 %d${20 + r}, %d${20 + r}, ${steps * 64};\n") }
+    for i in 0..each { b.push("add.u64 %d${30 + i}, %d${30 + i}, ${steps * 128};\n") }
+    b.push("sub.u32 %r27, %r27, 1;\nsetp.ne.u32 %p1, %r27, 0;\n@%p1 bra rounds;\nsetp.ge.u32 %p0, %r20, %r4;\n@%p0 ret;\n")
+    for s in 0..sets { b.push(stores(s * 4, s * 8, false)) }
+    blood_serve.ptx.kernel("${name}_staged_${tokens}_$fill", 15, b)
+}
+
 /// Writes the four sums of `ptx.tensor` from `%f<first>` on, for the eight tokens from `%r29 + token` on.
 fn stores(first: u64, token: u64, silu: bool) -> str {
     let b = ""
@@ -176,7 +256,7 @@ fn store(f: u64, silu: bool) -> str {
     // `%p2` this row goes to `out2`; `%p3` the caches of many sequences.
     let b = "setp.ge.u32 %p2, %r40, %r12;\nsetp.ne.u32 %p3, %r11, 0;\n"
     if silu {
-        b.push("mul.rn.f32 %f$f, %f$f, 0f3E800000;\nmov.f32 %f37, %f$f;\n${blood_serve.ptx.silu(37, 36)}selp.f32 %f$f, %f$f, %f37, %p2;\n")
+        b.push("mul.rn.f32 %f$f, %f$f, 0f3E800000;\nmov.f32 %f191, %f$f;\n${blood_serve.ptx.silu(191, 190)}selp.f32 %f$f, %f$f, %f191, %p2;\n")
     }
     b.push("mov.u32 %r42, %r41;\nmov.u32 %r43, 0;\nmul.wide.u32 %d25, %r41, 4;\n")
     b.push("add.u64 %d27, %d25, %d9;\n@%p3 ld.global.u32 %r42, [%d27];\nadd.u64 %d27, %d25, %d8;\n@%p3 ld.global.u32 %r43, [%d27];\n")
