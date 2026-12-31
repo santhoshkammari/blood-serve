@@ -151,8 +151,8 @@ fn post_program() -> str {
     b.push("mov.u64 %d25, %d20;\nmov.u64 %d26, %d22;\nmov.u64 %d27, %d24;\nmov.u32 %r14, 0;\n")
     b.push("pairloop:\n")
     b.push("ld.global.f32 %f4, [%d25];\nld.global.f32 %f5, [%d25+128];\n")
-    b.push("ld.global.u16 %h0, [%d27];\ncvt.u32.u16 %r15, %h0;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f6, %r15;\n")
-    b.push("ld.global.u16 %h1, [%d27+64];\ncvt.u32.u16 %r15, %h1;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f7, %r15;\n")
+    b.push("ld.global.u16 %h0, [%d27];\ncvt.u32.u16 %r15, %h0;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f6, %r15;\nadd.rn.f32 %f6, %f6, 0f3F800000;\n")
+    b.push("ld.global.u16 %h1, [%d27+64];\ncvt.u32.u16 %r15, %h1;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f7, %r15;\nadd.rn.f32 %f7, %f7, 0f3F800000;\n")
     b.push("mul.rn.f32 %f4, %f4, %f3;\nmul.rn.f32 %f5, %f5, %f3;\nmul.rn.f32 %f4, %f4, %f6;\nmul.rn.f32 %f5, %f5, %f7;\n")
     b.push("mul.lo.u32 %r15, %r14, 8;\nmov.u32 %r17, %r13;\nmul.lo.u32 %r17, %r17, 256;\nadd.u32 %r17, %r17, %r15;\n")
     b.push("cvt.u64.u32 %d28, %r17;\nadd.u64 %d28, %d9, %d28;\nld.global.f32 %f30, [%d28];\nld.global.f32 %f31, [%d28+4];\n")
@@ -165,7 +165,7 @@ fn post_program() -> str {
     b.push("mov.u32 %r14, %r12;\nsub.u32 %r14, %r14, 64;\n")
     b.push("tailloop:\n")
     b.push("ld.global.f32 %f4, [%d25];\n")
-    b.push("ld.global.u16 %h0, [%d27];\ncvt.u32.u16 %r15, %h0;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f6, %r15;\n")
+    b.push("ld.global.u16 %h0, [%d27];\ncvt.u32.u16 %r15, %h0;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f6, %r15;\nadd.rn.f32 %f6, %f6, 0f3F800000;\n")
     b.push("mul.rn.f32 %f4, %f4, %f3;\nmul.rn.f32 %f4, %f4, %f6;\nst.global.f32 [%d26], %f4;\n")
     b.push("add.u64 %d25, %d25, 4;\nadd.u64 %d26, %d26, 4;\nadd.u64 %d27, %d27, 2;\n")
     b.push("sub.u32 %r14, %r14, 1;\nsetp.ne.u32 %p4, %r14, 0;\n@%p4 bra tailloop;\n")
@@ -208,8 +208,8 @@ fn pool_program() -> str {
     b.push("add.rn.f32 %f1, %f1, %f6;\nadd.rn.f32 %f7, %f7, %f8;\nadd.rn.f32 %f1, %f1, %f7;\nmul.rn.f32 %f1, %f1, 0f3E800000;\n")
     b.push("ld.global.f32 %f2, [%d20+128];\nld.global.f32 %f9, [%d20+640];\nld.global.f32 %f10, [%d20+1152];\nld.global.f32 %f11, [%d20+1664];\n")
     b.push("add.rn.f32 %f2, %f2, %f9;\nadd.rn.f32 %f10, %f10, %f11;\nadd.rn.f32 %f2, %f2, %f10;\nmul.rn.f32 %f2, %f2, 0f3E800000;\n")
-    b.push("ld.global.u16 %h0, [%d22];\ncvt.u32.u16 %r19, %h0;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f3, %r19;\n")
-    b.push("ld.global.u16 %h1, [%d22+64];\ncvt.u32.u16 %r19, %h1;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f4, %r19;\n")
+    b.push("ld.global.u16 %h0, [%d22];\ncvt.u32.u16 %r19, %h0;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f3, %r19;\nadd.rn.f32 %f3, %f3, 0f3F800000;\n")
+    b.push("ld.global.u16 %h1, [%d22+64];\ncvt.u32.u16 %r19, %h1;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f4, %r19;\nadd.rn.f32 %f4, %f4, 0f3F800000;\n")
     b.push("mul.rn.f32 %f1, %f1, %f5;\nmul.rn.f32 %f2, %f2, %f5;\nmul.rn.f32 %f1, %f1, %f3;\nmul.rn.f32 %f2, %f2, %f4;\n")
     b.push("mul.lo.u32 %r19, %r16, 8;\nmov.u32 %r21, %r17;\nmul.lo.u32 %r21, %r21, 256;\nadd.u32 %r21, %r21, %r19;\n")
     b.push("cvt.u64.u32 %d23, %r21;\nadd.u64 %d23, %d3, %d23;\nld.global.f32 %f30, [%d23];\nld.global.f32 %f31, [%d23+4];\n")
@@ -224,7 +224,7 @@ fn pool_program() -> str {
     b.push("tailloop:\n")
     b.push("ld.global.f32 %f1, [%d20];\nld.global.f32 %f6, [%d20+512];\nld.global.f32 %f7, [%d20+1024];\nld.global.f32 %f8, [%d20+1536];\n")
     b.push("add.rn.f32 %f1, %f1, %f6;\nadd.rn.f32 %f7, %f7, %f8;\nadd.rn.f32 %f1, %f1, %f7;\nmul.rn.f32 %f1, %f1, 0f3E800000;\n")
-    b.push("ld.global.u16 %h0, [%d22];\ncvt.u32.u16 %r19, %h0;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f3, %r19;\n")
+    b.push("ld.global.u16 %h0, [%d22];\ncvt.u32.u16 %r19, %h0;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f3, %r19;\nadd.rn.f32 %f3, %f3, 0f3F800000;\n")
     b.push("mul.rn.f32 %f1, %f1, %f5;\nmul.rn.f32 %f1, %f1, %f3;\nst.global.f32 [%d21], %f1;\n")
     b.push("add.u64 %d20, %d20, 4;\nadd.u64 %d21, %d21, 4;\nadd.u64 %d22, %d22, 2;\n")
     b.push("add.u32 %r16, %r16, 1;\nsetp.ne.u32 %p1, %r16, 96;\n@%p1 bra tailloop;\n")
@@ -560,6 +560,73 @@ pub fn cache_new(slots: u64) -> Cache needs { blood_serve.gpu.Accelerator } fail
     }
 }
 
+/// The scratch buffers the attention programs share, reserved once by the caller and passed to
+/// `launch` for every call. Sized for `tokens` tokens and `maxp` pools: `probs` and `kept` hold
+/// the most tokens one query can keep, `iscore` the `maxp` pool scores of every token.
+pub struct Scratch {
+    pub qfull: u64,
+    pub ktmp: u64,
+    pub iqraw: u64,
+    pub qn: u64,
+    pub iqbuf: u64,
+    pub att: u64,
+    pub probs: u64,
+    pub pmax: u64,
+    pub iscore: u64,
+    pub selbuf: u64,
+    pub kept: u64,
+    pub counts: u64,
+}
+
+/// Reserves the full scratch for `tokens` tokens and `maxp` pools.
+pub fn scratch_new(tokens: u64, maxp: u64) -> Scratch needs { blood_serve.gpu.Accelerator } fails { Error } {
+    Scratch {
+        qfull: reserve(tokens * QROWS * 4)?,
+        ktmp: reserve(tokens * KROWS * 4)?,
+        iqraw: reserve(tokens * IQKROWS * 4)?,
+        qn: reserve(tokens * HEADS * HEAD * 4)?,
+        iqbuf: reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?,
+        att: reserve(tokens * HEADS * HEAD * 4)?,
+        probs: reserve(tokens * HEADS * MAXKEEP * 4)?,
+        pmax: reserve(tokens * HEADS * 4)?,
+        iscore: reserve(tokens * maxp * 4)?,
+        selbuf: reserve(tokens * (SELPOOLS + 128) * 4)?,
+        kept: reserve(tokens * MAXKEEP * 4)?,
+        counts: reserve(tokens * 4)?,
+    }
+}
+
+/// Releases the scratch `scratch_new` reserved.
+pub fn scratch_free(s: Scratch) needs { blood_serve.gpu.Accelerator } {
+    for a in [s.qfull, s.ktmp, s.iqraw, s.qn, s.iqbuf, s.att, s.probs, s.pmax, s.iscore, s.selbuf, s.kept, s.counts] { blood_serve.gpu.Accelerator.release(a) }
+}
+
+/// Starts every program of the attention block over the scratch `s`, one pass of `tokens` rows
+/// at `x_at` writing `tokens * EMBED` floats to `out_at`. The keys, values and indexer rows
+/// live at `k_at`, `v_at`, `raw_at`, `pooled_at`. One sequence's own cache passes its
+/// positions from `len` with `mode` 0; a pool of sequences passes the per-token sequence
+/// numbers and positions at `seqs_at` and `poss_at`, `slot_stride` bytes per slot, `slots`
+/// slots and `mode` 1. `maxp` is the pool count of the cache: `(len + tokens + POOL - 1) / POOL`
+/// for one sequence, `(maxlen + POOL - 1) / POOL` for a pool, where `maxlen` is the largest
+/// position any token reaches.
+pub fn launch(w: Weights, rope: u64, s: Scratch, k_at: u64, v_at: u64, raw_at: u64, pooled_at: u64,
+    slot_stride: u64, slots: u64, seqs_at: u64, poss_at: u64, len: u64, maxp: u64,
+    x_at: u64, out_at: u64, tokens: u64, mode: u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
+    go("attn_dot", tokens * QROWS, [x_at, w.q, s.qfull, tokens * QROWS, tokens, EMBED, EMBED, QROWS, 0, 0, 0, 0, 0])?
+    go("attn_dot", tokens * KROWS, [x_at, w.k, s.ktmp, tokens * KROWS, tokens, EMBED, EMBED, KROWS, 0, 0, 0, 0, 0])?
+    go("attn_dot", tokens * KROWS, [x_at, w.v, v_at, tokens * KROWS, tokens, EMBED, EMBED, KROWS, len, seqs_at, poss_at, slot_stride, mode])?
+    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [x_at, w.iqk, s.iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED, IQKROWS, 0, 0, 0, 0, 0])?
+    go("attn_dot", tokens * IDX_HEAD, [x_at, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, raw_at, tokens * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEAD, len, seqs_at, poss_at, slot_stride, mode])?
+    go("attn_post", tokens * 22, [s.qfull, s.ktmp, s.iqraw, s.qn, s.iqbuf, k_at, w.q_norm, w.k_norm, w.iq_norm, rope, len, tokens * 22, seqs_at, poss_at, slot_stride, mode])?
+    go("attn_pool", tokens, [raw_at, pooled_at, w.ik_norm, rope, len, tokens, seqs_at, poss_at, slot_stride, slot_stride, mode])?
+    go("attn_iscore", tokens * maxp, [s.iqbuf, pooled_at, s.iscore, maxp, tokens, len, seqs_at, poss_at, slot_stride, mode])?
+    go("attn_sel", tokens, [s.iscore, s.selbuf, s.kept, s.counts, len, tokens, poss_at, mode, maxp])?
+    go("attn_scores", tokens * HEADS, [s.qn, k_at, s.probs, s.pmax, len, tokens * HEADS, slots, seqs_at, poss_at, slot_stride, mode, s.kept, s.counts])?
+    go("attn_out", tokens * HEADS * 4, [s.probs, s.pmax, v_at, s.att, len, tokens * HEADS * 4, slots, seqs_at, poss_at, slot_stride, mode, s.kept, s.counts])?
+    go("attn_gate", tokens * HEADS * HEAD, [s.att, s.qfull, tokens * HEADS * HEAD])?
+    go("attn_dot", tokens * EMBED, [s.att, w.o, out_at, tokens * EMBED, tokens, HEADS * HEAD, HEADS * HEAD, EMBED, 0, 0, 0, 0, 0])?
+}
+
 /// One attention block over `tokens` rows of `x` starting at cache length `len`: the keys and
 /// values stay on the GPU for the next call, and `out` gets `tokens * EMBED` floats. Past the
 /// indexer's budget every query keeps the `BUDGET` tokens of the highest-scoring pools plus
@@ -567,56 +634,15 @@ pub fn cache_new(slots: u64) -> Cache needs { blood_serve.gpu.Accelerator } fail
 pub fn run(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens: u64, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails { Error } {
     if tokens == 0 { return }
     if len + tokens > c.slots { fail bad("the cache is full") }
-    let qfull = reserve(tokens * QROWS * 4)?
-    let ktmp = reserve(tokens * KROWS * 4)?
-    let iqraw = reserve(tokens * IQKROWS * 4)?
-    let qn = reserve(tokens * HEADS * HEAD * 4)?
-    let iqbuf = reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?
-    let att = reserve(tokens * HEADS * HEAD * 4)?
-    let probs = reserve(tokens * HEADS * MAXKEEP * 4)?
-    let pmax = reserve(tokens * HEADS * 4)?
-    let iscore = reserve(tokens * ((len + tokens + POOL - 1) / POOL) * 4)?
-    let selbuf = reserve(tokens * (SELPOOLS + 128) * 4)?
-    let kept = reserve(tokens * MAXKEEP * 4)?
-    let counts = reserve(tokens * 4)?
+    let maxp = (len + tokens + POOL - 1) / POOL
+    let s = scratch_new(tokens, maxp)?
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
-    go("attn_dot", tokens * QROWS, [xbuf, w.q, qfull, tokens * QROWS, tokens, EMBED, EMBED, QROWS, 0, 0, 0, 0, 0])?
-
-
-    go("attn_dot", tokens * KROWS, [xbuf, w.k, ktmp, tokens * KROWS, tokens, EMBED, EMBED, KROWS, 0, 0, 0, 0, 0])?
-
-
-    go("attn_dot", tokens * KROWS, [xbuf, w.v, c.v, tokens * KROWS, tokens, EMBED, EMBED, KROWS, len, 0, 0, 0, 0])?
-
-
-    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED, IQKROWS, 0, 0, 0, 0, 0])?
-
-
-
-    go("attn_dot", tokens * IDX_HEAD, [xbuf, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, c.raw, tokens * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEAD, len, 0, 0, 0, 0])?
-    go("attn_post", tokens * 22, [qfull, ktmp, iqraw, qn, iqbuf, c.k, w.q_norm, w.k_norm, w.iq_norm, rope, len, tokens * 22, 0, 0, 0, 0])?
-
-
-    go("attn_pool", tokens, [c.raw, c.pooled, w.ik_norm, rope, len, tokens, 0, 0, 0, 0, 0])?
-
-
-    let maxp = (len + tokens + POOL - 1) / POOL
-    go("attn_iscore", tokens * maxp, [iqbuf, c.pooled, iscore, maxp, tokens, len, 0, 0, 0, 0])?
-    go("attn_sel", tokens, [iscore, selbuf, kept, counts, len, tokens, 0, 0, maxp])?
-    go("attn_scores", tokens * HEADS, [qn, c.k, probs, pmax, len, tokens * HEADS, c.slots, 0, 0, 0, 0, kept, counts])?
-    go("attn_out", tokens * HEADS * 4, [probs, pmax, c.v, att, len, tokens * HEADS * 4, c.slots, 0, 0, 0, 0, kept, counts])?
-
-
-    go("attn_gate", tokens * HEADS * HEAD, [att, qfull, tokens * HEADS * HEAD])?
-
-
-    go("attn_dot", tokens * EMBED, [att, w.o, obuf, tokens * EMBED, tokens, HEADS * HEAD, HEADS * HEAD, EMBED, 0, 0, 0, 0, 0])?
-
-
+    launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, c.slots, 0, 0, len, maxp, xbuf, obuf, tokens, 0)?
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
-    for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, iscore, selbuf, kept, counts, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
+    scratch_free(s)
+    for a in [xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
 }
 
 /// `run`, and the choice too: returns every query's kept token indices and count as floats
@@ -626,44 +652,22 @@ pub fn run_keep(w: Weights, mut c: Cache, rope: u64, len: u64, x: [f32], tokens:
     -> (Vec<f32>, Vec<f32>) needs { blood_serve.gpu.Accelerator } fails { Error } {
     if tokens == 0 { return (Vec.with_capacity<f32>(0), Vec.with_capacity<f32>(0)) }
     if len + tokens > c.slots { fail bad("the cache is full") }
-    let qfull = reserve(tokens * QROWS * 4)?
-    let ktmp = reserve(tokens * KROWS * 4)?
-    let iqraw = reserve(tokens * IQKROWS * 4)?
-    let qn = reserve(tokens * HEADS * HEAD * 4)?
-    let iqbuf = reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?
-    let att = reserve(tokens * HEADS * HEAD * 4)?
-    let probs = reserve(tokens * HEADS * MAXKEEP * 4)?
-    let pmax = reserve(tokens * HEADS * 4)?
     let maxp = (len + tokens + POOL - 1) / POOL
-    let iscore = reserve(tokens * maxp * 4)?
-    let selbuf = reserve(tokens * (SELPOOLS + 128) * 4)?
-    let kept = reserve(tokens * MAXKEEP * 4)?
-    let counts = reserve(tokens * 4)?
+    let s = scratch_new(tokens, maxp)?
     let keptf = reserve(tokens * MAXKEEP * 4)?
     let countsf = reserve(tokens * 4)?
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
-    go("attn_dot", tokens * QROWS, [xbuf, w.q, qfull, tokens * QROWS, tokens, EMBED, EMBED, QROWS, 0, 0, 0, 0, 0])?
-    go("attn_dot", tokens * KROWS, [xbuf, w.k, ktmp, tokens * KROWS, tokens, EMBED, EMBED, KROWS, 0, 0, 0, 0, 0])?
-    go("attn_dot", tokens * KROWS, [xbuf, w.v, c.v, tokens * KROWS, tokens, EMBED, EMBED, KROWS, len, 0, 0, 0, 0])?
-    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED, IQKROWS, 0, 0, 0, 0, 0])?
-    go("attn_dot", tokens * IDX_HEAD, [xbuf, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, c.raw, tokens * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEAD, len, 0, 0, 0, 0])?
-    go("attn_post", tokens * 22, [qfull, ktmp, iqraw, qn, iqbuf, c.k, w.q_norm, w.k_norm, w.iq_norm, rope, len, tokens * 22, 0, 0, 0, 0])?
-    go("attn_pool", tokens, [c.raw, c.pooled, w.ik_norm, rope, len, tokens, 0, 0, 0, 0, 0])?
-    go("attn_iscore", tokens * maxp, [iqbuf, c.pooled, iscore, maxp, tokens, len, 0, 0, 0, 0])?
-    go("attn_sel", tokens, [iscore, selbuf, kept, counts, len, tokens, 0, 0, maxp])?
-    go("attn_scores", tokens * HEADS, [qn, c.k, probs, pmax, len, tokens * HEADS, c.slots, 0, 0, 0, 0, kept, counts])?
-    go("attn_out", tokens * HEADS * 4, [probs, pmax, c.v, att, len, tokens * HEADS * 4, c.slots, 0, 0, 0, 0, kept, counts])?
-    go("attn_gate", tokens * HEADS * HEAD, [att, qfull, tokens * HEADS * HEAD])?
-    go("attn_dot", tokens * EMBED, [att, w.o, obuf, tokens * EMBED, tokens, HEADS * HEAD, HEADS * HEAD, EMBED, 0, 0, 0, 0, 0])?
-    go("attn_keepf", tokens * MAXKEEP + tokens, [kept, keptf, counts, countsf, tokens * MAXKEEP, tokens])?
+    launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, c.slots, 0, 0, len, maxp, xbuf, obuf, tokens, 0)?
+    go("attn_keepf", tokens * MAXKEEP + tokens, [s.kept, keptf, s.counts, countsf, tokens * MAXKEEP, tokens])?
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     let kv = Vec.filled<f32>(tokens * MAXKEEP, 0.0f32)
     let cv = Vec.filled<f32>(tokens, 0.0f32)
     blood_serve.gpu.Accelerator.read_floats(mut kv, keptf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     blood_serve.gpu.Accelerator.read_floats(mut cv, countsf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
-    for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, iscore, selbuf, kept, counts, keptf, countsf, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
+    scratch_free(s)
+    for a in [keptf, countsf, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
     (kv, cv)
 }
 
@@ -687,35 +691,13 @@ pub fn run_seqs(w: Weights, rope: u64, k_at: u64, v_at: u64, raw_at: u64, pooled
     let poss_at: u64 = pass_at + tokens * 4
     blood_serve.gpu.Accelerator.write_numbers(seqs_at, seqs) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     blood_serve.gpu.Accelerator.write_numbers(poss_at, poss) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
-    let qfull = reserve(tokens * QROWS * 4)?
-    let ktmp = reserve(tokens * KROWS * 4)?
-    let iqraw = reserve(tokens * IQKROWS * 4)?
-    let qn = reserve(tokens * HEADS * HEAD * 4)?
-    let iqbuf = reserve(tokens * IDX_HEADS * IDX_HEAD * 4)?
-    let att = reserve(tokens * HEADS * HEAD * 4)?
-    let probs = reserve(tokens * HEADS * MAXKEEP * 4)?
-    let pmax = reserve(tokens * HEADS * 4)?
     let maxp = (maxlen + POOL - 1) / POOL
-    let iscore = reserve(tokens * maxp * 4)?
-    let selbuf = reserve(tokens * (SELPOOLS + 128) * 4)?
-    let kept = reserve(tokens * MAXKEEP * 4)?
-    let counts = reserve(tokens * 4)?
+    let s = scratch_new(tokens, maxp)?
     let xbuf = reserve(tokens * EMBED * 4)?
     let obuf = reserve(tokens * EMBED * 4)?
     write_floats(xbuf, x)?
-    go("attn_dot", tokens * QROWS, [xbuf, w.q, qfull, tokens * QROWS, tokens, EMBED, EMBED, QROWS, 0, 0, 0, 0, 0])?
-    go("attn_dot", tokens * KROWS, [xbuf, w.k, ktmp, tokens * KROWS, tokens, EMBED, EMBED, KROWS, 0, 0, 0, 0, 0])?
-    go("attn_dot", tokens * KROWS, [xbuf, w.v, v_at, tokens * KROWS, tokens, EMBED, EMBED, KROWS, 0, seqs_at, poss_at, slot_stride, 1])?
-    go("attn_dot", tokens * IDX_HEADS * IDX_HEAD, [xbuf, w.iqk, iqraw, tokens * IDX_HEADS * IDX_HEAD, tokens, EMBED, EMBED, IQKROWS, 0, 0, 0, 0, 0])?
-    go("attn_dot", tokens * IDX_HEAD, [xbuf, w.iqk + IDX_HEADS * IDX_HEAD * EMBED * 2, raw_at, tokens * IDX_HEAD, tokens, EMBED, EMBED, IDX_HEAD, 0, seqs_at, poss_at, slot_stride, 1])?
-    go("attn_post", tokens * 22, [qfull, ktmp, iqraw, qn, iqbuf, k_at, w.q_norm, w.k_norm, w.iq_norm, rope, 0, tokens * 22, seqs_at, poss_at, slot_stride, 1])?
-    go("attn_pool", tokens, [raw_at, pooled_at, w.ik_norm, rope, 0, tokens, seqs_at, poss_at, slot_stride, slot_stride, 1])?
-    go("attn_iscore", tokens * maxp, [iqbuf, pooled_at, iscore, maxp, tokens, 0, seqs_at, poss_at, slot_stride, 1])?
-    go("attn_sel", tokens, [iscore, selbuf, kept, counts, 0, tokens, poss_at, 1, maxp])?
-    go("attn_scores", tokens * HEADS, [qn, k_at, probs, pmax, 0, tokens * HEADS, slots, seqs_at, poss_at, slot_stride, 1, kept, counts])?
-    go("attn_out", tokens * HEADS * 4, [probs, pmax, v_at, att, 0, tokens * HEADS * 4, slots, seqs_at, poss_at, slot_stride, 1, kept, counts])?
-    go("attn_gate", tokens * HEADS * HEAD, [att, qfull, tokens * HEADS * HEAD])?
-    go("attn_dot", tokens * EMBED, [att, w.o, obuf, tokens * EMBED, tokens, HEADS * HEAD, HEADS * HEAD, EMBED, 0, 0, 0, 0, 0])?
+    launch(w, rope, s, k_at, v_at, raw_at, pooled_at, slot_stride, slots, seqs_at, poss_at, 0, maxp, xbuf, obuf, tokens, 1)?
     blood_serve.gpu.Accelerator.read_floats(mut out, obuf) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
-    for a in [qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax, iscore, selbuf, kept, counts, xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
+    scratch_free(s)
+    for a in [xbuf, obuf] { blood_serve.gpu.Accelerator.release(a) }
 }

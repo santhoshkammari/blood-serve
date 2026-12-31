@@ -20,13 +20,13 @@ test "attention block matches attention.blood within 1e-3 on real weights" {
             k: forward.Dense { w: kv.view_of(), inputs: 2048 },
             v: forward.Dense { w: vv.view_of(), inputs: 2048 },
             output: forward.Dense { w: ov.view_of(), inputs: 4096 },
-            q_norm: dec(files, "$base.q_norm.weight")?,
-            k_norm: dec(files, "$base.k_norm.weight")?,
+            q_norm: gndec(files, "$base.q_norm.weight")?,
+            k_norm: gndec(files, "$base.k_norm.weight")?,
             indexer: .Some(attention.IndexerWeights {
                 q: forward.Dense { w: iqf[0..512 * 2048], inputs: 2048 },
                 k: forward.Dense { w: iqf[512 * 2048..640 * 2048], inputs: 2048 },
-                q_norm: dec(files, "$base.indexer.q_layernorm.weight")?,
-                k_norm: dec(files, "$base.indexer.k_layernorm.weight")?,
+                q_norm: gndec(files, "$base.indexer.q_layernorm.weight")?,
+                k_norm: gndec(files, "$base.indexer.k_layernorm.weight")?,
                 config: attention.Indexer { heads: 4, head_size: 128, top_k: 2048 },
             }),
         }
@@ -108,6 +108,14 @@ fn dec(files: blood_serve.st.Files, name: str) -> Vec<f32> fails { blood_serve.p
     let data = blood_serve.st.bytes(files, l.shard) catch { blood_serve.st.Err { why } => fail blood_serve.ptx_attn.Error { why } }
     let n = l.len / 2
     blood_serve.st.f32s(data, l.at, n)
+}
+
+/// A norm gain decoded to owned f32 and shifted by `1.0`, the gain form the ptx_attn kernels
+/// apply themselves and `q4.floats_gain` uses on the CPU, so host and device agree.
+fn gndec(files: blood_serve.st.Files, name: str) -> Vec<f32> fails { blood_serve.ptx_attn.Error } {
+    let v = dec(files, name)?
+    for i in 0..v.len() { v[i] = 1.0 + v[i] }
+    v
 }
 
 /// One tensor's own bytes, owned.

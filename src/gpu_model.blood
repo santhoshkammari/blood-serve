@@ -172,7 +172,7 @@ priv fn inject_program() -> str {
 pub fn programs() -> str fails { blood_serve.gpu.GpuError } {
     let out = blood_serve.ptxgdn.program()
     out.push(blood_serve.ptx_moe.programs()[blood_serve.ptx.HEAD.len()..])
-    out.push(gain_patched(blood_serve.ptx_attn.program())?)
+    out.push(blood_serve.ptx_attn.program())
     out.push(blood_serve.ptxple.program()[blood_serve.ptx.HEAD.len()..])
     out.push(part_program())
     out.push(apply_program())
@@ -180,67 +180,6 @@ pub fn programs() -> str fails { blood_serve.gpu.GpuError } {
     out.push(up_program())
     out.push(out_program())
     out.push(inject_program())
-    out
-}
-
-/// Replace every occurrence of `old` in `s` with `new`; returns the replacement count.
-priv fn replace_all(s: str, old: str, new: str) -> (str, u64) {
-    let out = ""
-    let n = s.len()
-    let m = old.len()
-    let count: u64 = 0
-    let i = 0
-    while i < n {
-        if i + m <= n && s[i..i + m] == old {
-            out.push(new)
-            count += 1
-            i += m
-        } else {
-            out.push(s[i..i + 1])
-            i += 1
-        }
-    }
-    (out, count)
-}
-
-/// The ptx_attn kernels multiply the RMS-norm gains by the raw BF16 weight, but this repo's
-/// convention is the gain `1+w` (`bind_model`'s `floats_gain` for the attention norms, and the
-/// gdn kernels' f32 `add 1.0` after the BF16 decode). `ptx_attn.blood` is not editable from
-/// this unit, so the +1 is added in the program text here: an exact f32 add right after each
-/// norm-gain decode, the same instruction the gdn kernels use. The expected counts fail loudly
-/// if the ptx_attn text ever changes, so the patch can never silently miss a norm.
-priv fn gain_patched(program: str) -> str fails { blood_serve.gpu.GpuError } {
-    let patches: [(str, str, u64)] = [
-        (
-            "ld.global.u16 %h0, [%d27];\ncvt.u32.u16 %r15, %h0;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f6, %r15;\n",
-            "ld.global.u16 %h0, [%d27];\ncvt.u32.u16 %r15, %h0;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f6, %r15;\nadd.rn.f32 %f6, %f6, 0f3F800000;\n",
-            2,
-        ),
-        (
-            "ld.global.u16 %h1, [%d27+64];\ncvt.u32.u16 %r15, %h1;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f7, %r15;\n",
-            "ld.global.u16 %h1, [%d27+64];\ncvt.u32.u16 %r15, %h1;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f7, %r15;\nadd.rn.f32 %f7, %f7, 0f3F800000;\n",
-            1,
-        ),
-        (
-            "ld.global.u16 %h0, [%d22];\ncvt.u32.u16 %r19, %h0;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f3, %r19;\n",
-            "ld.global.u16 %h0, [%d22];\ncvt.u32.u16 %r19, %h0;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f3, %r19;\nadd.rn.f32 %f3, %f3, 0f3F800000;\n",
-            2,
-        ),
-        (
-            "ld.global.u16 %h1, [%d22+64];\ncvt.u32.u16 %r19, %h1;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f4, %r19;\n",
-            "ld.global.u16 %h1, [%d22+64];\ncvt.u32.u16 %r19, %h1;\nshl.b32 %r19, %r19, 16;\nmov.b32 %f4, %r19;\nadd.rn.f32 %f4, %f4, 0f3F800000;\n",
-            1,
-        ),
-    ]
-    let out = ""
-    out.push(program)
-    for p in patches {
-        let (r, c) = replace_all(out, p.0, p.1)
-        if c != p.2 {
-            fail blood_serve.gpu.GpuError { why: "norm gain patch matched $c of ${p.2} sequences; ptx_attn program text changed" }
-        }
-        out = r
-    }
     out
 }
 
@@ -296,7 +235,7 @@ pub struct Layer {
     pub attn_rope: u64,
     pub attn_gcache: Option<blood_serve.ptx_attn.Cache>,
     pub attn_len: u64,
-    pub attn_scr: Option<AttnScratch>,
+    pub attn_scr: Option<blood_serve.ptx_attn.Scratch>,
     pub ple_state: blood_serve.ple.State,
     pub ple_dev: Option<blood_serve.ptxple.Dev>,
     pub moe: blood_serve.ptx_moe.Dev,
@@ -331,21 +270,28 @@ pub fn load(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nma
     let aw: Option<blood_serve.ptx_attn.Weights> = .None
     let rope: u64 = 0
     let gc: Option<blood_serve.ptx_attn.Cache> = .None
-    let scr: Option<AttnScratch> = .None
+    let scr: Option<blood_serve.ptx_attn.Scratch> = .None
     if !rec {
         let (w, r) = blood_serve.ptx_attn.setup(files, phys, nmax) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         let cch = blood_serve.ptx_attn.cache_new(nmax) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         let H = blood_serve.ptx_attn.HEADS
         let HD = blood_serve.ptx_attn.HEAD
-        let s = AttnScratch {
+        let MK = blood_serve.ptx_attn.MAXKEEP
+        // The most pools one pass can score: the cache holds `nmax` positions.
+        let maxp = (nmax + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
+        let s = blood_serve.ptx_attn.Scratch {
             qfull: take(mut allocs, nmax * blood_serve.ptx_attn.QROWS * 4)?,
             ktmp: take(mut allocs, nmax * blood_serve.ptx_attn.KROWS * 4)?,
             iqraw: take(mut allocs, nmax * blood_serve.ptx_attn.IQKROWS * 4)?,
             qn: take(mut allocs, nmax * H * HD * 4)?,
             iqbuf: take(mut allocs, nmax * blood_serve.ptx_attn.IDX_HEADS * blood_serve.ptx_attn.IDX_HEAD * 4)?,
             att: take(mut allocs, nmax * H * HD * 4)?,
-            probs: take(mut allocs, nmax * H * nmax * 4)?,
+            probs: take(mut allocs, nmax * H * MK * 4)?,
             pmax: take(mut allocs, nmax * H * 4)?,
+            iscore: take(mut allocs, nmax * maxp * 4)?,
+            selbuf: take(mut allocs, nmax * (blood_serve.ptx_attn.SELPOOLS + 128) * 4)?,
+            kept: take(mut allocs, nmax * MK * 4)?,
+            counts: take(mut allocs, nmax * 4)?,
         }
         aw = .Some(w)
         rope = r
@@ -452,47 +398,15 @@ priv fn mix_go(l: Layer, w: MixerDev, n: u64) needs { blood_serve.gpu.Accelerato
     blood_serve.gpu.Accelerator.start("gmo_out", (8, n), (256, 1), [l.U, l.gate, l.mixed, n])?
 }
 
-/// The scratch the attention programs share, sized for `nmax` tokens and reserved with the
-/// layer: the query and key rows, the indexer rows, the normed queries, the indexer buffers,
-/// the attention weights and their row maximum, and the score probabilities.
-pub struct AttnScratch {
-    pub qfull: u64,
-    pub ktmp: u64,
-    pub iqraw: u64,
-    pub qn: u64,
-    pub iqbuf: u64,
-    pub att: u64,
-    pub probs: u64,
-    pub pmax: u64,
-}
-
-/// The full-attention branch on the device: the ptx-attn programs over the `n` rows of `D`
-/// f32 at `x_at`, writing `n * D` floats to `out_at`, with the block's weights, cache and
-/// rope table. The same sequence as `blood_serve.ptx_attn.run` without its copies: the mixed
-/// rows stay where the mixer wrote them and the branch output lands where the injector reads
-/// it. The cache grows from `len`, as the host cache did.
-priv fn attn_dev(w: blood_serve.ptx_attn.Weights, c: blood_serve.ptx_attn.Cache, rope: u64, len: u64, x_at: u64, out_at: u64, n: u64, s: AttnScratch)
+/// The full-attention branch on the device: `blood_serve.ptx_attn.launch` over the `n` rows of
+/// `D` f32 at `x_at`, writing `n * D` floats to `out_at`, with the block's weights, cache and
+/// rope table and the layer's scratch. The mixed rows stay where the mixer wrote them and the
+/// branch output lands where the injector reads it. The cache grows from `len`.
+priv fn attn_dev(w: blood_serve.ptx_attn.Weights, c: blood_serve.ptx_attn.Cache, rope: u64, len: u64, x_at: u64, out_at: u64, n: u64, s: blood_serve.ptx_attn.Scratch)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    if len + n > blood_serve.ptx_attn.BUDGET { fail blood_serve.gpu.GpuError { why: "selection past the budget is not implemented" } }
-    let H = blood_serve.ptx_attn.HEADS
-    let HD = blood_serve.ptx_attn.HEAD
-    let KR = blood_serve.ptx_attn.KROWS
-    let QR = blood_serve.ptx_attn.QROWS
-    let IR = blood_serve.ptx_attn.IQKROWS
-    let IH = blood_serve.ptx_attn.IDX_HEADS
-    let IHD = blood_serve.ptx_attn.IDX_HEAD
-    let E = blood_serve.ptx_attn.EMBED
-    blood_serve.gpu.Accelerator.start("attn_dot", ((n * QR + 255) / 256, 1), (256, 1), [x_at, w.q, s.qfull, n * QR, n, E, E, QR, 0])?
-    blood_serve.gpu.Accelerator.start("attn_dot", ((n * KR + 255) / 256, 1), (256, 1), [x_at, w.k, s.ktmp, n * KR, n, E, E, KR, 0])?
-    blood_serve.gpu.Accelerator.start("attn_dot", ((n * KR + 255) / 256, 1), (256, 1), [x_at, w.v, c.v, n * KR, n, E, E, KR, len])?
-    blood_serve.gpu.Accelerator.start("attn_dot", ((n * IH * IHD + 255) / 256, 1), (256, 1), [x_at, w.iqk, s.iqraw, n * IH * IHD, n, E, E, IR, 0])?
-    blood_serve.gpu.Accelerator.start("attn_dot", ((n * IHD + 255) / 256, 1), (256, 1), [x_at, w.iqk + IH * IHD * E * 2, c.raw, n * IHD, n, E, E, IHD, len])?
-    blood_serve.gpu.Accelerator.start("attn_post", ((n * 22 + 255) / 256, 1), (256, 1), [s.qfull, s.ktmp, s.iqraw, s.qn, s.iqbuf, c.k, w.q_norm, w.k_norm, w.iq_norm, rope, len, n * 22])?
-    blood_serve.gpu.Accelerator.start("attn_pool", ((n + 255) / 256, 1), (256, 1), [c.raw, c.pooled, w.ik_norm, rope, len, n])?
-    blood_serve.gpu.Accelerator.start("attn_scores", ((n * H + 255) / 256, 1), (256, 1), [s.qn, c.k, s.probs, s.pmax, len, n * H, c.slots])?
-    blood_serve.gpu.Accelerator.start("attn_out", ((n * H * 4 + 255) / 256, 1), (256, 1), [s.probs, s.pmax, c.v, s.att, len, n * H * 4, c.slots])?
-    blood_serve.gpu.Accelerator.start("attn_gate", ((n * H * HD + 255) / 256, 1), (256, 1), [s.att, s.qfull, n * H * HD])?
-    blood_serve.gpu.Accelerator.start("attn_dot", ((n * E + 255) / 256, 1), (256, 1), [s.att, w.o, out_at, n * E, n, H * HD, H * HD, E, 0])?
+    if len + n > c.slots { fail blood_serve.gpu.GpuError { why: "the cache is full" } }
+    let maxp = (len + n + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
+    blood_serve.ptx_attn.launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, c.slots, 0, 0, len, maxp, x_at, out_at, n, 0) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
 }
 
 /// Runs the layer over the `n` rows of `WIDE` f32 in `l.x`, in place, waiting after every
@@ -600,7 +514,6 @@ pub fn free(l: Layer) needs { blood_serve.gpu.Accelerator } {
         for at in [w.q, w.k, w.v, w.o, w.q_norm, w.k_norm, w.iqk, w.iq_norm, w.ik_norm] { blood_serve.gpu.Accelerator.release(at) }
         blood_serve.gpu.Accelerator.release(l.attn_rope)
     }
-    if l.attn_scr is .Some(s) { for at in [s.qfull, s.ktmp, s.iqraw, s.qn, s.iqbuf, s.att, s.probs, s.pmax] { blood_serve.gpu.Accelerator.release(at) } }
     blood_serve.gpu.Accelerator.release(l.moe_bufs.base)
     blood_serve.ptx_moe.free(l.moe)
     for at in l.allocs { blood_serve.gpu.Accelerator.release(at) }
