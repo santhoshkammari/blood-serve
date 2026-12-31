@@ -1,0 +1,93 @@
+/// The test: the GPU MoE block matches the CPU one-token-at-a-time maths on the real layer 0
+/// weights of Qwen4-35B-A3B, for 24 tokens (the first two reference prompts), with the same
+/// chosen experts. Weights come from the mapped checkpoint; the input is the embedding rows of
+/// those tokens, the first stream of each.
+namespace blood_serve.ptx_moe
+
+fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { .. } => {} } }
+
+/// The comparison itself, so the test can hold the `Fs` and `Tasks` needs. The GPU is provided
+/// by the caller.
+priv fn gpu_matches_cpu() needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Fs, std.os.Libc } fails { blood_serve.st.Err, blood_serve.gpu.GpuError } {
+    let dir = "/disk1/models/Qwen4-35B-A3B"
+    let files = blood_serve.st.open(dir)?
+    defer { files.close() }
+    let ids: [u32] = [760, 6511, 314, 9338, 369, 727, 884, 2784, 11, 292, 1590, 198, 262, 460, 264, 478, 292, 271, 1302, 25078, 7, 17, 11, 220]
+    let tokens = ids.len()
+    let wide = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4)?
+    let x = Vec.filled(tokens * D, 0.0f32)
+    for t in 0..tokens { for j in 0..D { x[t * D + j] = wide[t * 8192 + j] } }
+    let m = blood_serve.q4.bind_model(files, 1)?
+    let b = m.blocks[0]
+    let experts = q4moe.Moe {
+        router: b.router, gate: b.gate, up: b.up, down: b.down,
+        shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
+    }
+    // The CPU: one token a call, likeliest expert first, keeping each token's route.
+    let scratch = q4moe.Scratch.new()
+    let out_cpu = Vec.filled(tokens * D, 0.0f32)
+    let cpu_order = Vec.filled(tokens * TOP, 0u32)
+    for t in 0..tokens {
+        q4moe.moe(experts, TOP, x[t * D..(t + 1) * D], mut scratch, mut out_cpu[t * D..(t + 1) * D], 1)
+        for k in 0..TOP { cpu_order[t * TOP + k] = scratch.order[k] }
+    }
+    // The GPU: the same block through the PTX programs.
+    let dev = upload(experts)?
+    let res = run(experts, dev, x.view_of(), tokens)?
+    release_dev(dev)
+    let worst: f32 = 0.0
+    let worst_abs: f32 = 0.0
+    let same = true
+    for t in 0..tokens {
+        for k in 0..TOP { if res.order[t * TOP + k] != cpu_order[t * TOP + k] { same = false } }
+        let num: f32 = 0.0
+        let den: f32 = 0.0
+        let maxd: f32 = 0.0
+        for j in 0..D {
+            let d = res.out[t * D + j] - out_cpu[t * D + j]
+            let ad = if d < 0.0 { -d } else { d }
+            if ad > maxd { maxd = ad }
+            num += d * d
+            den += out_cpu[t * D + j] * out_cpu[t * D + j]
+        }
+        let rel = num.sqrt() / den.sqrt()
+        if rel > worst { worst = rel }
+        if maxd > worst_abs { worst_abs = maxd }
+    }
+    for t in 0..tokens {
+        let nn: f32 = 0.0
+        let dd: f32 = 0.0
+        for j in 0..D {
+            let d = res.out[t * D + j] - out_cpu[t * D + j]
+            nn += d * d
+            dd += out_cpu[t * D + j] * out_cpu[t * D + j]
+        }
+        let rel2 = nn.sqrt() / dd.sqrt()
+        let diff = false
+        for k in 0..TOP { if res.order[t * TOP + k] != cpu_order[t * TOP + k] { diff = true } }
+        if diff || rel2 > 0.001 {
+            say("token $t rel=$rel2 cpu:")
+            for k in 0..TOP { say(" ${cpu_order[t * TOP + k]}") }
+            say(" gpu:")
+            for k in 0..TOP { say(" ${res.order[t * TOP + k]}") }
+            say("\n")
+        }
+    }
+    say("moe gpu vs cpu: tokens=$tokens worst rel L2=$worst worst abs=$worst_abs same experts=$same\n")
+    assert same
+    assert worst < 0.001
+}
+
+test "moe block 0 on the GPU matches the CPU" {
+    provide { std.Unsafe, std.tasks.PoolTasks, blood_serve.cuda.Driver, std.os.Libc, std.sys.Host } {
+        let cuda = try { blood_serve.cuda.Cuda.open(programs())? } catch {
+            blood_serve.gpu.GpuError { why } => { say("open: $why\n"); fail blood_serve.gpu.GpuError { why } },
+        }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            try { gpu_matches_cpu()? } catch {
+                blood_serve.gpu.GpuError { why } => { say("run: $why\n"); fail blood_serve.gpu.GpuError { why } },
+                blood_serve.st.Err { why } => { say("load: $why\n"); fail blood_serve.st.Err { why } },
+            }
+        }
+    }
+}
