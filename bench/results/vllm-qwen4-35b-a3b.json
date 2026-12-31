@@ -1,0 +1,168 @@
+{
+ "vllm_qwen4": {
+  "cmd": "(already running) Qwen4-35B-A3B",
+  "cold_ttft_ms": 132.19000597018749,
+  "agents": {
+   "1": {
+    "tok_s": 195.39017245785558,
+    "decode_tok_s": 221.51953898667486,
+    "ttft_ms": 78.926378977485,
+    "ttft_max_ms": 78.926378977485,
+    "tok_s_range": [
+     191.83475017750743,
+     200.8214900879464
+    ],
+    "rounds": [
+     {
+      "tok_s": 200.8214900879464,
+      "decode_tok_s": 225.35298600102016,
+      "ttft_ms": 73.82166909519583,
+      "ttft_max_ms": 73.82166909519583,
+      "tokens": 128,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 191.83475017750743,
+      "decode_tok_s": 217.5809450312355,
+      "ttft_ms": 83.55012605898082,
+      "ttft_max_ms": 83.55012605898082,
+      "tokens": 128,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 194.22364641238775,
+      "decode_tok_s": 221.51953898667486,
+      "ttft_ms": 85.72121104225516,
+      "ttft_max_ms": 85.72121104225516,
+      "tokens": 128,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 195.39017245785558,
+      "decode_tok_s": 218.080134452939,
+      "ttft_ms": 72.74473807774484,
+      "ttft_max_ms": 72.74473807774484,
+      "tokens": 128,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 196.70736217878996,
+      "decode_tok_s": 222.1109028670685,
+      "ttft_ms": 78.926378977485,
+      "ttft_max_ms": 78.926378977485,
+      "tokens": 128,
+      "prompt_tokens": 3450
+     }
+    ]
+   },
+   "8": {
+    "tok_s": 714.4238281631917,
+    "decode_tok_s": 1015.2436306687199,
+    "ttft_ms": 385.0707745878026,
+    "ttft_max_ms": 389.7561590420082,
+    "tok_s_range": [
+     668.4545404096039,
+     723.6085835993285
+    ],
+    "rounds": [
+     {
+      "tok_s": 668.4545404096039,
+      "decode_tok_s": 1015.2436306687199,
+      "ttft_ms": 392.1262494986877,
+      "ttft_max_ms": 393.4836240950972,
+      "tokens": 993,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 723.6085835993285,
+      "decode_tok_s": 1028.5882807985467,
+      "ttft_ms": 385.0707745878026,
+      "ttft_max_ms": 385.79203200060874,
+      "tokens": 1024,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 701.2325736828197,
+      "decode_tok_s": 986.9585518996255,
+      "ttft_ms": 390.7464265357703,
+      "ttft_max_ms": 391.064380062744,
+      "tokens": 1024,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 722.6628323219833,
+      "decode_tok_s": 1014.3756225604708,
+      "ttft_ms": 346.61797754233703,
+      "ttft_max_ms": 388.4851199109107,
+      "tokens": 1024,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 714.4238281631917,
+      "decode_tok_s": 1034.638435492075,
+      "ttft_ms": 324.1095219855197,
+      "ttft_max_ms": 389.7561590420082,
+      "tokens": 1008,
+      "prompt_tokens": 3450
+     }
+    ]
+   },
+   "16": {
+    "tok_s": 937.0846859992099,
+    "decode_tok_s": 1421.2782216732703,
+    "ttft_ms": 661.7149774683639,
+    "ttft_max_ms": 803.1830390682444,
+    "tok_s_range": [
+     918.6303260830329,
+     943.3819250220297
+    ],
+    "rounds": [
+     {
+      "tok_s": 918.6303260830329,
+      "decode_tok_s": 1377.6707220262842,
+      "ttft_ms": 657.8888950170949,
+      "ttft_max_ms": 799.4044231018052,
+      "tokens": 2026,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 943.3819250220297,
+      "decode_tok_s": 1421.2782216732703,
+      "ttft_ms": 605.4326249868609,
+      "ttft_max_ms": 803.1830390682444,
+      "tokens": 2048,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 918.8493304029467,
+      "decode_tok_s": 1422.9722467443771,
+      "ttft_ms": 661.7149774683639,
+      "ttft_max_ms": 802.8295509284362,
+      "tokens": 2048,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 937.0846859992099,
+      "decode_tok_s": 1395.0093069944378,
+      "ttft_ms": 739.1059354995377,
+      "ttft_max_ms": 808.8035020045936,
+      "tokens": 2048,
+      "prompt_tokens": 3450
+     },
+     {
+      "tok_s": 942.9355054829492,
+      "decode_tok_s": 1423.8318209085255,
+      "ttft_ms": 742.3057490377687,
+      "ttft_max_ms": 814.2605740576982,
+      "tokens": 2048,
+      "prompt_tokens": 3450
+     }
+    ]
+   }
+  },
+  "vram_mib": null,
+  "qwen_peak": 16.0,
+  "clean": true,
+  "sample": "The sea stretched out endlessly, a vast expanse of blue meeting the sky at a distant horizon. It was a calm day, with gentle waves lapping against the shore. The sand was soft and golden, warm underfoot. Seagulls cried overhead, diving and wheeling in the air. The sun hung high, casting a bright light that sparkled on the water's surface. Small crabs scuttled across the wet sand near the water's edge, seeking refuge in the shells. The air smelled of salt and seaweed. It was a peaceful scene, typical of a quiet coastal afternoon.\n\nThe people of the village"
+ }
+}
