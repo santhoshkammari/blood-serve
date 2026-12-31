@@ -155,7 +155,7 @@ priv fn out_program() -> str {
     body.push("add.u32 %r31, %r31, 1;\nsetp.ne.u32 %p2, %r31, 4;\n@%p2 bra gho_k;\n")
     body.push("mul.rn.f32 %f30, %f30, ${quarter_hex()};\n")
     body.push("mul.wide.u32 %d33, %r21, 8192;\nmul.wide.u32 %d34, %r20, 4;\nadd.u64 %d33, %d33, %d34;\nadd.u64 %d33, %d33, %d2;\n")
-    body.push("st.global.f32 [%d33], %f0;\n")
+    body.push("st.global.f32 [%d33], %f30;\n")
     blood_serve.ptx.kernel("gh_out", 4, body)
 }
 
