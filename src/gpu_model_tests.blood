@@ -53,8 +53,20 @@ test "gpu layers match the CPU path on prompt 0" {
                         den += xc[t * wide + j] * xc[t * wide + j]
                     }
                     let rel = num.sqrt() / den.sqrt()
-                    assert rel < 1.0e-3
+                    std.os.print("layer $phys token $t rel=$rel\n")?
                     if rel > worst { worst = rel }
+                }
+                for j in 0..8 { std.os.print("layer $phys ch $j: gpu=${xg[j]} cpu=${xc[j]}\n")? }
+                for t in 0..n {
+                    let num: f32 = 0.0
+                    let den: f32 = 0.0
+                    for j in 0..wide {
+                        let d = xg[t * wide + j] - xc[t * wide + j]
+                        num += d * d
+                        den += xc[t * wide + j] * xc[t * wide + j]
+                    }
+                    let rel = num.sqrt() / den.sqrt()
+                    assert rel < 1.0e-3
                 }
                 // The timing: which program took the most.
                 let big_name = ""
@@ -66,6 +78,82 @@ test "gpu layers match the CPU path on prompt 0" {
                 for (name, ns) in res.parts { std.os.print("  $name $ns\n")? }
             }
             std.os.print("all five layers match the CPU within 1e-3\n")?
+        }
+    }
+}
+
+/// The isolation test: the layer 0 attn mixer alone, GPU programs against `q4moe.mix_all`.
+test "gpu mixer alone matches cpu mix on layer 0" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        let ids: [u32] = [760, 6511, 314, 9338, 369]
+        let n = ids.len()
+        let m = blood_serve.q4.bind_model(files, 1)?
+        let x0 = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4)?
+        let b = m.blocks[0]
+        let st = q4moe.Scratch.new()
+        let outc = Vec.filled(n * 2048, 0.0f32)
+        let logc = Vec.filled(n * 4, 0.0f32)
+        q4moe.mix_all(b.attn.view(), x0, mut st, mut outc, mut logc, 4)
+        let cuda = blood_serve.cuda.Cuda.open(programs())?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let l = load(files, m, 0, 32)?
+            blood_serve.gpu.Accelerator.write_floats(l.x, x0)?
+            mix_only(l, false, n)?
+            let outg = Vec.filled(n * 2048, 0.0f32)
+            read(l.mixed, mut outg)?
+            let logg = Vec.filled(n * 4, 0.0f32)
+            read(l.logits, mut logg)?
+            let ug = Vec.filled(n * 8192, 0.0f32)
+            read(l.U, mut ug)?
+            let pg = Vec.filled(n * 32, 0.0f32)
+            read(l.partials, mut pg)?
+            free(l)
+            // The expected U: each stream RMS-normalised on its own with the gain norm.
+            let want_u = Vec.filled(n * 8192, 0.0f32)
+            for t in 0..n {
+                for k in 0..4 {
+                    forward.rms_norm(x0[t * 8192 + k * 2048..t * 8192 + (k + 1) * 2048], b.attn.norm[k * 2048..(k + 1) * 2048], q4moe.EPS, mut want_u.slice_mut(t * 8192 + k * 2048, t * 8192 + (k + 1) * 2048))
+                }
+            }
+            let wsum: f32 = 0.0
+            let gsum: f32 = 0.0
+            for i in 0..n * 8192 {
+                let d = ug[i] - want_u[i]
+                wsum += d * d
+                gsum += want_u[i] * want_u[i]
+            }
+            std.os.print("U relrms=${(wsum / (n * 8192).to_f32()).sqrt() / (gsum / (n * 8192).to_f32()).sqrt()}\n")?
+            for i in 0..6 { std.os.print("U t0ch$i: gpu=${ug[i]} cpu=${want_u[i]}\n")? }
+            // The per-stream sum of squares both sides use for the scale.
+            for t in 0..n {
+                for k in 0..4 {
+                    let s: f32 = 0.0
+                    for j in 0..2048 { let v = x0[t * 8192 + k * 2048 + j]; s += v * v }
+                    std.os.print("t$t s$k: cpu_sum=$s gpu_part0=${pg[t * 32 + k * 8]} part1=${pg[t * 32 + k * 8 + 1]}\n")?
+                }
+                if t > 0 { break }
+            }
+            let worst: f32 = 0.0
+            for i in 0..n * 2048 {
+                let d = outg[i] - outc[i]
+                let r = (d * d) / (outc[i] * outc[i] + 1.0e-12)
+                if r > worst { worst = r }
+            }
+            std.os.print("mixed worst rel2=$worst\n")?
+            for i in 0..8 { std.os.print("mixed t0ch$i: gpu=${outg[i]} cpu=${outc[i]}\n")? }
+            let wl: f32 = 0.0
+            for i in 0..n * 4 {
+                let d = logg[i] - logc[i]
+                let r = (d * d) / (logc[i] * logc[i] + 1.0e-12)
+                if r > wl { wl = r }
+            }
+            std.os.print("logits worst rel2=$wl\n")?
+            for i in 0..n * 4 { std.os.print("logit[$i]: gpu=${logg[i]} cpu=${logc[i]}\n")? }
+            assert worst < 1.0e-5
+            assert wl < 1.0e-5
         }
     }
 }

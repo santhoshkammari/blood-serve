@@ -62,7 +62,7 @@ priv fn sigmoid(a: u64, b: u64) -> str {
 priv fn part_program() -> str {
     let body = blood_serve.ptx.place("32", "%r2")
     body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
-    body.push("mul.wide.u32 %d30, %r26, 2048;\nmul.wide.u32 %d31, %r27, 256;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
     body.push("mul.wide.u32 %d31, %r21, 32768;\nadd.u64 %d30, %d30, %d31;\nadd.u64 %d30, %d30, %d0;\n")
     body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngmp_sq:\n")
     body.push("ld.global.f32 %f31, [%d30];\nfma.rn.f32 %f31, %f31, %f31, %f30;\nadd.u64 %d30, %d30, 4;\n")
@@ -79,7 +79,7 @@ priv fn part_program() -> str {
 priv fn apply_program() -> str {
     let body = blood_serve.ptx.place("32", "%r4")
     body.push("shr.u32 %r26, %r20, 3;\nand.b32 %r27, %r20, 7;\n")
-    body.push("mul.wide.u32 %d30, %r26, 2048;\nmul.wide.u32 %d31, %r27, 256;\nadd.u64 %d30, %d30, %d31;\n")
+    body.push("mul.wide.u32 %d30, %r26, 8192;\nmul.wide.u32 %d31, %r27, 1024;\nadd.u64 %d30, %d30, %d31;\n")
     body.push("mul.wide.u32 %d32, %r21, 32768;\nadd.u64 %d30, %d30, %d32;\n") // channel offset
     body.push("mul.wide.u32 %d31, %r21, 128;\nmul.wide.u32 %d32, %r26, 32;\nadd.u64 %d31, %d31, %d32;\nadd.u64 %d31, %d31, %d2;\n")
     body.push("mov.f32 %f30, 0f00000000;\nmov.u32 %r31, 0;\ngmp_sum:\n")
@@ -302,6 +302,13 @@ pub fn load(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nma
     }
     blood_serve.gpu.Accelerator.write_floats(l.x, Vec.filled(nmax * WIDE, 0.0f32))?
     l
+}
+
+/// Runs just the layer's hyper-connection mixer (`ffn` picks the second one), leaving `l.x`
+/// alone. Debug aid: compare `l.mixed` and `l.logits` against `q4moe.mix_all` on the host.
+pub fn mix_only(l: Layer, ffn: bool, n: u64) needs { blood_serve.gpu.Accelerator, std.sys.Clock } fails { blood_serve.gpu.GpuError } {
+    let parts: Vec<(str, u64)> = []
+    mix(l, if ffn { l.ffn_mix } else { l.attn_mix }, n, mut parts)?
 }
 
 /// What `run` gives back: the wall-clock nanoseconds of the whole call and the nanoseconds of
