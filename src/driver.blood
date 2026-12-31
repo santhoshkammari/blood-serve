@@ -205,6 +205,11 @@ pub layer Nvidia(c: Cuda): blood_serve.gpu.Accelerator needs { Driver } {
         for (n, f) in c.programs {
             if n != name { continue }
             // The driver copies what the program takes before it returns, so the next one can use the same memory.
+            // A program may declare more parameters than this launch passes (the single-sequence
+            // attn programs take a mode flag last); those slots must read as zero, not as the
+            // previous launch's leftovers, so the whole value region is zeroed first.
+            let zeroes = Vec.filled(MOST_ARGS, 0u64)
+            let _ = Driver.copy(c.args, zeroes.view_of(), MOST_ARGS * 8)
             let _ = Driver.copy(c.args, args, args.len() * 8)
             check("starting $name", Driver.launch(c.launch, f, groups.0.to_u32(), groups.1.to_u32(), 1, threads.0.to_u32(), threads.1.to_u32(), 1, 0, 0, c.args + MOST_ARGS * 8, 0))?
             return

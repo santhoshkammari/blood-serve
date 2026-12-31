@@ -223,6 +223,15 @@ pub struct MixerDev {
     pub norm: u64,
 }
 
+/// The per-sequence state a windowed pass carries between layer loads: everything that must
+/// outlive the weights. The engine owns every buffer; a carried layer never frees them.
+pub struct Carry {
+    pub hist: u64,
+    pub mat: u64,
+    pub cache: Option<blood_serve.ptx_attn.Cache>,
+    pub attn_len: u64,
+}
+
 /// One decoder layer on the GPU: the weights of the two mixers, the branch (GDN device state or
 /// a fresh host attention cache), the PLE state for layer 1, the MoE weights, and the
 /// activation buffers the programs share. The residual `x` is the layer's input and output; it
@@ -251,6 +260,9 @@ pub struct Layer {
     pub logits: u64,
     pub branch: u64,
     pub nmax: u64,
+    /// `true` when this layer was loaded by `load_carry`: its attention cache belongs to the
+    /// caller, so `free` keeps it.
+    pub carried: bool,
     priv allocs: Vec<u64>,
 }
 
@@ -341,12 +353,98 @@ pub fn load(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nma
         mixed: take(mut allocs, nmax * D * 4)?,
         logits: take(mut allocs, nmax * STREAMS * 4)?,
         branch: take(mut allocs, nmax * D * 4)?,
-        nmax, allocs,
+        nmax, carried: false, allocs,
     }
     blood_serve.gpu.Accelerator.write_floats(l.x, Vec.filled(nmax * WIDE, 0.0f32))?
     l
 }
 
+/// Like `load`, but the per-sequence state is the caller's and survives the layer: the GDN
+/// state buffers are the given addresses (`ptxgdn.init_with_state` keeps them out of the
+/// layer's allocations, so `free` leaves them), the attention cache and its length come from
+/// `carry`, and the layer is marked carried so `free` keeps the cache. The PLE history ring
+/// starts empty; the engine restores it around the run.
+pub fn load_carry(files: blood_serve.st.Files, m: blood_serve.q4.Model, phys: u64, nmax: u64, carry: Carry) -> Layer
+    needs { blood_serve.gpu.Accelerator }
+    fails { blood_serve.gpu.GpuError, blood_serve.st.Err, attention.Error } {
+    let allocs: Vec<u64> = []
+    let b = m.blocks[phys]
+    let rec = phys % 4 != 3
+    let lp = "model.language_model.layers.$phys.attn_hyper_connection"
+    let mp = "model.language_model.layers.$phys.mlp_hyper_connection"
+    let gdn: Option<blood_serve.ptxgdn.Dev> = if rec { .Some(blood_serve.ptxgdn.init_with_state(files, phys, nmax, carry.hist, carry.mat)?) } else { .None }
+    // The full-attention half: weights, rope table, the carried cache and fresh scratch.
+    let aw: Option<blood_serve.ptx_attn.Weights> = .None
+    let rope: u64 = 0
+    let gc: Option<blood_serve.ptx_attn.Cache> = .None
+    let scr: Option<AttnScratch> = .None
+    if !rec {
+        let (w, r) = blood_serve.ptx_attn.setup(files, phys, nmax) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+        let H = blood_serve.ptx_attn.HEADS
+        let HD = blood_serve.ptx_attn.HEAD
+        let s = AttnScratch {
+            qfull: take(mut allocs, nmax * blood_serve.ptx_attn.QROWS * 4)?,
+            ktmp: take(mut allocs, nmax * blood_serve.ptx_attn.KROWS * 4)?,
+            iqraw: take(mut allocs, nmax * blood_serve.ptx_attn.IQKROWS * 4)?,
+            qn: take(mut allocs, nmax * H * HD * 4)?,
+            iqbuf: take(mut allocs, nmax * blood_serve.ptx_attn.IDX_HEADS * blood_serve.ptx_attn.IDX_HEAD * 4)?,
+            att: take(mut allocs, nmax * H * HD * 4)?,
+            probs: take(mut allocs, nmax * H * nmax * 4)?,
+            pmax: take(mut allocs, nmax * H * 4)?,
+        }
+        aw = .Some(w)
+        rope = r
+        gc = carry.cache
+        scr = .Some(s)
+    }
+    let ple = blood_serve.ple.State.new()
+    let ple_dev: Option<blood_serve.ptxple.Dev> = if phys == m.ple_at {
+        .Some(blood_serve.ptxple.init(m.ple.weights)?)
+    } else {
+        .None
+    }
+    let experts = q4moe.Moe {
+        router: b.router, gate: b.gate, up: b.up, down: b.down,
+        shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
+    }
+    let moe = blood_serve.ptx_moe.upload(experts)?
+    let bufs = blood_serve.ptx_moe.buffers(nmax, nmax * blood_serve.ptx_moe.TOP)?
+    let attn_mix = MixerDev {
+        down_a: take(mut allocs, RANK * WIDE * 2)?,
+        down_b: take(mut allocs, STREAMS * WIDE * 2)?,
+        up: take(mut allocs, WIDE * RANK * 2)?,
+        norm: take(mut allocs, WIDE * 4)?,
+    }
+    let ffn_mix = MixerDev {
+        down_a: take(mut allocs, RANK * WIDE * 2)?,
+        down_b: take(mut allocs, STREAMS * WIDE * 2)?,
+        up: take(mut allocs, WIDE * RANK * 2)?,
+        norm: take(mut allocs, WIDE * 4)?,
+    }
+    blood_serve.gpu.Accelerator.write(attn_mix.down_a, raw(files, "$lp.input_mix_weight_down.weight")?)?
+    blood_serve.gpu.Accelerator.write(attn_mix.down_b, raw(files, "$lp.block_inject_weight.weight")?)?
+    blood_serve.gpu.Accelerator.write(attn_mix.up, raw(files, "$lp.input_mix_weight_up.weight")?)?
+    blood_serve.gpu.Accelerator.write_floats(attn_mix.norm, gain(files, "$lp.hc_norm.weight", WIDE)?)?
+    blood_serve.gpu.Accelerator.write(ffn_mix.down_a, raw(files, "$mp.input_mix_weight_down.weight")?)?
+    blood_serve.gpu.Accelerator.write(ffn_mix.down_b, raw(files, "$mp.block_inject_weight.weight")?)?
+    blood_serve.gpu.Accelerator.write(ffn_mix.up, raw(files, "$mp.input_mix_weight_up.weight")?)?
+    blood_serve.gpu.Accelerator.write_floats(ffn_mix.norm, gain(files, "$mp.hc_norm.weight", WIDE)?)?
+    let l = Layer {
+        phys, recurrent: rec, gdn, attn_w: aw, attn_rope: rope, attn_gcache: gc, attn_len: carry.attn_len, attn_scr: scr,
+        ple_state: ple, ple_dev, moe, moe_bufs: bufs, attn_mix, ffn_mix,
+        x: take(mut allocs, nmax * WIDE * 4)?,
+        U: take(mut allocs, nmax * WIDE * 4)?,
+        partials: take(mut allocs, nmax * 128 * 4)?,
+        sbuf: take(mut allocs, nmax * RANK * 4)?,
+        gate: take(mut allocs, nmax * WIDE * 4)?,
+        mixed: take(mut allocs, nmax * D * 4)?,
+        logits: take(mut allocs, nmax * STREAMS * 4)?,
+        branch: take(mut allocs, nmax * D * 4)?,
+        nmax, carried: true, allocs,
+    }
+    blood_serve.gpu.Accelerator.write_floats(l.x, Vec.filled(nmax * WIDE, 0.0f32))?
+    l
+}
 /// Runs just the layer's hyper-connection mixer (`ffn` picks the second one), leaving `l.x`
 /// alone. Debug aid: compare `l.mixed` and `l.logits` against `q4moe.mix_all` on the host.
 pub fn mix_only(l: Layer, ffn: bool, n: u64) needs { blood_serve.gpu.Accelerator, std.sys.Clock } fails { blood_serve.gpu.GpuError } {
@@ -505,11 +603,13 @@ pub fn read(at: u64, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails
 }
 
 /// Releases everything `load` reserved, the GDN state, the attention cache and the MoE weights
-/// included.
+/// included. A carried layer (`load_carry`) keeps what the caller owns: its attention cache.
 pub fn free(l: Layer) needs { blood_serve.gpu.Accelerator } {
     if l.gdn is .Some(d) { blood_serve.ptxgdn.free(d) }
     if l.ple_dev is .Some(d) { blood_serve.ptxple.free(d) }
-    if l.attn_gcache is .Some(cch) { for at in [cch.k, cch.v, cch.raw, cch.pooled] { blood_serve.gpu.Accelerator.release(at) } }
+    if !l.carried {
+        if l.attn_gcache is .Some(cch) { for at in [cch.k, cch.v, cch.raw, cch.pooled] { blood_serve.gpu.Accelerator.release(at) } }
+    }
     if l.attn_w is .Some(w) {
         for at in [w.q, w.k, w.v, w.o, w.q_norm, w.k_norm, w.iqk, w.iq_norm, w.ik_norm] { blood_serve.gpu.Accelerator.release(at) }
         blood_serve.gpu.Accelerator.release(l.attn_rope)

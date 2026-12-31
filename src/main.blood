@@ -81,6 +81,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         let ids = if args.len() > 2 { args[2] } else { "760,6511,314,9338,369" }
         return provide { std.tasks.PoolTasks } { seqcheck(dir, ids) }
     }
+    if args.len() > 0 && args[0] == "gpugen" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        let ids_arg = if args.len() > 2 { args[2] } else { "760,6511,314,9338,369" }
+        let n_new: u64 = if args.len() > 3 { parse_num(args[3]) } else { 8 }
+        return provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+            let head_prog: str = blood_serve.ptx_head.programs()
+            let model_all: str = try { blood_serve.gpu_model.programs()? } catch {
+                blood_serve.gpu.GpuError { why } => { say("gpu programs: $why\n"); return 1 }
+            }
+            let cut = blood_serve.ptx.HEAD.len()
+            head_prog.push(model_all[cut..])
+            let cuda = blood_serve.cuda.Cuda.open(head_prog) catch {
+                blood_serve.gpu.GpuError { why } => { say("gpu: $why\n"); return 1 }
+            }
+            provide { blood_serve.cuda.Nvidia(cuda) } { blood_serve.gpu_engine.gpugen(dir, ids_arg, n_new) }
+        }
+    }
     if args.len() > 0 && args[0] == "generate" {
         let dir = "/disk1/models/Qwen4-35B-A3B"
         let prompt = ""
