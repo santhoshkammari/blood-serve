@@ -1,0 +1,100 @@
+/// `forward.Mat` implementations that read BF16 rows straight out of the mapped safetensors
+/// shards, so the CPU forward pass never materialises a weight in RAM. Transformers stores every
+/// 2-D weight `[out, in]` row-major (one row per output), which is exactly the `Mat` contract, so
+/// the plain case needs no transpose. The fused expert `gate_up` and the concatenated
+/// `down_inject` need the two strided views below. See THIRD_PARTY.md for the `Mat` trait source.
+namespace blood_serve.mats
+
+/// The BF16 value at byte offset `at` of `data` (low byte then high byte, little-endian).
+priv fn bf16(data: [u8], at: u64) -> f32 {
+    let lo = data[at].to_u32()
+    let hi = data[at + 1].to_u32()
+    std.f32.from_bits((hi << 24) | (lo << 16))
+}
+
+/// A row-major `[outputs, inputs]` BF16 tensor: `data` is the tensor's own bytes (a borrow of the
+/// shard), `at` is unused (kept at 0), each row is `inputs` BF16 values wide.
+@derive(Copy)
+pub struct BF16 {
+    pub data: [u8],
+    pub inputs: u64,
+    pub outputs: u64,
+}
+
+impl forward.Mat for BF16 {
+    fn inputs(w: BF16) -> u64 { w.inputs }
+    fn outputs(w: BF16) -> u64 { w.outputs }
+    fn rows(w: BF16, x: [f32], first: u64, mut out: [f32]) {
+        let n = w.inputs
+        let base = w.data
+        for j in 0..out.len() {
+            let row = (first + j) * n * 2
+            let s: f32 = 0.0
+            for i in 0..n { s += bf16(base, row + i * 2) * x[i] }
+            out[j] = s
+        }
+    }
+}
+
+/// One expert's slice of a fused `gate_up` tensor stored `[experts, 2*ff, d]`: expert `e`'s gate
+/// is physical rows `[e*2*ff, e*2*ff+ff)` and its up is `[e*2*ff+ff, (e+1)*2*ff)`. Logically the
+/// q4moe part sees expert `e` at rows `[e*ff, (e+1)*ff)`, so logical row `r` maps to physical row
+/// `(r/ff)*2*ff + block + (r%ff)` where `block` is 0 for gate and `ff` for up. `inputs` is `d`.
+@derive(Copy)
+pub struct ExpertFused {
+    pub data: [u8],
+    pub inputs: u64,
+    pub ff: u64,
+    pub block: u64,
+    pub outputs: u64,
+}
+
+impl forward.Mat for ExpertFused {
+    fn inputs(w: ExpertFused) -> u64 { w.inputs }
+    fn outputs(w: ExpertFused) -> u64 { w.outputs }
+    fn rows(w: ExpertFused, x: [f32], first: u64, mut out: [f32]) {
+        let n = w.inputs
+        let ff = w.ff
+        let base = w.data
+        for j in 0..out.len() {
+            let r = first + j
+            let phys = (r / ff) * 2 * ff + w.block + (r % ff)
+            let row = phys * n * 2
+            let s: f32 = 0.0
+            for i in 0..n { s += bf16(base, row + i * 2) * x[i] }
+            out[j] = s
+        }
+    }
+}
+
+/// Two BF16 tensors stacked along the output axis: rows `[0, a.outputs)` come from `a`, rows
+/// `[a.outputs, a.outputs+b.outputs)` from `b`. Both must have the same `inputs`. Used for the
+/// hyper-connection `down_inject`, which the checkpoint splits into a rank part and a per-stream
+/// injection part.
+@derive(Copy)
+pub struct Concat2 {
+    pub a: BF16,
+    pub b: BF16,
+}
+
+impl forward.Mat for Concat2 {
+    fn inputs(w: Concat2) -> u64 { w.a.inputs }
+    fn outputs(w: Concat2) -> u64 { w.a.outputs + w.b.outputs }
+    fn rows(w: Concat2, x: [f32], first: u64, mut out: [f32]) {
+        let split = w.a.outputs
+        for j in 0..out.len() {
+            let r = first + j
+            if r < split {
+                let row = r * w.a.inputs * 2
+                let s: f32 = 0.0
+                for i in 0..w.a.inputs { s += bf16(w.a.data, row + i * 2) * x[i] }
+                out[j] = s
+            } else {
+                let row = (r - split) * w.b.inputs * 2
+                let s: f32 = 0.0
+                for i in 0..w.b.inputs { s += bf16(w.b.data, row + i * 2) * x[i] }
+                out[j] = s
+            }
+        }
+    }
+}

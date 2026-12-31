@@ -1,0 +1,51 @@
+/// Tests for the BF16 Mat views: plain rows, the fused expert stride and the concat.
+namespace blood_serve.mats
+
+/// A one-element output buffer, written by `rows`.
+priv fn run1<M: forward.Mat>(m: M, x: [f32], first: u64) -> f32 {
+    let out = Vec.filled(1, 0.0f32)
+    m.rows(x, first, mut out)
+    out[0]
+}
+
+test "BF16 rows are row-major dot products" {
+    // [1,2], [3,4]; x = [1,1]; row0 -> 3, row1 -> 7.
+    let data: [u8] = [0x80, 0x3F, 0x00, 0x40, 0x40, 0x40, 0x80, 0x40]
+    let w = BF16 { data, inputs: 2, outputs: 2 }
+    let x: [f32] = [1.0, 1.0]
+    assert w.inputs() == 2
+    assert w.outputs() == 2
+    assert run1(w, x, 0) == 3.0f32
+    assert run1(w, x, 1) == 7.0f32
+}
+
+test "ExpertFused maps logical gate and up rows to the fused tensor" {
+    // experts=2, ff=1, d=2. Physical rows: e0gate[1,1] e0up[2,2] e1gate[3,3] e1up[4,4].
+    let data: [u8] = [
+        0x80, 0x3F, 0x80, 0x3F, // 1,1
+        0x00, 0x40, 0x00, 0x40, // 2,2
+        0x40, 0x40, 0x40, 0x40, // 3,3
+        0x80, 0x40, 0x80, 0x40, // 4,4
+    ]
+    let x: [f32] = [1.0, 1.0]
+    let gate = ExpertFused { data, inputs: 2, ff: 1, block: 0, outputs: 2 }
+    let up = ExpertFused { data, inputs: 2, ff: 1, block: 1, outputs: 2 }
+    assert gate.outputs() == 2
+    assert run1(gate, x, 0) == 2.0f32 // e0 gate [1,1].x
+    assert run1(gate, x, 1) == 6.0f32 // e1 gate [3,3].x
+    assert run1(up, x, 0) == 4.0f32 // e0 up [2,2].x
+    assert run1(up, x, 1) == 8.0f32 // e1 up [4,4].x
+}
+
+test "Concat2 stacks two tensors along the output axis" {
+    let adata: [u8] = [0xA0, 0x40, 0xA0, 0x40] // 5,5  (5.0 = 0x40A0)
+    let bdata: [u8] = [0xC0, 0x40, 0xC0, 0x40] // 6,6  (6.0 = 0x40C0)
+    let a = BF16 { data: adata, inputs: 2, outputs: 1 }
+    let b = BF16 { data: bdata, inputs: 2, outputs: 1 }
+    let c = Concat2 { a, b }
+    let x: [f32] = [1.0, 1.0]
+    assert c.inputs() == 2
+    assert c.outputs() == 2
+    assert run1(c, x, 0) == 10.0f32 // a row [5,5].x
+    assert run1(c, x, 1) == 12.0f32 // b row [6,6].x
+}
