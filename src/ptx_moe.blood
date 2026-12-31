@@ -17,7 +17,8 @@ pub const TOP: u64 = 8
 const ZERO: str = "0f00000000"
 const ONE: str = "0f3F800000"
 const NEG_INF: str = "0fFF800000"
-const NEG_LOG2E: str = "0fBF38AA3B"
+const LOG2E: str = "0f3FB8AA3B"
+const NEG_LOG2E: str = "0fBFB8AA3B"
 const MIN_SUM: str = "0f38800000"
 
 /// A BF16 at byte address `%d` into FP32 register `%f<hi>`, through register `%h<hi>`.
@@ -78,7 +79,7 @@ fn route() -> str {
     b.push("setp.gt.f32 %p3, %f1, %f3;\n@%p3 mov.f32 %f3, %f1;\nadd.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra smx;\n")
     b.push("mov.f64 %g0, 0d0000000000000000;\nmov.u32 %r62, 0;\nsme:\n")
     b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\n")
-    b.push("sub.f32 %f1, %f1, %f3;\nmul.f32 %f1, %f1, $NEG_LOG2E;\nex2.approx.f32 %f1, %f1;\nst.global.f32 [%d43], %f1;\n")
+    b.push("sub.f32 %f1, %f1, %f3;\nmul.f32 %f1, %f1, $LOG2E;\nex2.approx.f32 %f1, %f1;\nst.global.f32 [%d43], %f1;\n")
     b.push("cvt.f64.f32 %g1, %f1;\nadd.rn.f64 %g0, %g0, %g1;\nadd.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra sme;\n")
     b.push("mov.f64 %g1, 0d3FF0000000000000;\ndiv.rn.f64 %g1, %g1, %g0;\ncvt.rn.f32.f64 %f10, %g1;\n")
     b.push("mov.u32 %r62, 0;\nsms:\n")
@@ -164,35 +165,8 @@ fn blend() -> str {
     blood_serve.ptx.kernel("blend", 6, b)
 }
 
-/// A probe for debugging: `%d0` x, `%d1` router (BF16), `%d2` out (f32 x 4): out[0] = x[0],
-/// out[1] = bf16 w[0][0], out[2] = x[0] * w[0][0], out[3] = the full expert-0 dot product.
-fn probe() -> str {
-    let b = "ld.global.f32 %f0, [%d0];\nst.global.f32 [%d2], %f0;\n"
-    b.push("${bf16(60, "%d1", 0)}mov.b32 %f1, %r60;\nst.global.f32 [%d2+4], %f1;\n")
-    b.push("mul.rn.f32 %f2, %f0, %f60;\nst.global.f32 [%d2+8], %f2;\n")
-    b.push("mov.u64 %d50, %d1;\nmov.u64 %d51, %d0;\n")
-    b.push("mov.f32 %f0, $ZERO;\n${doloop("pb", 2048, dot1(0, "%d1", "%d0"))}st.global.f32 [%d2+12], %f0;\n")
-    b.push("add.u64 %d41, %d50, 4096;\nmov.u64 %d42, %d51;\nmov.f32 %f10, $ZERO;\n${doloop("q1", 2048, dot1(10, "%d41", "%d42"))}st.global.f32 [%d2+16], %f10;\n")
-    b.push("add.u64 %d41, %d50, 8192;\nmov.u64 %d42, %d51;\nmov.f32 %f10, $ZERO;\n${doloop("q2", 2048, dot1(10, "%d41", "%d42"))}st.global.f32 [%d2+20], %f10;\n")
-    b.push("add.u64 %d41, %d50, 12288;\nmov.u64 %d42, %d51;\nmov.f32 %f10, $ZERO;\n${doloop("q3", 2048, dot1(10, "%d41", "%d42"))}st.global.f32 [%d2+24], %f10;\n")
-    blood_serve.ptx.kernel("probe", 3, b)
-}
-
-/// Debug: route's expert dot-product loop alone, no softmax: `%d0` x, `%d1` router, `%d2` out,
-/// `%r3` tokens. Stores the 256 raw logits.
-fn rdot() -> str {
-    let b = "mov.u32 %r20, %ctaid.x;\nsetp.ge.u32 %p0, %r20, %r3;\n@%p0 ret;\n"
-    b.push("mul.wide.u32 %d40, %r20, 8192;\nadd.u64 %d40, %d0, %d40;\nmul.wide.u32 %d44, %r20, 1024;\nadd.u64 %d44, %d2, %d44;\n")
-    b.push("mov.u32 %r62, 0;\nel2:\n")
-    b.push("mul.wide.u32 %d41, %r62, 4096;\nadd.u64 %d41, %d1, %d41;\nmov.u64 %d42, %d40;\nmov.f32 %f0, $ZERO;\n")
-    b.push("${doloop("rd", 2048, dot1(0, "%d41", "%d42"))}")
-    b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nst.global.f32 [%d43], %f0;\n")
-    b.push("add.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra el2;\n")
-    blood_serve.ptx.kernel("rdot", 4, b)
-}
-
 /// Every program of this file, with the usual header.
-pub fn programs() -> str { "${blood_serve.ptx.HEAD}${route()}${gateup()}${down()}${shared_gateup()}${shared_down()}${blend()}${probe()}${rdot()}" }
+pub fn programs() -> str { "${blood_serve.ptx.HEAD}${route()}${gateup()}${down()}${shared_gateup()}${shared_down()}${blend()}" }
 
 /// One batch's (token, expert) pairs, grouped by expert: counting sort over the router's choices,
 /// so every expert's tokens sit together and the gate/up/down programs walk them in order.
@@ -254,29 +228,32 @@ pub struct Bufs {
     pub out: u64,
 }
 
-/// Reserves the scratch of `tokens` tokens and `n_pairs` pairs.
+/// Reserves the scratch of `tokens` tokens and `n_pairs` pairs: every region at its exact byte
+/// size, no overlaps. `x` is `tokens * 2048` F32, `act`/`act_s` 512 wide, `y`/`sh`/`out` 2048 wide.
 pub fn buffers(tokens: u64, n_pairs: u64) -> Bufs needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     let wide = tokens * 8192
+    let lists = n_pairs * 4
     let act = n_pairs * 2048
     let y = n_pairs * 8192
-    let lists = n_pairs * 4
-    let total = wide * 4 + tokens * 1024 + tokens * 32 * 2 + tokens * 4 + lists * 4 + act * 4 + y * 4 + tokens * 2048 * 4 + wide * 4
+    let base = wide + tokens * 1024 + tokens * 68
+    let act_at = base + lists * 3 + tokens * 32
+    let total = act_at + act + y + tokens * 2048 + tokens * 8192 * 2
     let at = blood_serve.gpu.Accelerator.reserve(total)?
     Bufs {
         x: at,
-        logits: at + wide * 4,
-        order: at + wide * 4 + tokens * 1024,
-        weights: at + wide * 4 + tokens * 1024 + tokens * 32,
-        g: at + wide * 4 + tokens * 1024 + tokens * 64,
-        pairs_e: at + wide * 4 + tokens * 1024 + tokens * 68,
-        pairs_t: at + wide * 4 + tokens * 1024 + tokens * 68 + lists,
-        pair_w: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 2,
-        tok_list: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 3,
-        act: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4,
-        y: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4 + act * 4,
-        act_s: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4 + act * 4 + y * 4,
-        sh: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4 + act * 4 + y * 4 + tokens * 2048,
-        out: at + wide * 4 + tokens * 1024 + tokens * 68 + lists * 4 + act * 4 + y * 4 + tokens * 2048 * 2,
+        logits: at + wide,
+        order: at + wide + tokens * 1024,
+        weights: at + wide + tokens * 1024 + tokens * 32,
+        g: at + wide + tokens * 1024 + tokens * 64,
+        pairs_e: at + base,
+        pairs_t: at + base + lists,
+        pair_w: at + base + lists * 2,
+        tok_list: at + base + lists * 3,
+        act: at + act_at,
+        y: at + act_at + act,
+        act_s: at + act_at + act + y,
+        sh: at + act_at + act + y + tokens * 2048,
+        out: at + act_at + act + y + tokens * 2048 + tokens * 8192,
     }
 }
 
