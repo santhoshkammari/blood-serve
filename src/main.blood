@@ -110,6 +110,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         }
         return provide { std.tasks.PoolTasks } { generate_cli(dir, prompt, max_tokens) }
     }
+    if args.len() > 0 && args[0] == "mtpcheck" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        return provide { std.tasks.PoolTasks } { mtpcheck(dir) }
+    }
     provide { std.Unsafe, blood_serve.cuda.Driver, std.os.Libc } {
         let program = "${blood_serve.ptx.HEAD}${hello_program()}"
         let cuda = blood_serve.cuda.Cuda.open(program) catch { e => { say("gpu: ${e.why}"); return 1 } }
@@ -612,4 +616,42 @@ fn seqcheck(dir: str, ids_arg: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.t
     for k in 0..5 { say("${ids5[k]}:${vals5[k]} ") }
     say("\n")
     0
+}
+
+
+/// One prompt: baseline `q4::generate` vs `generate_mtp`, both `n_new` tokens, from this run's
+/// own two passes (the recorded reference.json answers are wrong — their script fed the last
+/// prompt token twice). Prints draft stats; returns the mismatch count (0 = identical).
+fn mtp_one(files: blood_serve.st.Files, m: blood_serve.q4.Model, mw: blood_serve.q4.MtpModel,
+    name: str, ids: [u32], n_new: u64, workers: u64) -> u64 needs { std.os.Libc, std.tasks.Tasks } {
+    say("$name: baseline $n_new tokens\n")
+    let base: Vec<u32> = try { blood_serve.q4.generate(files, m, ids, n_new, workers)? }
+        catch { _ => { say("$name: baseline failed\n"); return 999999 } }
+    say("$name: mtp $n_new tokens\n")
+    let out = try { blood_serve.q4.generate_mtp(files, m, mw, ids, n_new, workers)? }
+        catch { _ => { say("$name: mtp failed\n"); return 999999 } }
+    let bad: u64 = 0
+    for i in 0..n_new {
+        if out.tokens[i] != base[i] {
+            if bad < 3 { say("$name: mismatch at $i: mtp=${out.tokens[i]} baseline=${base[i]}\n") }
+            bad += 1
+        }
+    }
+    let tpp = out.emitted.to_f32() / out.rounds.to_f32()
+    let dap = out.accepted.to_f32() / out.rounds.to_f32()
+    say("$name: rounds=${out.rounds} accepted=${out.accepted} emitted=${out.emitted} tok/pass=$tpp draft-accept/pass=$dap mismatches=$bad\n")
+    bad
+}
+
+/// MTP end-to-end check: two recorded prompts, 32 tokens each, baseline vs speculation.
+fn mtpcheck(dir: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let m = blood_serve.q4.bind_model(files, 40) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
+    let mw = blood_serve.q4.bind_mtp(files) catch { blood_serve.st.Err { why } => { say("bind mtp: $why\n"); return 1 } }
+    let p0: [u32] = [760, 6511, 314, 9338, 369]
+    let p1: [u32] = [727, 884, 2784, 11, 292, 1590, 198, 262, 460, 264, 478, 292, 271, 1302, 25078, 7, 17, 11, 220, 18, 578]
+    let bad0 = mtp_one(files, m, mw, "short_english", p0, 32, 4)
+    let bad1 = mtp_one(files, m, mw, "code", p1, 32, 4)
+    if bad0 == 0 && bad1 == 0 { say("mtp: PASS, tokens identical with and without prediction\n"); 0 } else { say("mtp: FAIL\n"); 1 }
 }

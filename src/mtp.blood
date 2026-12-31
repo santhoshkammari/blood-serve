@@ -1,0 +1,332 @@
+/// MTP (multi-token prediction) for Qwen4-35B-A3B: one full-attention draft layer sharing the
+/// main model's embedding table and lm_head. A draft row at position q pairs `embed(t_q)` with
+/// the wide residual `h_{q-1}` of the preceding position (zeros for q = 0), projects the pair per
+/// stream, runs the MTP decoder block, and feeds its own wide residual back as the next row's
+/// hidden input (vLLM scheme A). `catch_up` fills the draft attention cache with the prompt rows
+/// (attention branch only, no FFN or head); `step` runs one full draft row. `generate_mtp` drives
+/// the loop: draft three tokens, verify all four with the main model, keep the longest correct
+/// prefix, and roll the main and draft state back to the last committed position. The maths
+/// follows vLLM `qwen4_exp/nvidia/mtp.py`, transformers `MtpLayerHC`/`MtpModel`, and the
+/// llama.cpp-verified hemogoblin `eng-q4-nextn/draft.blood`.
+namespace blood_serve.q4
+
+/// The bound MTP weights: the two pre-projection norms, the embedding/hidden projections, the
+/// decoder block (shape-identical to a main full-attention block, so it reuses `Block` and
+/// `Indexed`), the final hyper-connection mixer (no block-inject rows), and the shared head.
+pub struct MtpModel {
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub e_proj: blood_serve.mats.AnyMat,
+    pub h_proj: blood_serve.mats.AnyMat,
+    pub block: Block,
+    pub indexed: Indexed,
+    pub head: Mix,
+    pub indexer: attention.Indexer,
+    pub embd: str,
+    pub output: blood_serve.mats.AnyMat,
+    pub used: u64,
+    pub eps: f32,
+}
+
+/// What one draft sequence keeps: the MTP attention KV cache (one slot, one sequence) and the
+/// MoE scratch. The MTP layer is full attention only, so there is no recurrent state.
+pub struct MtpState {
+    pub cache: attention.Cache,
+    pub scratch: q4moe.Scratch,
+}
+
+pub fn MtpState.new() -> MtpState fails { attention.Error } {
+    MtpState {
+        cache: attention.Cache.new(
+            attention.Config { embed: 2048, heads: 16, kv_heads: 2, head_size: 256, rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 },
+            1, 1)?,
+        scratch: q4moe.Scratch.new(),
+    }
+}
+
+/// Bind the MTP tensors. Same `BorrowedReturn` discipline as `bind_model`: view helpers get
+/// resolved `Loc`s, owned-Vec helpers may take names.
+pub fn bind_mtp(files: blood_serve.st.Files) -> MtpModel from { files } fails { blood_serve.st.Err } {
+    let lp = "mtp.layers.0.attn_hyper_connection"
+    let mp = "mtp.layers.0.mlp_hyper_connection"
+    let mlp = "mtp.layers.0.mlp"
+    let sa = "mtp.layers.0.self_attn"
+    let hm = "mtp.hyper_connection_mixer"
+    MtpModel {
+        enorm: floats_gain(files, "mtp.pre_fc_norm_embedding.weight", 2048)?,
+        hnorm: floats_gain(files, "mtp.pre_fc_norm_hidden.weight", 8192)?,
+        e_proj: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "mtp.fc_embedding.weight")?, 2048, 2048)?),
+        h_proj: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "mtp.fc_hidden.weight")?, 2048, 2048)?),
+        block: Block {
+            attn: Mix {
+                norm: floats_gain(files, "$lp.hc_norm.weight", 8192)?,
+                down: blood_serve.mats.AnyMat.Concat(blood_serve.mats.Concat2 {
+                    a: bf16_mat(files, blood_serve.st.loc(files, "$lp.input_mix_weight_down.weight")?, 8192, 256)?,
+                    b: bf16_mat(files, blood_serve.st.loc(files, "$lp.block_inject_weight.weight")?, 8192, 4)?,
+                }),
+                up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$lp.input_mix_weight_up.weight")?, 256, 8192)?),
+            },
+            ffn: Mix {
+                norm: floats_gain(files, "$mp.hc_norm.weight", 8192)?,
+                down: blood_serve.mats.AnyMat.Concat(blood_serve.mats.Concat2 {
+                    a: bf16_mat(files, blood_serve.st.loc(files, "$mp.input_mix_weight_down.weight")?, 8192, 256)?,
+                    b: bf16_mat(files, blood_serve.st.loc(files, "$mp.block_inject_weight.weight")?, 8192, 4)?,
+                }),
+                up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mp.input_mix_weight_up.weight")?, 256, 8192)?),
+            },
+            recurrent: false,
+            at: 0,
+            router: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.gate.weight")?, 2048, 256)?),
+            gate: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 0, 131072)?),
+            up: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 512, 131072)?),
+            down: blood_serve.mats.AnyMat.Dense(bf16_flat(files, blood_serve.st.loc(files, "$mlp.experts.down_proj")?, 512, 524288)?),
+            shared_router: floats(files, "$mlp.shared_expert_gate.weight", 2048)?,
+            shared_gate: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.gate_proj.weight")?, 2048, 512)?),
+            shared_up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.up_proj.weight")?, 2048, 512)?),
+            shared_down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.down_proj.weight")?, 512, 2048)?),
+        },
+        indexed: Indexed {
+            q: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.q_proj.weight")?, 2048, 8192)?),
+            k: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.k_proj.weight")?, 2048, 512)?),
+            v: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.v_proj.weight")?, 2048, 512)?),
+            output: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.o_proj.weight")?, 4096, 2048)?),
+            q_norm: floats_gain(files, "$sa.q_norm.weight", 256)?,
+            k_norm: floats_gain(files, "$sa.k_norm.weight", 256)?,
+            iq: blood_serve.mats.AnyMat.Dense(bf16_slice(files, blood_serve.st.loc(files, "$sa.indexer.index_qk_proj.weight")?, 0, 2048, 512)?),
+            ik: blood_serve.mats.AnyMat.Dense(bf16_slice(files, blood_serve.st.loc(files, "$sa.indexer.index_qk_proj.weight")?, 512, 2048, 128)?),
+            iq_norm: floats_gain(files, "$sa.indexer.q_layernorm.weight", 128)?,
+            ik_norm: floats_gain(files, "$sa.indexer.k_layernorm.weight", 128)?,
+        },
+        head: Mix {
+            norm: floats_gain(files, "$hm.hc_norm.weight", 8192)?,
+            down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$hm.input_mix_weight_down.weight")?, 8192, 256)?),
+            up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$hm.input_mix_weight_up.weight")?, 256, 8192)?),
+        },
+        indexer: attention.Indexer { heads: 4, head_size: 128, top_k: 2048 },
+        embd: "model.language_model.embed_tokens.weight",
+        output: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "lm_head.weight")?, 2048, 248320)?),
+        used: 8,
+        eps: 1.0e-6,
+    }
+}
+
+/// One token's embedding row, narrow (raw, no gain).
+priv fn embed_row(files: blood_serve.st.Files, name: str, token: u32, d: u64) -> Vec<f32> fails { blood_serve.st.Err } {
+    let l = blood_serve.st.loc(files, name)?
+    let data = blood_serve.st.bytes(files, l.shard)?
+    blood_serve.st.f32s(data, l.at + token.to_u64() * d * 2, d)
+}
+
+/// The wide input row of the MTP block: per stream, `e_proj @ enorm(embed)` plus
+/// `h_proj @ hnorm(prev_hidden)` over that stream's 2048-wide slice of the single 8192 norm
+/// (hemogoblin `project`, verified against llama.cpp at 1e-4).
+priv fn project(w: MtpModel, emb: [f32], prev: [f32], workers: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = 2048
+    let e = Vec.filled(d, 0.0f32)
+    forward.rms_norm(emb, w.enorm, w.eps, mut e)
+    let hn = Vec.filled(4 * d, 0.0f32)
+    forward.rms_norm(prev, w.hnorm, w.eps, mut hn)
+    let pe = Vec.filled(d, 0.0f32)
+    forward.apply(w.e_proj, e, 0, mut pe, workers)
+    let x = Vec.filled(4 * d, 0.0f32)
+    let hs = Vec.filled(d, 0.0f32)
+    for s in 0..4 {
+        forward.apply(w.h_proj, hn[s * d..(s + 1) * d], 0, mut hs, workers)
+        for j in 0..d { x[s * d + j] = pe[j] + hs[j] }
+    }
+    x
+}
+
+/// The attention branch of one wide row: hyper-connection mix, MTP cache append, inject.
+priv fn attn_branch(w: MtpModel, mut st: MtpState, mut x: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { attention.Error } {
+    let mixed = Vec.filled(2048, 0.0f32)
+    let inject = Vec.filled(4, 0.0f32)
+    q4moe.mix_all(w.block.attn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
+    let out = Vec.filled(2048, 0.0f32)
+    let i = w.indexed
+    st.cache.eval(0, 0, attention.Weights {
+        q: i.q, k: i.k, v: i.v, output: i.output, q_norm: i.q_norm, k_norm: i.k_norm,
+        indexer: .Some(attention.IndexerWeights { q: i.iq, k: i.ik, q_norm: i.iq_norm, k_norm: i.ik_norm, config: w.indexer }),
+    }, mixed, mut out, workers)?
+    q4moe.inject_all(mut x, out, inject, 1)
+}
+
+/// Append known prompt rows to the draft cache: row t pairs `embeds[t]` (narrow) with
+/// `hidden[t]` (wide; zeros for the first row). Attention branch only, like hemogoblin
+/// `catch_up` — the FFN and head never run for known positions.
+pub fn catch_up(w: MtpModel, mut st: MtpState, embeds: [f32], hidden: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { attention.Error } {
+    let n = embeds.len() / 2048
+    if embeds.len() % 2048 != 0 || hidden.len() != n * 8192 { fail attention.Error.BadShape }
+    if n == 0 { return }
+    let x = Vec.filled(n * 8192, 0.0f32)
+    for t in 0..n {
+        let r = project(w, embeds[t * 2048..(t + 1) * 2048], hidden[t * 8192..(t + 1) * 8192], workers)
+        for j in 0..8192 { x[t * 8192 + j] = r[j] }
+    }
+    let mixed = Vec.filled(n * 2048, 0.0f32)
+    let inject = Vec.filled(n * 4, 0.0f32)
+    q4moe.mix_all(w.block.attn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
+    let out = Vec.filled(n * 2048, 0.0f32)
+    let i = w.indexed
+    st.cache.eval(0, 0, attention.Weights {
+        q: i.q, k: i.k, v: i.v, output: i.output, q_norm: i.q_norm, k_norm: i.k_norm,
+        indexer: .Some(attention.IndexerWeights { q: i.iq, k: i.ik, q_norm: i.iq_norm, k_norm: i.ik_norm, config: w.indexer }),
+    }, mixed, mut out, workers)?
+    q4moe.inject_all(mut x, out, inject, n)
+}
+
+/// One full draft row: project, block (attention + FFN), head. Returns the greedy token and the
+/// wide residual to feed back as the next row's hidden input.
+pub struct Draft {
+    pub token: u32,
+    pub wide: Vec<f32>,
+}
+
+pub fn step(files: blood_serve.st.Files, w: MtpModel, mut st: MtpState, token: u32, prev: [f32], workers: u64) -> Draft
+    needs { std.tasks.Tasks } fails { attention.Error, blood_serve.st.Err } {
+    let emb = embed_row(files, w.embd, token, 2048)?
+    let x = project(w, emb, prev, workers)
+    attn_branch(w, mut st, mut x, workers)?
+    let mixed = Vec.filled(2048, 0.0f32)
+    let inject = Vec.filled(4, 0.0f32)
+    q4moe.mix_all(w.block.ffn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
+    let out = Vec.filled(2048, 0.0f32)
+    let b = w.block
+    q4moe.moe_all(q4moe.Moe {
+        router: b.router, gate: b.gate, up: b.up, down: b.down,
+        shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
+    }, w.used, mixed, mut st.scratch, mut out, workers)
+    q4moe.inject_all(mut x, out, inject, 1)
+    let vocab = w.output.outputs()
+    let logits = Vec.filled(vocab, 0.0f32)
+    q4moe.head_all(w.head.view(), w.output, x, mut st.scratch, mut logits, workers)
+    Draft { token: greedy(logits.view_of()), wide: x }
+}
+
+/// What one MTP generation run produced: the greedy tokens (the first `n_new` of them match the
+/// no-MTP baseline exactly) and the draft statistics. `emitted` counts every token committed by
+/// the loop, so `emitted / rounds` is the accepted-tokens-per-pass number.
+pub struct MtpOut {
+    pub tokens: Vec<u32>,
+    pub rounds: u64,
+    pub accepted: u64,
+    pub emitted: u64,
+}
+
+/// Greedy generation with MTP speculation. Prefill and the verify forward run the same
+/// `q4::block` pipeline as `generate`, row-sequential, so committed tokens are bit-identical to
+/// the baseline. Per round: draft three rows, verify `[carry, d1, d2, d3]` with the main model,
+/// emit the carry plus the accepted prefix, then roll back: attention caches truncate, GDN state
+/// restores from the per-row verify snapshots (layer 0 is recomputed because PLE reads the
+/// residual as its query), PLE rolls back and re-consumes the committed tokens, and the draft
+/// cache truncates (or, on a full accept, gains the one row the chain never wrote).
+pub fn generate_mtp(files: blood_serve.st.Files, m: Model, w: MtpModel, tokens: [u32], n_new: u64, workers: u64) -> MtpOut
+    needs { std.tasks.Tasks } fails { Error, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } requires tokens.len() > 0 {
+    let slots = m.blocks.len()
+    let wide = m.embed * m.streams
+    let vocab = m.vocab
+    let L = tokens.len()
+    let st = State.new(m, slots)?
+    let mst = MtpState.new()?
+    let x = blood_serve.bind.start(files, tokens, m.embd, m.embed, m.streams)?
+    for i in 0..slots { block(files, m, mut st, i, i, tokens, mut x, workers)? }
+    let lg = Vec.filled(vocab, 0.0f32)
+    q4moe.head_all(m.head.view(), m.output, x[(L - 1) * wide..L * wide], mut st.scratch, mut lg, workers)
+    let carry = greedy(lg.view_of())
+    // Catch the draft cache up on the prompt: row i pairs embed(t_i) with the target residual of
+    // position i-1 (zeros for i = 0).
+    let embeds = Vec.filled(L * m.embed, 0.0f32)
+    for i in 0..L {
+        let e = embed_row(files, m.embd, tokens[i], m.embed)?
+        for j in 0..m.embed { embeds[i * m.embed + j] = e[j] }
+    }
+    let hin = Vec.filled(L * wide, 0.0f32)
+    for i in 1..L { for j in 0..wide { hin[i * wide + j] = x[(i - 1) * wide + j] } }
+    catch_up(w, mut mst, embeds, hin, workers)?
+    let hprev = Vec.filled(wide, 0.0f32)
+    for j in 0..wide { hprev[j] = x[(L - 1) * wide + j] }
+    let pos = L
+    let gen: Vec<u32> = []
+    let rounds: u64 = 0
+    let accepted_total: u64 = 0
+    while gen.len() < n_new {
+        // Three draft rows; each feeds its own wide residual to the next.
+        let f1 = step(files, w, mut mst, carry, hprev, workers)?
+        let f2 = step(files, w, mut mst, f1.token, f1.wide, workers)?
+        let f3 = step(files, w, mut mst, f2.token, f2.wide, workers)?
+        let d1 = f1.token
+        let d2 = f2.token
+        let d3 = f3.token
+        rounds += 1
+        // Verify [carry, d1, d2, d3] at positions pos..pos+3. The recurrent transaction records
+        // the pre-update state of every GDN slot before each of the four rows.
+        let vt: [u32] = [carry, d1, d2, d3]
+        st.recurrent.begin_verify(4) catch { cause => fail .Recurrent { cause } }
+        let pl_last = st.ple.last
+        let pl_older = st.ple.older
+        let pl_hist = st.ple.history.clone()
+        let pl_oldest = st.ple.oldest
+        let xv = blood_serve.bind.start(files, vt, m.embd, m.embed, m.streams)?
+        for i in 0..slots { block(files, m, mut st, i, i, vt, mut xv, workers)? }
+        let clg = Vec.filled(4 * vocab, 0.0f32)
+        q4moe.head_all(m.head.view(), m.output, xv, mut st.scratch, mut clg, workers)
+        let c0 = greedy(clg[0..vocab])
+        let c1 = greedy(clg[vocab..2 * vocab])
+        let c2 = greedy(clg[2 * vocab..3 * vocab])
+        let c3 = greedy(clg[3 * vocab..4 * vocab])
+        let snaps = st.recurrent.finish_verify() catch { cause => fail .Recurrent { cause } }
+        let a: u64 = 0
+        if d1 == c0 { a = 1; if d2 == c1 { a = 2; if d3 == c2 { a = 3 } } }
+        accepted_total += a
+        // Emit the carry and the accepted drafts; the corrected token (a < 3) or the fresh
+        // sample (a = 3) becomes the next round's carry and is emitted then.
+        gen.push(carry)
+        if a >= 1 { gen.push(d1) }
+        if a >= 2 { gen.push(d2) }
+        if a >= 3 { gen.push(d3) }
+        let carry_next = c3
+        if a == 0 { carry_next = c0 }
+        if a == 1 { carry_next = c1 }
+        if a == 2 { carry_next = c2 }
+        // Roll the main state back to "processed through pos+a".
+        if a < 3 {
+            for i in 0..slots {
+                if i % 4 != 3 {
+                    let at = if i == 0 { 0 } else { i * 4 + (a + 1) }
+                    let snap = snaps.get(at) catch { _ => fail .Recurrent { cause: recurrent.Error.BadIndex } }
+                    st.recurrent.restore(i, 0, snap) catch { cause => fail .Recurrent { cause } }
+                }
+            }
+            // Layer 0 recomputed on the committed tokens: its output is the residual PLE reads,
+            // and the run leaves layer 0's GDN state at the committed position.
+            let committed: Vec<u32> = []
+            committed.push(carry)
+            if a >= 1 { committed.push(d1) }
+            if a >= 2 { committed.push(d2) }
+            let x0 = blood_serve.bind.start(files, committed[0..a + 1], m.embd, m.embed, m.streams)?
+            block(files, m, mut st, 0, 0, committed[0..a + 1], mut x0, workers)?
+            st.ple.last = pl_last
+            st.ple.older = pl_older
+            st.ple.history = pl_hist
+            st.ple.oldest = pl_oldest
+            blood_serve.ple.apply(files, m.ple.weights, m.ple.table, mut st.ple, committed[0..a + 1], mut x0, workers)?
+        }
+        for i in 0..slots { if i % 4 == 3 { st.attention.truncate(i, 0, pos + a + 1) catch { cause => fail .Attention { cause } } } }
+        // Draft cache: keep the rows of the committed positions. On a full accept the chain never
+        // wrote the row at pos+3 (only three drafts were made), so append it here from the
+        // verified residual; otherwise truncate away the rejected rows.
+        if a == 3 {
+            let e = embed_row(files, w.embd, d3, 2048)?
+            let hr = project(w, e, xv[2 * wide..3 * wide], workers)
+            attn_branch(w, mut mst, mut hr, workers)?
+        } else {
+            mst.cache.truncate(0, 0, pos + a + 1)?
+        }
+        for j in 0..wide { hprev[j] = xv[a * wide + j] }
+        carry = carry_next
+        pos = pos + a + 1
+    }
+    MtpOut { tokens: gen, rounds: rounds, accepted: accepted_total, emitted: if gen.len() < n_new { gen.len() } else { n_new } }
+}
