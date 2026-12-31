@@ -1,0 +1,60 @@
+/// The test: prompt 0's five tokens through the GPU layer against the CPU path of `qwen4.blood`
+/// on the same input, for layers 0, 1, 2, 3 and 39, within 1e-3 relative error per token. One
+/// layer is loaded at a time, checked, freed, and the next loaded, because the BF16 weights of
+/// all layers do not fit. Needs the checkpoint and a GPU; on a machine without either, this
+/// test fails on purpose, like the ptx-gdn and ptx-moe tests do.
+namespace blood_serve.gpu_model
+
+test "gpu layers match the CPU path on prompt 0" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        // Prompt 0 of tests/reference/reference.json: "The capital of France is".
+        let ids: [u32] = [760, 6511, 314, 9338, 369]
+        let n = ids.len()
+        let wide = 8192
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let x0 = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 4)?
+        let cuda = blood_serve.cuda.Cuda.open(programs())?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let layers: [u64] = [0, 1, 2, 3, 39]
+            for phys in layers {
+                // The CPU path: a fresh state, the same input, one block.
+                let st = blood_serve.q4.State.new(m, 40)?
+                let xc = x0.clone()
+                blood_serve.q4.block(files, m, mut st, phys, phys, ids, mut xc, 4)?
+                // The GPU path: load this layer, run it on the same input, read back, free.
+                let l = load(files, m, phys, 32)?
+                let xat = l.x
+                let res = run(mut l, files, m, ids, n)?
+                let xg = Vec.filled(n * wide, 0.0f32)
+                read(xat, mut xg)?
+                free(l)
+                // Per-token relative L2 over the whole wide residual.
+                let worst: f32 = 0.0
+                for t in 0..n {
+                    let num: f32 = 0.0
+                    let den: f32 = 0.0
+                    for j in 0..wide {
+                        let d = xg[t * wide + j] - xc[t * wide + j]
+                        num += d * d
+                        den += xc[t * wide + j] * xc[t * wide + j]
+                    }
+                    let rel = num.sqrt() / den.sqrt()
+                    assert rel < 1.0e-3
+                    if rel > worst { worst = rel }
+                }
+                // The timing: which program took the most.
+                let big_name = ""
+                let big_ns: u64 = 0
+                for (name, ns) in res.parts {
+                    if ns > big_ns { big_ns = ns; big_name = name.clone() }
+                }
+                std.os.print("layer $phys: total=${res.total_ns}ns biggest=$big_name ${big_ns}ns worst rel=$worst\n")?
+                for (name, ns) in res.parts { std.os.print("  $name $ns\n")? }
+            }
+            std.os.print("all five layers match the CPU within 1e-3\n")?
+        }
+    }
+}
