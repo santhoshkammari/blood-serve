@@ -1,0 +1,262 @@
+/// The windowed GPU engine: the whole 40-layer Qwen4-35B-A3B on the GPU, one layer at a time.
+/// The BF16 weights of all layers need about 69 GB and only about 22 GB is free next to vLLM,
+/// so a pass keeps one layer loaded at a time: `gpu_model.load_carry` uploads layer i, `run`
+/// runs it over the shared wide residual, the per-sequence state (the GDN convolution history
+/// and delta matrix, the attention cache and its length, layer 1's PLE ring) is taken aside,
+/// the weights are freed, and layer i+1 is loaded. It is slow by design; this unit proves
+/// correctness, not speed. The same code keeps every layer loaded when the memory is there
+/// (window = 40): nothing here forces a reload, a pass only loads what is not loaded.
+///
+/// The two ends are `blood_serve.ptx_head`: `start_gpu` gathers the token ids into the wide
+/// residual on the device (the embedding table stays up), and `head` runs the last mixer,
+/// `lm_head` and the largest-logit choice, so one token id comes back per sequence. Layer 1's
+/// PLE runs inside `gpu_model.run`, as always.
+///
+/// Peak memory is a ledger, not a query: the driver exposes no free-memory call, so the engine
+/// adds up what it and the layer loads reserve (the same formulas `gpu_model.load` and
+/// `ptx_head.load` use) and prints the peak.
+namespace blood_serve.gpu_engine
+
+pub const NMAX: u64 = 64
+
+priv const D: u64 = 2048
+priv const STREAMS: u64 = 4
+priv const WIDE: u64 = 8192
+priv const RANK: u64 = 256
+priv const VOCAB: u64 = 248320
+/// One GDN layer's state: 3 taps of 8192 channels, then the 32x128x128 delta matrix, f32.
+priv const GDN_HIST: u64 = 3 * 8192 * 4
+priv const GDN_MAT: u64 = 32 * 128 * 128 * 4
+/// Layer 1's PLE history ring: 9 rows of 8192 f32.
+priv const PLE_HIST: u64 = 9 * 8192
+
+/// The engine: the head (with the embedding table up), the shared residual, the per-layer
+/// state, and the memory ledger.
+pub struct Engine {
+    pub hd: blood_serve.ptx_head.Head,
+    pub carries: Vec<blood_serve.gpu_model.Carry>,
+    /// Layer 1's PLE carry: the device ring (host copy), its age, and the two-token context.
+    pub ple_ring: Vec<f32>,
+    pub ple_oldest: u64,
+    pub ple_last: Option<u32>,
+    pub ple_older: Option<u32>,
+    pub ple_hist: Vec<f32>,
+    pub peak: u64,
+}
+
+/// The head's reservations, as `ptx_head.load` makes them.
+priv fn head_bytes(nmax: u64) -> u64 {
+    VOCAB * D * 2 * 2 + WIDE * 4 + RANK * WIDE * 2 + WIDE * RANK * 2
+        + nmax * (WIDE * 4 + 128 * 4 + WIDE * 4 + RANK * 4 + WIDE * 4 + D * 4 + VOCAB * 4 + RANK * 8 + 8)
+}
+
+/// The state every layer carries, as `open` reserves it.
+priv fn state_bytes(n_layers: u64) -> u64 {
+    let n_gdn: u64 = 0
+    let n_attn: u64 = 0
+    for i in 0..n_layers {
+        if i % 4 != 3 { n_gdn += 1 } else { n_attn += 1 }
+    }
+    n_gdn * (GDN_HIST + GDN_MAT) + n_attn * (2 * NMAX * 512 * 4 + 2 * NMAX * 128 * 4)
+}
+
+/// One layer's reservations, the same formulas `gpu_model.load` and its sub-uploads use: the
+/// weights, the scratch and the MoE buffers. Weights dominate; the ledger is exact for what
+/// `load` reserves today.
+priv fn layer_bytes(phys: u64, nmax: u64) -> u64 {
+    let rec = phys % 4 != 3
+    let b: u64 = 0
+    // The MoE: router, the fused gate_up view, the down, the shared expert.
+    b += 256 * 2048 * 2
+    b += 256 * 1024 * 2048 * 2
+    b += 256 * 2048 * 512 * 2
+    b += 2048 * 512 * 2 * 2 + 512 * 2048 * 2 + 2048 * 4
+    // The two hyper-connection mixers.
+    b += 2 * (RANK * WIDE * 2 + STREAMS * WIDE * 2 + WIDE * RANK * 2 + WIDE * 4)
+    // The layer's activation buffers.
+    b += nmax * (WIDE * 4 + WIDE * 4 + 128 * 4 + RANK * 4 + WIDE * 4 + D * 4 + STREAMS * 4 + D * 4)
+    // The MoE buffers, as `ptx_moe.buffers(nmax, nmax * TOP)` reserves them.
+    let tokens = nmax
+    let np = nmax * 8
+    let wide = tokens * 8192
+    let lists = np * 4
+    let act = np * 2048
+    let y = np * 8192
+    let head = wide + tokens * 1024 + tokens * 68
+    let base = head + 1024
+    let act_at = base + lists * 3 + tokens * 32
+    b += act_at + act + y + tokens * 2048 + tokens * 8192 * 2
+    if rec {
+        // The GDN weights: qkv, z, beta, alpha, the conv as f32, a, dt, the norm, the out.
+        b += 8192 * 2048 * 2 + 4096 * 2048 * 2 + 32 * 2048 * 2 * 2 + 4 * 8192 * 4 + 32 * 4 * 2 + 128 * 4 + 2048 * 4096 * 2
+        // The GDN scratch: x, qkvz, conv, ba, head, gated, out, seq0.
+        b += nmax * (8192 * 4 + 12288 * 4 + 8192 * 4 + 2 * 32 * 4 + 4096 * 4 * 2 + 8192 * 4 + 4)
+    } else {
+        // The attention weights: q, k, v, o, the two norms, the fused indexer, its two norms, rope.
+        b += 8192 * 2048 * 2 + 512 * 2048 * 2 * 2 + 4096 * 2048 * 2 + 256 * 2 * 2 + 640 * 2048 * 2 + 128 * 2 * 2 + nmax * 64 * 4
+        // The attention scratch: qfull, ktmp, iqraw, qn, iqbuf, att, probs, pmax.
+        b += nmax * (8192 * 4 + 512 * 4 + 640 * 4 + 16 * 256 * 4 + 4 * 128 * 4 + 16 * 256 * 4 + 16 * nmax * 4 + 16 * 4)
+    }
+    if phys == 1 {
+        // Layer 1's PLE: the two projections, the three norms, the conv, the scratch, the ring.
+        b += 2048 * 8192 * 2 + 2048 * 2048 * 2 + 8192 * 4 * 3 + 32768 * 4 + (8192 + 2048 + 8192 * 2) * 4 + 384 + 128 + PLE_HIST * 4
+    }
+    b
+}
+
+/// Opens the engine: the head with the embedding table, the shared residual, and the state of
+/// all `n_layers` layers (zeroed GDN state, fresh attention caches). About 3.6 GB at nmax 64:
+/// the head, the state, and the one layer a pass loads.
+pub fn open(files: blood_serve.st.Files, n_layers: u64) -> Engine
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err, blood_serve.ptx_attn.Error } {
+    let hd = blood_serve.ptx_head.load(files, NMAX, true)?
+    let carries: Vec<blood_serve.gpu_model.Carry> = []
+    for phys in 0..n_layers {
+        if phys % 4 != 3 {
+            let hist = blood_serve.gpu.Accelerator.reserve(GDN_HIST)?
+            blood_serve.gpu.Accelerator.write_floats(hist, Vec.filled(GDN_HIST / 4, 0.0f32))?
+            let mat = blood_serve.gpu.Accelerator.reserve(GDN_MAT)?
+            blood_serve.gpu.Accelerator.write_floats(mat, Vec.filled(GDN_MAT / 4, 0.0f32))?
+            carries.push(blood_serve.gpu_model.Carry { hist, mat, cache: .None, attn_len: 0 })
+        } else {
+            let cch = blood_serve.ptx_attn.cache_new(NMAX)?
+            carries.push(blood_serve.gpu_model.Carry { hist: 0, mat: 0, cache: .Some(cch), attn_len: 0 })
+        }
+    }
+    let base = head_bytes(NMAX) + state_bytes(n_layers)
+    let peak = base
+    for phys in 0..n_layers {
+        let lb = layer_bytes(phys, NMAX)
+        if lb > peak - base { peak = base + lb }
+    }
+    Engine { hd, carries, ple_ring: Vec.filled(PLE_HIST, 0.0f32), ple_oldest: 0, ple_last: .None, ple_older: .None, ple_hist: [], peak }
+}
+
+/// Releases everything `open` reserved.
+pub fn close(eng: Engine) needs { blood_serve.gpu.Accelerator } {
+    for phys in 0..eng.carries.len() {
+        let c = eng.carries[phys]
+        if c.hist != 0 { blood_serve.gpu.Accelerator.release(c.hist) }
+        if c.mat != 0 { blood_serve.gpu.Accelerator.release(c.mat) }
+        if c.cache is .Some(cch) { for at in [cch.k, cch.v, cch.raw, cch.pooled] { blood_serve.gpu.Accelerator.release(at) } }
+    }
+    blood_serve.ptx_head.free(eng.hd)
+}
+
+/// One pass over `tokens`: the ids go to the four streams, every layer runs in turn with its
+/// weights loaded just for this pass, and the head picks the next token id of the last row.
+/// The wall clock splits into the weight loading (`load_ns`) and everything else (`comp_ns`):
+/// with all layers loaded the first number would vanish, so it predicts that speed.
+pub fn pass(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, tokens: [u32]) -> (u32, u64, u64)
+    needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
+    fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
+    let n = tokens.len()
+    if n > NMAX { fail blood_serve.gpu.GpuError { why: "pass longer than NMAX" } }
+    blood_serve.ptx_head.start_gpu(eng.hd, tokens)?
+    let load_ns: u64 = 0
+    let comp_ns: u64 = 0
+    for phys in 0..eng.carries.len() {
+        let tl = std.time.wall_ns().to_u64()
+        let l = blood_serve.gpu_model.load_carry(files, m, phys, NMAX, eng.carries[phys])?
+        load_ns += std.time.wall_ns().to_u64() - tl
+        l.x = eng.hd.x
+        if phys == m.ple_at {
+            if l.ple_dev is .Some(d) {
+                let dv = d.clone()
+                blood_serve.gpu.Accelerator.write_floats(dv.history, eng.ple_ring.view_of())?
+                dv.oldest = eng.ple_oldest
+                l.ple_dev = .Some(dv)
+            }
+            l.ple_state = blood_serve.ple.State { last: eng.ple_last, older: eng.ple_older, history: eng.ple_hist.clone(), oldest: eng.ple_oldest }
+        }
+        let tc = std.time.wall_ns().to_u64()
+        let _ = blood_serve.gpu_model.run(mut l, files, m, tokens, n)?
+        eng.carries[phys].attn_len = l.attn_len
+        if phys == m.ple_at {
+            if l.ple_dev is .Some(d) {
+                let ring = Vec.filled(PLE_HIST, 0.0f32)
+                blood_serve.gpu.Accelerator.read_floats(mut ring, d.history)?
+                eng.ple_ring = ring
+                eng.ple_oldest = d.oldest
+            }
+            eng.ple_last = l.ple_state.last
+            eng.ple_older = l.ple_state.older
+            eng.ple_hist = l.ple_state.history.clone()
+        }
+        blood_serve.gpu_model.free(l)
+        comp_ns += std.time.wall_ns().to_u64() - tc
+    }
+    let th = std.time.wall_ns().to_u64()
+    blood_serve.ptx_head.head(eng.hd, n)?
+    let ids = Vec.filled(n, 0.0f32)
+    blood_serve.ptx_head.read_ids(eng.hd, mut ids)?
+    comp_ns += std.time.wall_ns().to_u64() - th
+    (ids[n - 1].to_bits(), load_ns, comp_ns)
+}
+
+/// Prints `s`, ignoring a failed write, as `main.say`.
+fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { .. } => {} } }
+
+/// The gate of this unit: prefill the prompt once, then one token per pass, `n_new` tokens.
+/// `ids_arg` is a comma-separated list. Prints every pass's split of weight loading and
+/// computing, the peak of the ledger, and the generated ids. Needs the Accelerator already
+/// provided by the caller (`main` opens the programs and the card).
+pub fn gpugen(dir: str, ids_arg: str, n_new: u64) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let ids = parse_ids(ids_arg)
+    if ids.len() == 0 { say("no ids\n"); return 1 }
+    let m = blood_serve.q4.bind_model(files, 40) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
+    let eng = try { open(files, 40)? } catch {
+        blood_serve.gpu.GpuError { why } => { say("engine: $why\n"); return 1 }
+        blood_serve.st.Err { why } => { say("engine: $why\n"); return 1 }
+        _ => { say("engine: attention\n"); return 1 }
+    }
+    say("peak ledger: ${eng.peak / (1024 * 1024)} MiB\n")
+    let gen: Vec<u32> = []
+    let run: bool = try {
+        let (t0, l0, c0) = pass(mut eng, files, m, ids.view_of())?
+        say("pass 0 (prefill ${ids.len()} tokens): load=${l0 / 1000000}ms compute=${c0 / 1000000}ms token=$t0\n")
+        gen.push(t0)
+        let cur: [u32] = [t0]
+        for step in 1..n_new {
+            let (t, l, c) = pass(mut eng, files, m, cur)?
+            say("pass $step: load=${l / 1000000}ms compute=${c / 1000000}ms token=$t\n")
+            gen.push(t)
+            cur = [t]
+        }
+        true
+    } catch {
+        blood_serve.gpu.GpuError { why } => { say("pass: $why\n"); false }
+        blood_serve.ple.Error.WeightShape | blood_serve.ple.Error.InputShape | blood_serve.ple.Error.Row { .. } => { say("pass: ple\n"); false }
+        blood_serve.st.Err { why } => { say("pass: $why\n"); false }
+        attention.Error.BadConfig | attention.Error.BadShape | attention.Error.BadIndex => { say("pass: attention\n"); false }
+    }
+    if !run { return 1 }
+    say("generated: ")
+    for t in gen { say("$t ") }
+    say("\n")
+    0
+}
+
+/// Comma-separated u32 list, as `main.parse_ids`.
+priv fn parse_ids(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    let i: u64 = 0
+    let acc = 0u64
+    let have: u64 = 0
+    while i <= n {
+        let c: u8 = if i < n { s.byte(i) } else { 44 }
+        if c >= 48u8 && c <= 57u8 {
+            acc = acc * 10u64 + (c - 48u8).to_u64()
+            have = 1u64
+        } else {
+            if have > 0 { out.push(acc.to_u32()) }
+            acc = 0u64
+        }
+        i = i + 1
+    }
+    out
+}

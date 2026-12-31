@@ -1,0 +1,41 @@
+/// The gate of this unit: the whole 40-layer model on the GPU, one layer at a time, greedy
+/// tokens for prompt 0 against the golden the CPU engine captured. Prefill the five prompt
+/// tokens once, then one token per pass, eight tokens total. Needs the checkpoint and a GPU;
+/// without either it fails on purpose, like the gpu_model tests.
+namespace blood_serve.gpu_engine
+
+test "gpu engine emits the golden tokens for prompt 0" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let files = blood_serve.st.open(dir)?
+        defer { files.close() }
+        let ids: [u32] = [760, 6511, 314, 9338, 369]
+        let m = blood_serve.q4.bind_model(files, 40)?
+        // One program text: the head's own programs, then the model's minus the head part
+        // already inside it (the two share the HEAD constant).
+        let head_prog: str = blood_serve.ptx_head.programs()
+        let model_all: str = blood_serve.gpu_model.programs()?
+        let cut = blood_serve.ptx.HEAD.len()
+        head_prog.push(model_all[cut..])
+        let cuda = blood_serve.cuda.Cuda.open(head_prog)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let eng = open(files, 40)?
+            std.os.print("peak ledger: ${eng.peak / (1024 * 1024)} MiB\n")?
+            // Golden: captured 2026-12-31 from the CPU engine (serve_tests.blood), corrected
+            // stepping, no re-feed.
+            let gold: [u32] = [11751, 13, 561, 6511, 314, 9338, 369, 524]
+            let (t0, l0, c0) = pass(mut eng, files, m, ids)?
+            std.os.print("prefill: load=${l0 / 1000000}ms compute=${c0 / 1000000}ms token=$t0\n")?
+            assert t0 == gold[0]
+            let cur: [u32] = [t0]
+            for step in 1..gold.len() {
+                let (t, l, c) = pass(mut eng, files, m, cur)?
+                std.os.print("step $step: load=${l / 1000000}ms compute=${c / 1000000}ms token=$t\n")?
+                assert t == gold[step]
+                cur = [t]
+            }
+            close(eng)
+        }
+        std.os.print("engine tokens match the golden\n")?
+    }
+}
