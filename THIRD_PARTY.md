@@ -132,6 +132,15 @@ language governing permissions and limitations under the License.
 - `github.com/jjang-ai/bloodengine` (MIT) — `native/cuda/spark/spark_qwen4.cuh`, for how a Qwen4
   forward pass is structured on NVIDIA GPUs.
 - `github.com/mixlayer/bloody-tokens` — `QWEN4.md` only. No licence was clear enough to copy code.
+- `github.com/jesposito/hemogoblin` (MIT, Copyright (c) 2026 Jed Esposito, commit
+  af2e957d07cc75cd6e00a43d633b02c557ab6344) — `engine/eng-q4-nextn/draft.blood`, the MTP draft
+  maths (per-row `e_proj @ enorm(embed)` + `h_proj @ hnorm(hidden)` projection, the attention-only
+  `catch_up` prompt rows, and the own-residual draft feedback). No code copied verbatim;
+  `src/mtp.blood` is an original Blood implementation of the same equations (llama.cpp-verified
+  at 1e-4 in hemogoblin).
+- `vllm` (Apache-2.0) — `vllm/model_executor/models/qwen4_exp/nvidia/mtp.py` (`MtpLayerHC`,
+  `MtpModel`), the round structure: draft up to 3, verify 4, keep the longest correct prefix.
+  Read for reference, no code copied.
 - `huggingface/transformers` (Apache-2.0) — `src/transformers/models/qwen4_moe/modeling_qwen4_moe.py`,
   the reference math. No code copied; the Blood implementation follows its equations.
 - The model checkpoint's own `encoding_qwen4.py` and `tokenization_qwen4.py` (released with the

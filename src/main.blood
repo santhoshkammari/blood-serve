@@ -4,6 +4,11 @@ namespace blood_serve
 /// Prints `s`, ignoring a failed write.
 fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { .. } => {} } }
 
+/// Worker threads for generation: 24 cores here, vLLM keeps some busy; 8 is comfortable.
+/// Row-parallel only — one output element is still summed by one thread, so the worker
+/// count does not change the numbers.
+const GEN_WORKERS: u64 = 8
+
 /// One PTX program that copies floats, to prove the driver path works.
 fn hello_program() -> str {
     let b = "mov.u32 %r20, %ctaid.x;\nmov.u32 %r23, %ntid.x;\nmov.u32 %r24, %tid.x;\nmad.lo.u32 %r20, %r23, %r20, %r24;\n"
@@ -64,10 +69,50 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         let refs = if args.len() > 3 { args[3] } else { "tests/reference/reference.json" }
         return provide { std.tasks.PoolTasks } { gencheck(dir, prompts, refs) }
     }
+    if args.len() > 0 && args[0] == "gendump" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        let prompts = if args.len() > 2 { args[2] } else { "tests/reference/prompts.json" }
+        let refs = if args.len() > 3 { args[3] } else { "tests/reference/reference.json" }
+        let out = if args.len() > 4 { args[4] } else { "/disk2/santhosh/blood-serve-data/blood_tokens.json" }
+        return provide { std.tasks.PoolTasks } { gendump(dir, prompts, refs, out) }
+    }
     if args.len() > 0 && args[0] == "seqcheck" {
         let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
         let ids = if args.len() > 2 { args[2] } else { "760,6511,314,9338,369" }
         return provide { std.tasks.PoolTasks } { seqcheck(dir, ids) }
+    }
+    if args.len() > 0 && args[0] == "generate" {
+        let dir = "/disk1/models/Qwen4-35B-A3B"
+        let prompt = ""
+        let max_tokens: u64 = 32
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--model" && i + 1 < args.len() {
+                dir = args[i + 1]
+                i = i + 2
+            } else if args[i] == "--prompt" && i + 1 < args.len() {
+                prompt = args[i + 1]
+                i = i + 2
+            } else if args[i] == "--max-tokens" && i + 1 < args.len() {
+                max_tokens = std.num.parse_u64(args[i + 1]) catch {
+                    std.Malformed { .. } => { say("--max-tokens: not a number\n"); return 1 }
+                    std.Overflow { .. } => { say("--max-tokens: too large\n"); return 1 }
+                }
+                i = i + 2
+            } else {
+                say("usage: blood-serve generate --model DIR --prompt TEXT --max-tokens N\n")
+                return 1
+            }
+        }
+        if prompt.len() == 0 {
+            say("usage: blood-serve generate --model DIR --prompt TEXT --max-tokens N\n")
+            return 1
+        }
+        return provide { std.tasks.PoolTasks } { generate_cli(dir, prompt, max_tokens) }
+    }
+    if args.len() > 0 && args[0] == "mtpcheck" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        return provide { std.tasks.PoolTasks } { mtpcheck(dir) }
     }
     provide { std.Unsafe, blood_serve.cuda.Driver, std.os.Libc } {
         let program = "${blood_serve.ptx.HEAD}${hello_program()}"
@@ -355,9 +400,8 @@ priv fn read_ref_prompts(prompts_path: str, ref_path: str) -> Option<Vec<RefProm
 }
 
 /// The v0.1 gate, on the recorded token ids. For each of the five fixed prompts: prefill
-/// the recorded prompt ids, then generate `n_new` greedy tokens one at a time — the
-/// reference re-feeds the last prompt token first, so step 0's logits come from decoding
-/// that token against the prefill cache — comparing each with the recorded generated id.
+/// the recorded prompt ids, take the argmax of the last position as the first token, then
+/// decode each generated token in turn, comparing each with the recorded generated id.
 /// Prints one "prompt N (name): matched X of 32" line per prompt; a mismatch also prints
 /// both token ids and the top-5 logits of the step, so a near tie is visible. Exit 1
 /// unless all five prompts match every token.
@@ -384,23 +428,35 @@ fn gencheck(dir: str, prompts_path: str, ref_path: str) -> u8 needs { std.sys.Fs
         let st = blood_serve.q4.State.new(m, slots) catch { _ => { say("prompt $pi: state\n"); bad_prompts += 1; continue } }
         let x = blood_serve.bind.start(files, want, m.embd, m.embed, m.streams) catch { _ => { say("prompt $pi: start\n"); bad_prompts += 1; continue } }
         let pre: bool = try {
-            for i in 0..slots { blood_serve.q4.block(files, m, mut st, i, i, want, mut x, 1)? }
+            for i in 0..slots { blood_serve.q4.block(files, m, mut st, i, i, want, mut x, GEN_WORKERS)? }
             true
         } catch { _ => false }
         if !pre { say("prompt $pi: prefill error\n"); bad_prompts += 1; continue }
         let n_new = gen_want.len()
+        // Standard greedy: the first token is the argmax of the prefill's last position;
+        // each later token decodes the one before it. No token is fed twice.
+        blood_serve.q4.logits(m, mut st, x[x.len() - wide..x.len()], mut lg, GEN_WORKERS)
         let reported: u64 = 0
         let gen: Vec<u32> = []
-        let cur: [u32] = [want[want.len() - 1]]
-        for step in 0..n_new {
+        let next = argmax(lg.view_of())
+        gen.push(next)
+        if next != gen_want[0] && reported == 0 {
+            reported += 1
+            top5(lg.view_of(), mut ids5, mut vals5)
+            say("prompt $pi ($name) step 0: blood $next ref ${gen_want[0]} top5: ")
+            for k in 0..5 { say("${ids5[k]}:${vals5[k]} ") }
+            say("\n")
+        }
+        for step in 1..n_new {
+            let cur: [u32] = [next]
             let xw = blood_serve.bind.start(files, cur, m.embd, m.embed, m.streams) catch { _ => { say("prompt $pi: start step $step\n"); return 1 } }
             let ok: bool = try {
-                for i in 0..slots { blood_serve.q4.block(files, m, mut st, i, i, cur, mut xw, 1)? }
+                for i in 0..slots { blood_serve.q4.block(files, m, mut st, i, i, cur, mut xw, GEN_WORKERS)? }
                 true
             } catch { _ => false }
             if !ok { say("prompt $pi: block error step $step\n"); return 1 }
-            blood_serve.q4.logits(m, mut st, xw[xw.len() - wide..xw.len()], mut lg, 1)
-            let next = argmax(lg.view_of())
+            blood_serve.q4.logits(m, mut st, xw[xw.len() - wide..xw.len()], mut lg, GEN_WORKERS)
+            next = argmax(lg.view_of())
             gen.push(next)
             if next != gen_want[step] && reported == 0 {
                 reported += 1
@@ -409,7 +465,6 @@ fn gencheck(dir: str, prompts_path: str, ref_path: str) -> u8 needs { std.sys.Fs
                 for k in 0..5 { say("${ids5[k]}:${vals5[k]} ") }
                 say("\n")
             }
-            cur = [next]
         }
         let matched: u64 = 0
         for k in 0..gen.len() { if k < gen_want.len() && gen[k] == gen_want[k] { matched += 1 } }
@@ -417,6 +472,100 @@ fn gencheck(dir: str, prompts_path: str, ref_path: str) -> u8 needs { std.sys.Fs
         if matched < n_new { bad_prompts += 1 }
     }
     if bad_prompts == 0 { 0 } else { 1 }
+}
+
+/// Dev probe: for each prompt in tests/reference/reference.json, generate 32 greedy tokens
+/// with the standard pattern (prefill argmax, then decode each token) and write, as JSON,
+/// the prompt ids and the per-step token plus top-5 logits of every step. Input for the
+/// F32 reference validation in blood-serve-data; not part of the gate.
+fn gendump(dir: str, prompts_path: str, ref_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let refs = read_ref_prompts(prompts_path, ref_path)
+    if refs is .None { return 1 }
+    let rp = refs.unwrap_or([])
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let m = blood_serve.q4.bind_model(files, 40) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
+    let slots = m.blocks.len()
+    let wide = m.embed * m.streams
+    let vocab = m.vocab
+    let lg = Vec.filled(vocab, 0.0f32)
+    let ids5: [u32; 5] = [0, 0, 0, 0, 0]
+    let vals5: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let out: Vec<u8> = []
+    push_str_bytes(mut out, "{\"pattern\":\"standard-greedy\",\"workers\":$GEN_WORKERS,\"prompts\":[")
+    for pi in 0..rp.len() {
+        let name = rp[pi].name
+        let want = rp[pi].prompt_ids.view_of()
+        let n_new = rp[pi].generated_ids.len()
+        let st = blood_serve.q4.State.new(m, slots) catch { _ => { say("prompt $pi: state\n"); return 1 } }
+        let x = blood_serve.bind.start(files, want, m.embd, m.embed, m.streams) catch { _ => { say("prompt $pi: start\n"); return 1 } }
+        let pre: bool = try {
+            for i in 0..slots { blood_serve.q4.block(files, m, mut st, i, i, want, mut x, GEN_WORKERS)? }
+            true
+        } catch { _ => false }
+        if !pre { say("prompt $pi: prefill error\n"); return 1 }
+        if pi > 0 { push_str_bytes(mut out, ",") }
+        push_str_bytes(mut out, "{\"name\":\"$name\",\"prompt_ids\":[")
+        for k in 0..want.len() {
+            if k > 0 { push_str_bytes(mut out, ",") }
+            push_str_bytes(mut out, "${want[k]}")
+        }
+        push_str_bytes(mut out, "],\"steps\":[")
+        blood_serve.q4.logits(m, mut st, x[x.len() - wide..x.len()], mut lg, GEN_WORKERS)
+        let next = argmax(lg.view_of())
+        top5(lg.view_of(), mut ids5, mut vals5)
+        push_step(mut out, next, ids5, vals5, 0)
+        for step in 1..n_new {
+            let cur: [u32] = [next]
+            let xw = blood_serve.bind.start(files, cur, m.embd, m.embed, m.streams) catch { _ => { say("prompt $pi: start step $step\n"); return 1 } }
+            let ok: bool = try {
+                for i in 0..slots { blood_serve.q4.block(files, m, mut st, i, i, cur, mut xw, GEN_WORKERS)? }
+                true
+            } catch { _ => false }
+            if !ok { say("prompt $pi: block error step $step\n"); return 1 }
+            blood_serve.q4.logits(m, mut st, xw[xw.len() - wide..xw.len()], mut lg, GEN_WORKERS)
+            next = argmax(lg.view_of())
+            top5(lg.view_of(), mut ids5, mut vals5)
+            push_str_bytes(mut out, ",")
+            push_step(mut out, next, ids5, vals5, step)
+        }
+        push_str_bytes(mut out, "]}")
+        say("prompt $pi ($name): dumped $n_new tokens\n")
+    }
+    push_str_bytes(mut out, "]\n}\n")
+    std.sys.Fs.write(out_path, out) catch { _ => { say("cannot write $out_path\n"); return 1 } }
+    say("gendump: wrote $out_path\n")
+    0
+}
+
+/// Appends the UTF-8 bytes of `s` to `out`.
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    for b in std.bytes.of_str(s) { out.push(b) }
+}
+
+/// Appends one gendump step: {"step":k,"token":t,"top5":[[id,val],...]}
+priv fn push_step(mut out: Vec<u8>, token: u32, ids5: [u32; 5], vals5: [f32; 5], step: u64) {
+    push_str_bytes(mut out, "{\"step\":$step,\"token\":$token,\"top5\":[")
+    for k in 0..5 {
+        if k > 0 { push_str_bytes(mut out, ",") }
+        push_str_bytes(mut out, "[${ids5[k]},${vals5[k]}]")
+    }
+    push_str_bytes(mut out, "]}")
+}
+
+/// The CLI: `generate --model DIR --prompt TEXT --max-tokens N`. Encodes the text with
+/// the tokenizer, generates greedily and prints the generated text.
+fn generate_cli(dir: str, prompt: str, max_tokens: u64) -> u8 needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let tok = blood_serve.tokenizer.Tokenizer.load_dir(dir) catch { _ => { say("tokenizer: cannot load $dir/tiktoken.model\n"); return 1 } }
+    let ids = blood_serve.tokenizer.Tokenizer.encode(tok, prompt, false) catch { _ => { say("encode\n"); return 1 } }
+    if ids.len() == 0 { say("empty prompt\n"); return 1 }
+    let m = blood_serve.q4.bind_model(files, 40) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
+    let g = blood_serve.q4.generate(files, m, ids.view_of(), max_tokens, GEN_WORKERS) catch { _ => { say("generate\n"); return 1 } }
+    let text = blood_serve.tokenizer.Tokenizer.decode(tok, g.view_of(), false)
+    say("$text\n")
+    0
 }
 
 /// Comma-separated u32 list, e.g. "760,6511,314".
@@ -467,4 +616,42 @@ fn seqcheck(dir: str, ids_arg: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.t
     for k in 0..5 { say("${ids5[k]}:${vals5[k]} ") }
     say("\n")
     0
+}
+
+
+/// One prompt: baseline `q4::generate` vs `generate_mtp`, both `n_new` tokens, from this run's
+/// own two passes (the recorded reference.json answers are wrong — their script fed the last
+/// prompt token twice). Prints draft stats; returns the mismatch count (0 = identical).
+fn mtp_one(files: blood_serve.st.Files, m: blood_serve.q4.Model, mw: blood_serve.q4.MtpModel,
+    name: str, ids: [u32], n_new: u64, workers: u64) -> u64 needs { std.os.Libc, std.tasks.Tasks } {
+    say("$name: baseline $n_new tokens\n")
+    let base: Vec<u32> = try { blood_serve.q4.generate(files, m, ids, n_new, workers)? }
+        catch { _ => { say("$name: baseline failed\n"); return 999999 } }
+    say("$name: mtp $n_new tokens\n")
+    let out = try { blood_serve.q4.generate_mtp(files, m, mw, ids, n_new, workers)? }
+        catch { _ => { say("$name: mtp failed\n"); return 999999 } }
+    let bad: u64 = 0
+    for i in 0..n_new {
+        if out.tokens[i] != base[i] {
+            if bad < 3 { say("$name: mismatch at $i: mtp=${out.tokens[i]} baseline=${base[i]}\n") }
+            bad += 1
+        }
+    }
+    let tpp = out.emitted.to_f32() / out.rounds.to_f32()
+    let dap = out.accepted.to_f32() / out.rounds.to_f32()
+    say("$name: rounds=${out.rounds} accepted=${out.accepted} emitted=${out.emitted} tok/pass=$tpp draft-accept/pass=$dap mismatches=$bad\n")
+    bad
+}
+
+/// MTP end-to-end check: two recorded prompts, 32 tokens each, baseline vs speculation.
+fn mtpcheck(dir: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let m = blood_serve.q4.bind_model(files, 40) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
+    let mw = blood_serve.q4.bind_mtp(files) catch { blood_serve.st.Err { why } => { say("bind mtp: $why\n"); return 1 } }
+    let p0: [u32] = [760, 6511, 314, 9338, 369]
+    let p1: [u32] = [727, 884, 2784, 11, 292, 1590, 198, 262, 460, 264, 478, 292, 271, 1302, 25078, 7, 17, 11, 220, 18, 578]
+    let bad0 = mtp_one(files, m, mw, "short_english", p0, 32, 4)
+    let bad1 = mtp_one(files, m, mw, "code", p1, 32, 4)
+    if bad0 == 0 && bad1 == 0 { say("mtp: PASS, tokens identical with and without prediction\n"); 0 } else { say("mtp: FAIL\n"); 1 }
 }

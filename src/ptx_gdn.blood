@@ -106,15 +106,25 @@ priv fn proj_program() -> str {
 /// tokens in order so the history stays correct. `convolve` in `recurrent.blood`: the taps are
 /// four f32 per channel; the sum is history[i]*t0 + history[n+i]*t1 + history[2n+i]*t2 + raw*t3;
 /// SiLU is x / (1 + exp(-x)); then the history shifts and the raw joins it.
+/// The history lives in a sequence pool: `%d5` is the per-token sequence numbers (u32 per
+/// token) and `%d6` the bytes per slot; the history base is reloaded each token, so tokens of
+/// many sequences can share one call. A single-sequence pass passes a zeroed sequence array
+/// and stride 0, which keeps slot 0.
 priv fn conv_program() -> str {
     let body = blood_serve.ptx.place("${CH}", "1")
     body.push("mul.wide.u32 %d22, %r20, 4;\n")
+    body.push("mov.u64 %d30, %d22;\n") // channel offset, kept for the per-token reload
     body.push("mov.u64 %d10, %d2;\nadd.u64 %d10, %d10, %d22;\n") // history channel i
     body.push("mul.wide.u32 %d23, %r20, 16;\n")
     body.push("mov.u64 %d11, %d1;\nadd.u64 %d11, %d11, %d23;\n") // four taps of channel i
     body.push("mov.u64 %d12, %d0;\nadd.u64 %d12, %d12, %d22;\n") // qkvz channel i, token 0
     body.push("mov.u64 %d13, %d3;\nadd.u64 %d13, %d13, %d22;\n") // conv out channel i, token 0
+    body.push("mov.u32 %r30, 0;\n") // token index
     body.push("gconv_t:\n")
+    // history base for this token: hist + seq * stride + channel offset
+    body.push("mul.wide.u32 %d24, %r30, 4;\nadd.u64 %d24, %d5, %d24;\nld.global.u32 %r31, [%d24];\n")
+    body.push("cvt.u32.u64 %r32, %d6;\nmul.wide.u32 %d24, %r31, %r32;\n")
+    body.push("mov.u64 %d10, %d2;\nadd.u64 %d10, %d10, %d24;\nadd.u64 %d10, %d10, %d30;\n")
     body.push("ld.global.f32 %f20, [%d10];\n")
     body.push("ld.global.f32 %f21, [%d10+32768];\n")
     body.push("ld.global.f32 %f22, [%d10+65536];\n")
@@ -136,10 +146,11 @@ priv fn conv_program() -> str {
     body.push("st.global.f32 [%d10+65536], %f23;\n")
     body.push("add.u64 %d12, %d12, ${QKVZ_BYTES};\n")
     body.push("add.u64 %d13, %d13, ${CH_BYTES};\n")
+    body.push("add.u32 %r30, %r30, 1;\n")
     body.push("sub.u32 %r4, %r4, 1;\n")
     body.push("setp.ne.u32 %p2, %r4, 0;\n")
     body.push("@%p2 bra gconv_t;\n")
-    blood_serve.ptx.kernel("gdn_conv", 5, body)
+    blood_serve.ptx.kernel("gdn_conv", 7, body)
 }
 
 /// The per-head L2 norm of Q and K, one thread per head (`%r20`, 0..32), looping over tokens.
@@ -193,9 +204,14 @@ priv fn norm_program() -> str {
 /// the row takes `d * k`, and the readout is `(row . q) / sqrt(128)`. Value head `h` reads
 /// key head `h / 2` for both q and k (the interleaved repeat of transformers' Qwen4Moe).
 /// beta and alpha come from the token's `ba` row; `a` and `dt` from the kernel coefficients.
+/// The matrix lives in a sequence pool: `%d7` is the per-token sequence numbers (u32 per
+/// token) and `%d8` the bytes per slot; the matrix base is reloaded each token, so tokens of
+/// many sequences can share one call. A single-sequence pass passes a zeroed sequence array
+/// and stride 0, which keeps slot 0.
 priv fn delta_program() -> str {
     let body = blood_serve.ptx.place("${VHD}", "1")
     body.push("mov.u32 %r4, %r6;\n") // tokens left (n is the seventh parameter)
+    body.push("mov.u32 %r30, 0;\n") // token index
     // h = idx / 128, i = idx % 128, hq = h / 2.
     body.push("shr.u32 %r26, %r20, 7;\n")
     body.push("and.b32 %r27, %r20, 127;\n")
@@ -219,9 +235,14 @@ priv fn delta_program() -> str {
     body.push("mul.wide.u32 %d24, %r20, ${DHEAD};\n")
     body.push("mov.u64 %d13, %d2;\nadd.u64 %d13, %d13, %d24;\n") // matrix row: mat + idx*512
     body.push("mov.u64 %d18, %d13;\n")
+    body.push("mov.u64 %d29, %d24;\n") // idx * DHEAD, kept for the per-token reload
     body.push("mul.wide.u32 %d23, %r20, 4;\n")
     body.push("mov.u64 %d17, %d3;\nadd.u64 %d17, %d17, %d23;\n") // head out: head + idx*4
     body.push("gdelta_t:\n")
+    // matrix base for this token: mat + seq * stride + idx * DHEAD
+    body.push("mul.wide.u32 %d24, %r30, 4;\nadd.u64 %d24, %d7, %d24;\nld.global.u32 %r31, [%d24];\n")
+    body.push("cvt.u32.u64 %r32, %d8;\nmul.wide.u32 %d24, %r31, %r32;\n")
+    body.push("add.u64 %d24, %d24, %d29;\nadd.u64 %d18, %d2, %d24;\n")
     body.push("mov.u64 %d13, %d18;\n")
     body.push("mov.u64 %d14, %d25;\n")
     body.push("mov.u64 %d15, %d26;\n")
@@ -295,10 +316,11 @@ priv fn delta_program() -> str {
     body.push("add.u64 %d26, %d26, ${KADV};\n")
     body.push("add.u64 %d16, %d16, ${KADV};\n")
     body.push("add.u64 %d17, %d17, ${HADV};\n")
+    body.push("add.u32 %r30, %r30, 1;\n")
     body.push("sub.u32 %r4, %r4, 1;\n")
     body.push("setp.ne.u32 %p2, %r4, 0;\n")
     body.push("@%p2 bra gdelta_t;\n")
-    blood_serve.ptx.kernel("gdn_delta", 7, body)
+    blood_serve.ptx.kernel("gdn_delta", 9, body)
 }
 
 /// The gated norm: one thread per value head (`%r20`), looping over tokens. `gate` in
@@ -453,12 +475,37 @@ pub struct Dev {
     pub gated: u64,
     pub out: u64,
     pub nmax: u64,
+    /// Zeroed `nmax` u32: the sequence numbers a single-sequence pass feeds the kernels.
+    pub seq0: u64,
     priv allocs: Vec<u64>,
 }
 
 /// Uploads the layer's weights and zeroes the state. `nmax` is the largest token count one call
 /// may carry; the scratch is sized for it.
 pub fn init(files: blood_serve.st.Files, layer: u64, nmax: u64) -> Dev needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let allocs: Vec<u64> = []
+    let hist: u64 = take(mut allocs, 3 * CH * 4)?
+    let mat: u64 = take(mut allocs, VH * D * D * 4)?
+    let d = init_with(files, layer, nmax, hist, mat)?
+    d.allocs.push(hist)
+    d.allocs.push(mat)
+    // The state starts at zero, like a fresh `recurrent.Cache`.
+    blood_serve.gpu.Accelerator.write_floats(d.hist, Vec.filled(3 * CH, 0.0f32))?
+    blood_serve.gpu.Accelerator.write_floats(d.mat, Vec.filled(VH * D * D, 0.0f32))?
+    d
+}
+
+/// Like `init`, but the recurrent state is the caller's: `hist_at` and `mat_at` are slot-0
+/// bases of a `blood_serve.gpustate.SeqPool`, and `run_seqs_at` runs many sequences at once
+/// with the pool's bytes-per-slot stride. `free` releases only this block's own allocations.
+pub fn init_with_state(files: blood_serve.st.Files, layer: u64, nmax: u64, hist_at: u64, mat_at: u64) -> Dev
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    init_with(files, layer, nmax, hist_at, mat_at)?
+}
+
+/// The shared part of the two inits: weights up, scratch sized, state assumed already zeroed.
+priv fn init_with(files: blood_serve.st.Files, layer: u64, nmax: u64, hist: u64, mat: u64) -> Dev
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     let allocs: Vec<u64> = []
     // The five BF16 matrices go up as raw bytes; the programs decode them.
     let d = Dev {
@@ -471,8 +518,8 @@ pub fn init(files: blood_serve.st.Files, layer: u64, nmax: u64) -> Dev needs { b
         wdt: take(mut allocs, VH * 4)?,
         wnorm: take(mut allocs, D * 4)?,
         wout: take(mut allocs, EMBED * INNER * 2)?,
-        hist: take(mut allocs, 3 * CH * 4)?,
-        mat: take(mut allocs, VH * D * D * 4)?,
+        hist,
+        mat,
         xbuf: take(mut allocs, nmax * EMBED * 4)?,
         qkvz: take(mut allocs, nmax * QKVZ * 4)?,
         conv: take(mut allocs, nmax * CH * 4)?,
@@ -480,6 +527,7 @@ pub fn init(files: blood_serve.st.Files, layer: u64, nmax: u64) -> Dev needs { b
         head: take(mut allocs, nmax * INNER * 4)?,
         gated: take(mut allocs, nmax * INNER * 4)?,
         out: take(mut allocs, nmax * EMBED * 4)?,
+        seq0: take(mut allocs, nmax * 4)?,
         nmax, allocs,
     }
     blood_serve.gpu.Accelerator.write(d.wqkv, raw(files, la("in_proj_qkv.weight", layer))?)?
@@ -495,9 +543,8 @@ pub fn init(files: blood_serve.st.Files, layer: u64, nmax: u64) -> Dev needs { b
     blood_serve.gpu.Accelerator.write_floats(d.wa, aneg)?
     blood_serve.gpu.Accelerator.write_floats(d.wdt, decoded(files, la("dt_bias", layer), VH)?)?
     blood_serve.gpu.Accelerator.write_floats(d.wnorm, decoded(files, la("norm.weight", layer), D)?)?
-    // The state starts at zero, like a fresh `recurrent.Cache`.
-    blood_serve.gpu.Accelerator.write_floats(d.hist, Vec.filled(3 * CH, 0.0f32))?
-    blood_serve.gpu.Accelerator.write_floats(d.mat, Vec.filled(VH * D * D, 0.0f32))?
+    // The zeroed sequence numbers a single-sequence pass feeds the kernels.
+    blood_serve.gpu.Accelerator.write_floats(d.seq0, Vec.filled(nmax, 0.0f32))?
     d
 }
 
@@ -522,9 +569,26 @@ pub fn run(d: Dev, x: [f32]) -> Vec<f32> needs { blood_serve.gpu.Accelerator } f
 pub fn run_at(d: Dev, x_at: u64, out_at: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     blood_serve.gpu.Accelerator.start("gdn_proj", ((NOUT + 255) / 256, n), (256, 1),
         [x_at, d.wqkv, d.wz, d.wbeta, d.walpha, d.qkvz, d.ba, n])?
-    blood_serve.gpu.Accelerator.start("gdn_conv", (CH / 256, 1), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n])?
+    blood_serve.gpu.Accelerator.start("gdn_conv", (CH / 256, 1), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n, d.seq0, 0])?
     blood_serve.gpu.Accelerator.start("gdn_norm", (1, 1), (KH2, 1), [d.conv, n])?
-    blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 256, 1), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n])?
+    blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 256, 1), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n, d.seq0, 0])?
+    blood_serve.gpu.Accelerator.start("gdn_gate", (1, 1), (VH, 1), [d.head, d.qkvz, d.wnorm, d.gated, n])?
+    blood_serve.gpu.Accelerator.start("gdn_out", (EMBED / 256, n), (256, 1), [d.gated, d.wout, out_at, n])?
+}
+
+/// One pass over tokens of many sequences: `seqs_at` is a GPU address of `n` u32 sequence
+/// numbers (one per token row of `x_at`), and `hist_stride` / `mat_stride` the bytes per slot
+/// of the sequence pool the state lives in. Each token reads and writes the state of its own
+/// sequence; tokens of one sequence must appear in order, which a scheduler pass guarantees.
+/// As `run_at` with a zeroed sequence array and stride 0 is the single-sequence case.
+pub fn run_seqs_at(d: Dev, x_at: u64, out_at: u64, n: u64, seqs_at: u64, hist_stride: u64, mat_stride: u64)
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    if n > d.nmax { fail gpu_err("bad token count for the block") }
+    blood_serve.gpu.Accelerator.start("gdn_proj", ((NOUT + 255) / 256, n), (256, 1),
+        [x_at, d.wqkv, d.wz, d.wbeta, d.walpha, d.qkvz, d.ba, n])?
+    blood_serve.gpu.Accelerator.start("gdn_conv", (CH / 256, 1), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n, seqs_at, hist_stride])?
+    blood_serve.gpu.Accelerator.start("gdn_norm", (1, 1), (KH2, 1), [d.conv, n])?
+    blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 256, 1), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n, seqs_at, mat_stride])?
     blood_serve.gpu.Accelerator.start("gdn_gate", (1, 1), (VH, 1), [d.head, d.qkvz, d.wnorm, d.gated, n])?
     blood_serve.gpu.Accelerator.start("gdn_out", (EMBED / 256, n), (256, 1), [d.gated, d.wout, out_at, n])?
 }
@@ -548,7 +612,7 @@ pub fn run_timed_at(d: Dev, x_at: u64, out_at: u64, n: u64, mut ts: [u64])
     wait_one(out_at)?
     let t1 = std.time.wall_ns().to_u64()
     ts[0] = t1 - t0
-    blood_serve.gpu.Accelerator.start("gdn_conv", (CH / 256, 1), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n])?
+    blood_serve.gpu.Accelerator.start("gdn_conv", (CH / 256, 1), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n, d.seq0, 0])?
     wait_one(out_at)?
     let t2 = std.time.wall_ns().to_u64()
     ts[1] = t2 - t1
@@ -556,7 +620,7 @@ pub fn run_timed_at(d: Dev, x_at: u64, out_at: u64, n: u64, mut ts: [u64])
     wait_one(out_at)?
     let t3 = std.time.wall_ns().to_u64()
     ts[2] = t3 - t2
-    blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 256, 1), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n])?
+    blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 256, 1), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n, d.seq0, 0])?
     wait_one(out_at)?
     let t4 = std.time.wall_ns().to_u64()
     ts[3] = t4 - t3
