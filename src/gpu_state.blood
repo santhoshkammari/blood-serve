@@ -1,0 +1,114 @@
+/// Per-sequence GPU state for many sequences in one pass.
+///
+/// One big buffer with fixed slots. Slot `s` holds, in order: the recurrent state of every GDN
+/// layer (3 channels of convolution history, then the 32x128x128 delta matrix), then the
+/// attention cache of every attention layer (k, v, raw and pooled rows, `ctx` positions deep).
+/// A pass carries tokens of many sequences: each token row has a sequence number in a `Pass`
+/// buffer, and the PTX programs of `ptx_gdn` and `ptx_attn` index this buffer with it, so the
+/// programs of one layer run all sequences at once, each on its own state.
+///
+/// A slot that is freed is zeroed with `zero_slot`, so the next request that takes it starts
+/// clean, like a fresh `recurrent.Cache` or `attention.Cache`.
+namespace blood_serve.gpustate
+
+/// Convolution history of one GDN layer for one sequence: 3 taps of 8192 channels, f32.
+pub const GDN_HIST: u64 = 3 * 8192 * 4
+/// Delta matrix of one GDN layer for one sequence: 32 value heads of 128x128, f32.
+pub const GDN_MAT: u64 = 32 * 128 * 128 * 4
+/// One GDN layer's state per sequence, bytes.
+pub const GDN_SEQ: u64 = GDN_HIST + GDN_MAT
+/// One k or v row per position, bytes: 2 kv heads of 256, f32.
+pub const KV_ROW: u64 = 2 * 256 * 4
+/// One indexer raw or pooled row per position, bytes: 128, f32.
+pub const IDX_ROW: u64 = 128 * 4
+
+/// One attention layer's state per sequence at `ctx` positions, bytes: k, v, raw, pooled.
+pub fn attn_seq_bytes(ctx: u64) -> u64 { ctx * (2 * KV_ROW + 2 * IDX_ROW) }
+
+/// Bytes of state one sequence needs: `n_gdn` GDN layers and `n_attn` attention layers at
+/// `ctx` positions. Scratch (token rows, scores) is shared by all sequences and not counted.
+pub fn seq_bytes(n_gdn: u64, n_attn: u64, ctx: u64) -> u64 {
+    n_gdn * GDN_SEQ + n_attn * attn_seq_bytes(ctx)
+}
+
+/// The big buffer: `slots` fixed slots of `seq_bytes` bytes each, all zeroed at `new`.
+pub struct SeqPool {
+    pub at: u64,
+    pub slots: u64,
+    pub ctx: u64,
+    pub n_gdn: u64,
+    pub n_attn: u64,
+    pub seq_bytes: u64,
+    priv alloc: u64,
+}
+
+pub fn pool_new(n_gdn: u64, n_attn: u64, ctx: u64, slots: u64) -> SeqPool
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let sb: u64 = seq_bytes(n_gdn, n_attn, ctx)
+    let at: u64 = blood_serve.gpu.Accelerator.reserve(sb * slots)?
+    blood_serve.gpu.Accelerator.write_floats(at, Vec.filled(sb / 4, 0.0f32))?
+    SeqPool { at, slots, ctx, n_gdn, n_attn, seq_bytes: sb, alloc: at }
+}
+
+pub fn pool_free(p: SeqPool) needs { blood_serve.gpu.Accelerator } {
+    blood_serve.gpu.Accelerator.release(p.alloc)
+}
+
+/// GDN convolution history of `layer`, slot 0 base; add `seq * seq_bytes` for slot `seq`.
+pub fn gdn_hist_at(p: SeqPool, layer: u64) -> u64 { p.at + layer * GDN_SEQ }
+
+/// GDN delta matrix of `layer`, slot 0 base; add `seq * seq_bytes` for slot `seq`.
+pub fn gdn_mat_at(p: SeqPool, layer: u64) -> u64 { p.at + layer * GDN_SEQ + GDN_HIST }
+
+/// Where the attention section of a slot starts.
+fn attn_base(p: SeqPool) -> u64 { p.at + p.n_gdn * GDN_SEQ }
+
+/// k of `layer` at slot 0 base; add `seq * seq_bytes` for slot `seq`.
+pub fn attn_k_at(p: SeqPool, layer: u64) -> u64 {
+    attn_base(p) + layer * attn_seq_bytes(p.ctx)
+}
+
+/// v of `layer` at slot 0 base.
+pub fn attn_v_at(p: SeqPool, layer: u64) -> u64 { attn_k_at(p, layer) + p.ctx * KV_ROW }
+
+/// Indexer raw rows of `layer` at slot 0 base.
+pub fn attn_raw_at(p: SeqPool, layer: u64) -> u64 { attn_k_at(p, layer) + 2 * p.ctx * KV_ROW }
+
+/// Indexer pooled rows of `layer` at slot 0 base.
+pub fn attn_pooled_at(p: SeqPool, layer: u64) -> u64 { attn_raw_at(p, layer) + p.ctx * IDX_ROW }
+
+/// Zeroes one slot, so a freed slot starts clean when a later request takes it.
+pub fn zero_slot(p: SeqPool, slot: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.gpu.Accelerator.write_floats(p.at + slot * p.seq_bytes, Vec.filled(p.seq_bytes / 4, 0.0f32))?
+}
+
+/// Per-pass token arrays on the GPU: `nmax` sequence numbers then `nmax` positions, u32 each.
+pub struct Pass {
+    pub at: u64,
+    pub nmax: u64,
+    priv alloc: u64,
+}
+
+/// Reserves and zeroes a pass buffer for at most `nmax` tokens.
+pub fn pass_new(nmax: u64) -> Pass needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let at: u64 = blood_serve.gpu.Accelerator.reserve(nmax * 8)?
+    blood_serve.gpu.Accelerator.write_floats(at, Vec.filled(nmax * 2, 0.0f32))?
+    Pass { at, nmax, alloc: at }
+}
+
+pub fn pass_free(p: Pass) needs { blood_serve.gpu.Accelerator } {
+    blood_serve.gpu.Accelerator.release(p.alloc)
+}
+
+/// Address of the sequence-number array of this pass.
+pub fn seqs_at(p: Pass) -> u64 { p.at }
+
+/// Address of the position array of this pass.
+pub fn pos_at(p: Pass) -> u64 { p.at + p.nmax * 4 }
+
+/// Writes the per-token sequence numbers and positions of one pass.
+pub fn pass_write(p: Pass, seqs: [u32], poss: [u32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    if seqs.len() > p.nmax || poss.len() > p.nmax { fail blood_serve.gpu.GpuError { why: "pass too small" } }
+    blood_serve.gpu.Accelerator.write_numbers(p.at, seqs)?
+    blood_serve.gpu.Accelerator.write_numbers(p.at + p.nmax * 4, poss)?
+}
