@@ -510,14 +510,62 @@ pub fn run(d: Dev, x: [f32]) -> Vec<f32> needs { blood_serve.gpu.Accelerator } f
     }
     let n = x.len() / EMBED
     blood_serve.gpu.Accelerator.write_floats(d.xbuf, x)?
+    run_at(d, d.xbuf, d.out, n)?
+    let out = Vec.filled(n * EMBED, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut out, d.out)?
+    out
+}
+
+/// Runs the six programs over the `n` rows of `EMBED` f32 at `x_at`, writing `n` rows of `EMBED`
+/// f32 to `out_at`. Nothing crosses the bus: the input stays where the caller put it and the
+/// output goes where the caller wants it, as in `run` without the copies.
+pub fn run_at(d: Dev, x_at: u64, out_at: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     blood_serve.gpu.Accelerator.start("gdn_proj", ((NOUT + 255) / 256, n), (256, 1),
-        [d.xbuf, d.wqkv, d.wz, d.wbeta, d.walpha, d.qkvz, d.ba, n])?
+        [x_at, d.wqkv, d.wz, d.wbeta, d.walpha, d.qkvz, d.ba, n])?
     blood_serve.gpu.Accelerator.start("gdn_conv", (CH / 256, 1), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n])?
     blood_serve.gpu.Accelerator.start("gdn_norm", (1, 1), (KH2, 1), [d.conv, n])?
     blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 256, 1), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n])?
     blood_serve.gpu.Accelerator.start("gdn_gate", (1, 1), (VH, 1), [d.head, d.qkvz, d.wnorm, d.gated, n])?
-    blood_serve.gpu.Accelerator.start("gdn_out", (EMBED / 256, n), (256, 1), [d.gated, d.wout, d.out, n])?
-    let out = Vec.filled(n * EMBED, 0.0f32)
-    blood_serve.gpu.Accelerator.read_floats(mut out, d.out)?
-    out
+    blood_serve.gpu.Accelerator.start("gdn_out", (EMBED / 256, n), (256, 1), [d.gated, d.wout, out_at, n])?
+}
+
+/// Waits until everything started before is done, so a timer read after it sees the true end.
+/// The driver has no event calls here, so one value is read back: the copy waits for the device.
+priv fn wait_one(at: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let one = Vec.filled(1, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut one, at)?
+}
+
+/// Like `run_at`, but the device is waited on after every program and each program's wall-clock
+/// nanoseconds go to `ts[i]`, `i` in launch order: gdn_proj, gdn_conv, gdn_norm, gdn_delta,
+/// gdn_gate, gdn_out. `ts` must have six slots. The waits make the call slower than `run_at`
+/// but give the same numbers; the gaps between programs are not in `ts`.
+pub fn run_timed_at(d: Dev, x_at: u64, out_at: u64, n: u64, mut ts: [u64])
+    needs { blood_serve.gpu.Accelerator, std.sys.Clock } fails { blood_serve.gpu.GpuError } {
+    let t0 = std.time.wall_ns().to_u64()
+    blood_serve.gpu.Accelerator.start("gdn_proj", ((NOUT + 255) / 256, n), (256, 1),
+        [x_at, d.wqkv, d.wz, d.wbeta, d.walpha, d.qkvz, d.ba, n])?
+    wait_one(out_at)?
+    let t1 = std.time.wall_ns().to_u64()
+    ts[0] = t1 - t0
+    blood_serve.gpu.Accelerator.start("gdn_conv", (CH / 256, 1), (256, 1), [d.qkvz, d.wconv, d.hist, d.conv, n])?
+    wait_one(out_at)?
+    let t2 = std.time.wall_ns().to_u64()
+    ts[1] = t2 - t1
+    blood_serve.gpu.Accelerator.start("gdn_norm", (1, 1), (KH2, 1), [d.conv, n])?
+    wait_one(out_at)?
+    let t3 = std.time.wall_ns().to_u64()
+    ts[2] = t3 - t2
+    blood_serve.gpu.Accelerator.start("gdn_delta", (VHD / 256, 1), (256, 1), [d.ba, d.conv, d.mat, d.head, d.wa, d.wdt, n])?
+    wait_one(out_at)?
+    let t4 = std.time.wall_ns().to_u64()
+    ts[3] = t4 - t3
+    blood_serve.gpu.Accelerator.start("gdn_gate", (1, 1), (VH, 1), [d.head, d.qkvz, d.wnorm, d.gated, n])?
+    wait_one(out_at)?
+    let t5 = std.time.wall_ns().to_u64()
+    ts[4] = t5 - t4
+    blood_serve.gpu.Accelerator.start("gdn_out", (EMBED / 256, n), (256, 1), [d.gated, d.wout, out_at, n])?
+    wait_one(out_at)?
+    let t6 = std.time.wall_ns().to_u64()
+    ts[5] = t6 - t5
 }
