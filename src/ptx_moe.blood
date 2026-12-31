@@ -45,9 +45,9 @@ fn sigmoid(b: u64, a: u64) -> str {
     "mul.f32 %f60, %f$a, $NEG_LOG2E;\nex2.approx.f32 %f60, %f60;\nadd.f32 %f60, %f60, $ONE;\ndiv.rn.f32 %f$b, $ONE, %f60;\n"
 }
 
-/// Counts down `%r63` from `n` over `body`, like `blood_serve.ptx.repeat` but with its own label.
+/// Runs `body` `n` times with `%r63` counting `n - 1` down to 0, so the body can use the count.
 fn doloop(lbl: str, n: u64, body: str) -> str {
-    "mov.u32 %r63, $n;\n$lbl:\n$body sub.u32 %r63, %r63, 1;\nsetp.ne.u32 %p2, %r63, 0;\n@%p2 bra $lbl;\n"
+    "mov.u32 %r63, ${n - 1};\n$lbl:\n$body setp.eq.u32 %p2, %r63, 0;\n@%p2 bra ${lbl}_end;\nsub.u32 %r63, %r63, 1;\nbra $lbl;\n${lbl}_end:\n"
 }
 
 /// One product per i with an F32 weight row: `%f<a> += f32[%d<w>] * f32[%d<x>]`.
@@ -79,7 +79,7 @@ fn route() -> str {
     b.push("mov.f64 %g0, 0d0000000000000000;\nmov.u32 %r62, 0;\nsme:\n")
     b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\n")
     b.push("sub.f32 %f1, %f1, %f3;\nmul.f32 %f1, %f1, $NEG_LOG2E;\nex2.approx.f32 %f1, %f1;\nst.global.f32 [%d43], %f1;\n")
-    b.push("cvt.rn.f64.f32 %g1, %f1;\nadd.rn.f64 %g0, %g0, %g1;\nadd.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra sme;\n")
+    b.push("cvt.f64.f32 %g1, %f1;\nadd.rn.f64 %g0, %g0, %g1;\nadd.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra sme;\n")
     b.push("mov.f64 %g1, 0d3FF0000000000000;\ndiv.rn.f64 %g1, %g1, %g0;\ncvt.rn.f32.f64 %f10, %g1;\n")
     b.push("mov.u32 %r62, 0;\nsms:\n")
     b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\nmul.rn.f32 %f1, %f1, %f10;\nst.global.f32 [%d43], %f1;\n")
@@ -100,7 +100,7 @@ fn route() -> str {
     b.push("add.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra ins;\n")
     // Shares: each chosen probability over their sum, floored like `q4moe.shares`.
     b.push("mov.f64 %g0, 0d0000000000000000;\n")
-    b.push("${doloop("shl", 8, "mul.wide.u32 %d43, %r63, 4;\nadd.u64 %d43, %d45, %d43;\nld.global.u32 %r67, [%d43];\nmul.wide.u32 %d43, %r67, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\ncvt.rn.f64.f32 %g1, %f1;\nadd.rn.f64 %g0, %g0, %g1;\n")}")
+    b.push("${doloop("shl", 8, "mul.wide.u32 %d43, %r63, 4;\nadd.u64 %d43, %d45, %d43;\nld.global.u32 %r67, [%d43];\nmul.wide.u32 %d43, %r67, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\ncvt.f64.f32 %g1, %f1;\nadd.rn.f64 %g0, %g0, %g1;\n")}")
     b.push("cvt.rn.f32.f64 %f11, %g0;\nsetp.lt.f32 %p3, %f11, $MIN_SUM;\n@%p3 mov.f32 %f11, $MIN_SUM;\nmul.wide.u32 %d46, %r20, 32;\nadd.u64 %d46, %d4, %d46;\n")
     b.push("${doloop("shw", 8, "mul.wide.u32 %d43, %r63, 4;\nadd.u64 %d43, %d45, %d43;\nld.global.u32 %r67, [%d43];\nmul.wide.u32 %d43, %r67, 4;\nadd.u64 %d43, %d44, %d43;\nld.global.f32 %f1, [%d43];\ndiv.rn.f32 %f1, %f1, %f11;\nmul.wide.u32 %d43, %r63, 4;\nadd.u64 %d43, %d46, %d43;\nst.global.f32 [%d43], %f1;\n")}")
     blood_serve.ptx.kernel("route", 8, b)
@@ -164,8 +164,35 @@ fn blend() -> str {
     blood_serve.ptx.kernel("blend", 6, b)
 }
 
+/// A probe for debugging: `%d0` x, `%d1` router (BF16), `%d2` out (f32 x 4): out[0] = x[0],
+/// out[1] = bf16 w[0][0], out[2] = x[0] * w[0][0], out[3] = the full expert-0 dot product.
+fn probe() -> str {
+    let b = "ld.global.f32 %f0, [%d0];\nst.global.f32 [%d2], %f0;\n"
+    b.push("${bf16(60, "%d1", 0)}mov.b32 %f1, %r60;\nst.global.f32 [%d2+4], %f1;\n")
+    b.push("mul.rn.f32 %f2, %f0, %f60;\nst.global.f32 [%d2+8], %f2;\n")
+    b.push("mov.u64 %d50, %d1;\nmov.u64 %d51, %d0;\n")
+    b.push("mov.f32 %f0, $ZERO;\n${doloop("pb", 2048, dot1(0, "%d1", "%d0"))}st.global.f32 [%d2+12], %f0;\n")
+    b.push("add.u64 %d41, %d50, 4096;\nmov.u64 %d42, %d51;\nmov.f32 %f10, $ZERO;\n${doloop("q1", 2048, dot1(10, "%d41", "%d42"))}st.global.f32 [%d2+16], %f10;\n")
+    b.push("add.u64 %d41, %d50, 8192;\nmov.u64 %d42, %d51;\nmov.f32 %f10, $ZERO;\n${doloop("q2", 2048, dot1(10, "%d41", "%d42"))}st.global.f32 [%d2+20], %f10;\n")
+    b.push("add.u64 %d41, %d50, 12288;\nmov.u64 %d42, %d51;\nmov.f32 %f10, $ZERO;\n${doloop("q3", 2048, dot1(10, "%d41", "%d42"))}st.global.f32 [%d2+24], %f10;\n")
+    blood_serve.ptx.kernel("probe", 3, b)
+}
+
+/// Debug: route's expert dot-product loop alone, no softmax: `%d0` x, `%d1` router, `%d2` out,
+/// `%r3` tokens. Stores the 256 raw logits.
+fn rdot() -> str {
+    let b = "mov.u32 %r20, %ctaid.x;\nsetp.ge.u32 %p0, %r20, %r3;\n@%p0 ret;\n"
+    b.push("mul.wide.u32 %d40, %r20, 8192;\nadd.u64 %d40, %d0, %d40;\nmul.wide.u32 %d44, %r20, 1024;\nadd.u64 %d44, %d2, %d44;\n")
+    b.push("mov.u32 %r62, 0;\nel2:\n")
+    b.push("mul.wide.u32 %d41, %r62, 4096;\nadd.u64 %d41, %d1, %d41;\nmov.u64 %d42, %d40;\nmov.f32 %f0, $ZERO;\n")
+    b.push("${doloop("rd", 2048, dot1(0, "%d41", "%d42"))}")
+    b.push("mul.wide.u32 %d43, %r62, 4;\nadd.u64 %d43, %d44, %d43;\nst.global.f32 [%d43], %f0;\n")
+    b.push("add.u32 %r62, %r62, 1;\nsetp.ne.u32 %p2, %r62, 256;\n@%p2 bra el2;\n")
+    blood_serve.ptx.kernel("rdot", 4, b)
+}
+
 /// Every program of this file, with the usual header.
-pub fn programs() -> str { "${blood_serve.ptx.HEAD}${route()}${gateup()}${down()}${shared_gateup()}${shared_down()}${blend()}" }
+pub fn programs() -> str { "${blood_serve.ptx.HEAD}${route()}${gateup()}${down()}${shared_gateup()}${shared_down()}${blend()}${probe()}${rdot()}" }
 
 /// One batch's (token, expert) pairs, grouped by expert: counting sort over the router's choices,
 /// so every expert's tokens sit together and the gate/up/down programs walk them in order.
