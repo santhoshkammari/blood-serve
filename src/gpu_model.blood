@@ -272,6 +272,8 @@ pub fn load_block(files: blood_serve.st.Files, b: blood_serve.q4.Block, base: st
     blood_serve.gpu.Accelerator.write(ffn_mix.down, raw(files, "$mp.input_mix_weight_down.weight")?)?
     blood_serve.gpu.Accelerator.write(ffn_mix.down + RANK * WIDE * 2, raw(files, "$mp.block_inject_weight.weight")?)?
     blood_serve.gpu.Accelerator.write(ffn_mix.up, raw(files, "$mp.input_mix_weight_up.weight")?)?
+    for at in [attn_mix.down, ffn_mix.down] { blood_serve.ptx.to_half(at, DOWN_ROWS * WIDE * 2)? }
+    for at in [attn_mix.up, ffn_mix.up] { blood_serve.ptx.to_half(at, WIDE * RANK * 2)? }
     blood_serve.gpu.Accelerator.write_floats(ffn_mix.norm, gain(files, "$mp.hc_norm.weight", WIDE)?)?
     if before.len() > 0 {
         let o = before[0]

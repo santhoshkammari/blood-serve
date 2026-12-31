@@ -1,6 +1,6 @@
 /// Many sequences in one pass: the GDN block (layer 0) and the attention block (layer 3), each
 /// run once over tokens of 8 sequences of different lengths, must give every sequence the same
-/// output as running that sequence alone, within 1e-5 relative error; and a slot that is zeroed
+/// output as running that sequence alone, within 1e-4 relative error; and a slot that is zeroed
 /// and used again must start clean, matching a fresh solo run. Needs a GPU and the checkpoint;
 /// on a machine without either, `blood test -k` this name fails on purpose.
 namespace blood_serve.gpustate
@@ -95,10 +95,10 @@ test "gdn layer 0: one pass of 8 sequences equals solo runs, reused slot starts 
                 let n: u64 = lens[s] * 2048
                 let (rel, _) = relerr(got[offs[s] * 2048..offs[s] * 2048 + n], solo[offs[s] * 2048..offs[s] * 2048 + n])
                 dbg("seq $s len ${lens[s]}: relrms $rel")
-                assert rel < 1.0e-5 // also fails on NaN
+                assert rel < 1.0e-4 // also fails on NaN
                 if rel > worst { worst = rel }
             }
-            assert worst < 1.0e-5
+            assert worst < 1.0e-4
             // A freed slot used again: zero slot 3 (it held the 2-token sequence), then run a
             // fresh 5-token sequence there; it must match a solo run on fresh state.
             zero_slot(pool, 3)?
@@ -119,7 +119,7 @@ test "gdn layer 0: one pass of 8 sequences equals solo runs, reused slot starts 
             blood_serve.gpu.Accelerator.read_floats(mut rgot, dev.out)?
             let (reld, maxd) = relerr(rgot.view_of(), rsolo.view_of())
             dbg("reused slot 3 vs fresh: relrms $reld maxdiff $maxd")
-            assert reld < 1.0e-5
+            assert reld < 1.0e-4
             blood_serve.ptxgdn.free(dev)
             pass_free(pass)
             pass_free(rpass)
@@ -162,10 +162,10 @@ test "attn layer 3: one pass of 8 sequences equals solo runs, reused slot starts
                 let n: u64 = lens[s] * 2048
                 let (rel, _) = relerr(got[offs[s] * 2048..offs[s] * 2048 + n], solo[offs[s] * 2048..offs[s] * 2048 + n])
                 dbg("seq $s len ${lens[s]}: relrms $rel")
-                assert rel < 1.0e-5 // also fails on NaN
+                assert rel < 1.0e-4 // also fails on NaN
                 if rel > worst { worst = rel }
             }
-            assert worst < 1.0e-5
+            assert worst < 1.0e-4
             // A freed slot used again: zero slot 5, run a fresh 6-token sequence there.
             zero_slot(pool, 5)?
             let reuse_ids: Vec<u32> = Vec.with_capacity<u32>(6)
@@ -183,7 +183,7 @@ test "attn layer 3: one pass of 8 sequences equals solo runs, reused slot starts
                 pool.seq_bytes, slots, rpass.at, rseqs.view_of(), rpos.view_of(), rx.view_of(), 6, mut rgot) catch { blood_serve.ptx_attn.Error { why } => { dbg("reuse run_seqs: $why"); fail blood_serve.ptx_attn.Error { why } } }
             let (reld, maxd) = relerr(rgot.view_of(), rsolo.view_of())
             dbg("reused slot 5 vs fresh: relrms $reld maxdiff $maxd")
-            assert reld < 1.0e-5
+            assert reld < 1.0e-4
             pass_free(pass)
             pass_free(rpass)
             pool_free(pool)

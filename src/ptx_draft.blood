@@ -127,6 +127,7 @@ pub fn init(w: blood_serve.q4.MtpModel, rows: u64, slots: u64) -> Dev needs { bl
     blood_serve.gpu.Accelerator.write_floats(d.hnorm, w.hnorm)?
     blood_serve.gpu.Accelerator.write(d.e_proj, dense(w.e_proj)?)?
     blood_serve.gpu.Accelerator.write(d.h_proj, dense(w.h_proj)?)?
+    for at in [d.e_proj, d.h_proj] { blood_serve.ptx.to_half(at, D * D * 2)? }
     blood_serve.gpu.Accelerator.write_numbers(d.each, each)?
     d
 }

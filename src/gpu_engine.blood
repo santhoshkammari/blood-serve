@@ -83,6 +83,8 @@ pub struct Drafter {
 
 /// The tokens drafted for a sequence between two passes.
 pub const DRAFTS: u64 = blood_serve.ptxdraft.DRAFTS
+/// The parts of the logits a draft is picked from, of `ptx_head.PARTS`.
+priv const DRAFT_PARTS: u64 = 3
 
 /// The head's reservations, as `ptx_head.load` makes them.
 priv fn head_bytes(nmax: u64) -> u64 {
@@ -220,7 +222,7 @@ pub fn open_with(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers:
         l.x = input.x
         let steps: Vec<blood_serve.gpustate.Pass> = []
         for i in 0..DRAFTS { steps.push(blood_serve.gpustate.pass_new(if i == 0 { rows } else { slots })?) }
-        drafter = .Some(Drafter { input, layer: l, hd: blood_serve.ptx_head.second(files, hd, "mtp.hyper_connection_mixer", input.last)?, steps })
+        drafter = .Some(Drafter { input, layer: l, hd: blood_serve.ptx_head.second(files, hd, "mtp.hyper_connection_mixer", input.last, DRAFT_PARTS)?, steps })
         peak += layer_bytes(43, rows, ctx, true, true) + rows * (blood_serve.ptxdraft.ROW_BYTES + 8) + slots * (WIDE * 4 + 36 + blood_serve.gpustate.attn_seq_bytes(ctx))
     }
     let turns_at = blood_serve.gpu.Accelerator.reserve(slots * 16)?

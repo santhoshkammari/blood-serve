@@ -133,6 +133,7 @@ pub fn init(w: blood_serve.ple.Weights, rows: u64) -> Dev needs { blood_serve.gp
     let keys = blood_serve.gpu.Accelerator.reserve(key.len() + value.len())?
     blood_serve.gpu.Accelerator.write(keys, key)?
     blood_serve.gpu.Accelerator.write(keys + key.len(), value)?
+    blood_serve.ptx.to_half(keys, key.len() + value.len())?
     Dev {
         rows, keys,
         nkey: putf(w.norm_key)?, nquery: putf(w.norm_query)?, nconv: putf(w.norm_conv)?, taps: putf(w.conv1d)?,

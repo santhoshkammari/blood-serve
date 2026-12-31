@@ -323,6 +323,8 @@ priv fn init_with(files: blood_serve.st.Files, layer: u64, nmax: u64, hist: u64,
     blood_serve.gpu.Accelerator.write(d.win + QKVZ * EMBED_BF, raw(files, la("in_proj_b.weight", layer))?)?
     blood_serve.gpu.Accelerator.write(d.win + (QKVZ + VH) * EMBED_BF, raw(files, la("in_proj_a.weight", layer))?)?
     blood_serve.gpu.Accelerator.write(d.wout, raw(files, la("out_proj.weight", layer))?)?
+    blood_serve.ptx.to_half(d.win, NOUT * EMBED_BF)?
+    blood_serve.ptx.to_half(d.wout, EMBED * INNER * 2)?
     // The kernel coefficients decode to f32; `a` is `-exp(A_log)` as `qwen4.neg_exp` computes.
     blood_serve.gpu.Accelerator.write_floats(d.wconv, decoded(files, la("conv1d.weight", layer), 4 * CH)?)?
     let alog = decoded(files, la("A_log", layer), VH)?

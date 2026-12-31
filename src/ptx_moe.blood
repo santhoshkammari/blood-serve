@@ -99,6 +99,9 @@ fn sort() -> str {
     blood_serve.ptx.kernel("moe_sort", 8, b)
 }
 
+/// Takes the scale of the FP16 weights out of the sum in `%f<f>`.
+fn unscale(f: u64) -> str { "mul.rn.f32 %f$f, %f$f, ${blood_serve.ptx.float(1.0f32 / blood_serve.ptx.HALF_SCALE)};\n" }
+
 /// The product of a tile of one pair with its expert's matrix: `ctaid.y` is the tile, and a group
 /// works on eight rows, a warp each, as in `ptx_split`. `%d0` the tiles, `%d1` the rows of x, `%d2`
 /// the token of each place, `%d3` the weights, `%d4` out, a row a place. With `gate_up` a warp
@@ -115,14 +118,14 @@ fn single(gate_up: bool) -> str {
     b.push("mul.wide.u32 %d30, %r24, ${cols * 4};\nadd.u64 %d30, %d30, %d22;\nmov.f32 %f0, 0f00000000;\nmov.f32 %f8, 0f00000000;\n")
     for m in 0..mats { for u in 0..rounds { b.push(blood_serve.ptx.load4("b32", "%r", 60 + (m * rounds + u) * 4, "%d21", m * FF * D * 2 + u * 512)) } }
     for u in 0..rounds { b.push(blood_serve.ptx.load_floats(160 + u * 8, 8, "%d30", u * 1024)) }
+    b.push(blood_serve.ptx.rounded(160, rounds * 8))
     for m in 0..mats {
         for i in 0..rounds * 4 {
-            let w = 60 + m * rounds * 4 + i
-            b.push("shl.b32 %r24, %r$w, 16;\nmov.b32 %f30, %r24;\nand.b32 %r24, %r$w, 4294901760;\nmov.b32 %f31, %r24;\n")
+            b.push(blood_serve.ptx.two_weights(60 + m * rounds * 4 + i, 30))
             for h in 0..2u64 { b.push("fma.rn.f32 %f${m * 8}, %f${30 + h}, %f${160 + i * 2 + h}, %f${m * 8};\n") }
         }
     }
-    b.push(if gate_up { "${blood_serve.ptx.sum_lanes([0, 8], 20)}${blood_serve.ptx.silu(0, 20)}mul.rn.f32 %f0, %f0, %f8;\n" } else { blood_serve.ptx.sum_lanes([0], 20) })
+    b.push(if gate_up { "${blood_serve.ptx.sum_lanes([0, 8], 20)}${unscale(0)}${unscale(8)}${blood_serve.ptx.silu(0, 20)}mul.rn.f32 %f0, %f0, %f8;\n" } else { "${blood_serve.ptx.sum_lanes([0], 20)}${unscale(0)}" })
     b.push("setp.eq.u32 %p2, %r21, 0;\nmul.wide.u32 %d24, %r20, 4;\nadd.u64 %d24, %d24, %d4;\nmul.wide.u32 %d25, %r26, ${rows * 4};\nadd.u64 %d25, %d25, %d24;\n@%p2 st.global.f32 [%d25], %f0;\n")
     blood_serve.ptx.kernel("${if gate_up { "moe_gate_up" } else { "moe_down" }}_1", 5, b)
 }
@@ -157,8 +160,8 @@ fn tiles(gate_up: bool) -> str {
     for s in 0..sets {
         b.push("@%p${10 + s} bra round_end;\n")
         for u in 0..unroll {
-            b.push(blood_serve.ptx.halves(40 + (s * unroll + u) * 8, 150, 130, 35))
-            for m in 0..mats { for half in [150u64, 154] { b.push(blood_serve.ptx.tensor((s * mats + m) * 4, 60 + (m * unroll + u) * 8, half)) } }
+            b.push(blood_serve.ptx.packed(40 + (s * unroll + u) * 8, 150))
+            for m in 0..mats { b.push(blood_serve.ptx.tensor((s * mats + m) * 4, 60 + (m * unroll + u) * 8, 150)) }
         }
         b.push("add.u64 %d${30 + s}, %d${30 + s}, ${unroll * 128};\n")
     }
@@ -167,7 +170,8 @@ fn tiles(gate_up: bool) -> str {
         b.push("@%p${10 + s} ret;\n")
         for i in 0..4u64 {
             let f = s * mats * 4 + i
-            if gate_up { b.push("${blood_serve.ptx.silu(f, 36)}mul.rn.f32 %f$f, %f$f, %f${f + 4};\n") }
+            b.push(unscale(f))
+            if gate_up { b.push("${unscale(f + 4)}${blood_serve.ptx.silu(f, 36)}mul.rn.f32 %f$f, %f$f, %f${f + 4};\n") }
             b.push("shl.b32 %r30, %r23, 1;\nadd.u32 %r30, %r30, ${s * 8 + i % 2};\nsetp.lt.u32 %p2, %r30, %r27;\nadd.u32 %r30, %r30, %r26;\nmul.wide.u32 %d25, %r30, ${rows * 4};\nadd.u64 %d25, %d25, %d4;\n")
             b.push("add.u32 %r31, %r20, %r22;\nmul.wide.u32 %d26, %r31, 4;\nadd.u64 %d25, %d25, %d26;\n@%p2 st.global.f32 [%d25+${i / 2 * 32}], %f$f;\n")
         }
@@ -188,7 +192,7 @@ fn blend() -> str {
 
 /// Every program of this file, with the usual header.
 pub fn programs() -> str {
-    let out = "${blood_serve.ptx.HEAD}${blood_serve.ptx_split.programs("moe_router", D, false)}${route()}${sort()}${blend()}"
+    let out = "${blood_serve.ptx.HEAD}${blood_serve.ptx_split.fine_programs("moe_router", D)}${route()}${sort()}${blend()}"
     out.push("${single(true)}${single(false)}${tiles(true)}${tiles(false)}")
     out
 }
@@ -222,8 +226,7 @@ pub fn buffers(tokens: u64) -> Bufs needs { blood_serve.gpu.Accelerator } fails 
     Bufs { base: at, x: at, logits, act, y, out, tiles, order, weights: order + list, sorted: order + 2 * list, places: order + 3 * list }
 }
 
-/// The device's copy of one block's MoE weights: the router and the experts as BF16 bytes straight
-/// from the mapped shard, the shared expert behind the others, and the shared router as F32.
+/// The device's copy of one block's MoE weights: the router and the experts as FP16 (`ptx.to_half`), the shared expert behind the others, and the shared router as F32.
 pub struct Dev {
     pub router: u64,
     pub gate_up: u64,
@@ -248,6 +251,7 @@ fn put(parts: [blood_serve.mats.AnyMat]) -> u64 needs { blood_serve.gpu.Accelera
     for p in parts {
         let data = bytes(p)?
         blood_serve.gpu.Accelerator.write(to, data)?
+        blood_serve.ptx.to_half(to, data.len())?
         to += data.len()
     }
     at

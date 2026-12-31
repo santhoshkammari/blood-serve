@@ -169,6 +169,8 @@ pub struct Head {
     pub ids: u64,
     pub tokbuf: u64,
     pub nmax: u64,
+    /// The parts of the logits that are computed: the head picks from the first `parts * PART` ids.
+    pub parts: u64,
     priv allocs: Vec<u64>,
 }
 
@@ -187,6 +189,9 @@ pub fn load(files: blood_serve.st.Files, nmax: u64, with_emb: bool) -> Head
     blood_serve.gpu.Accelerator.write(down, raw(files, "$hp.input_mix_weight_down.weight")?)?
     blood_serve.gpu.Accelerator.write(up, raw(files, "$hp.input_mix_weight_up.weight")?)?
     blood_serve.gpu.Accelerator.write(lm, raw(files, "lm_head.weight")?)?
+    blood_serve.ptx.to_half(down, RANK * WIDE * 2)?
+    blood_serve.ptx.to_half(up, WIDE * RANK * 2)?
+    blood_serve.ptx.to_half(lm, VOCAB * D * 2)?
     let emb = if with_emb { take(mut allocs, VOCAB * D * 2)? } else { 0 }
     if with_emb { blood_serve.gpu.Accelerator.write(emb, raw(files, "model.language_model.embed_tokens.weight")?)? }
     Head {
@@ -200,13 +205,14 @@ pub fn load(files: blood_serve.st.Files, nmax: u64, with_emb: bool) -> Head
         maxp: take(mut allocs, nmax * PARTS * 8)?,
         ids: take(mut allocs, nmax * 4)?,
         tokbuf: take(mut allocs, nmax * 4)?,
-        nmax, allocs,
+        nmax, parts: PARTS, allocs,
     }
 }
 
 /// A second head with the mixer at `hp`, which reads the residual at `x` and has everything else in
-/// common with `hd`, so the two can't run at the same time.
-pub fn second(files: blood_serve.st.Files, hd: Head, hp: str, x: u64) -> Head
+/// common with `hd`, so the two can't run at the same time. It picks from the first `parts` parts of
+/// the ids only, which hold the most frequent tokens: for drafts, which the model checks.
+pub fn second(files: blood_serve.st.Files, hd: Head, hp: str, x: u64, parts: u64) -> Head
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err } {
     let allocs: Vec<u64> = []
     let two = hd.clone()
@@ -214,10 +220,16 @@ pub fn second(files: blood_serve.st.Files, hd: Head, hp: str, x: u64) -> Head
     two.down = take(mut allocs, RANK * WIDE * 2)?
     two.up = take(mut allocs, WIDE * RANK * 2)?
     two.x = x
+    two.parts = parts
+    // The parts that are left out never win.
+    two.maxp = take(mut allocs, hd.nmax * PARTS * 8)?
+    blood_serve.gpu.Accelerator.write_floats(two.maxp, Vec.filled(hd.nmax * PARTS * 2, -1.0e30f32))?
     two.allocs = allocs
     blood_serve.gpu.Accelerator.write_floats(two.norm, gain(files, "$hp.hc_norm.weight", WIDE)?)?
     blood_serve.gpu.Accelerator.write(two.down, raw(files, "$hp.input_mix_weight_down.weight")?)?
     blood_serve.gpu.Accelerator.write(two.up, raw(files, "$hp.input_mix_weight_up.weight")?)?
+    blood_serve.ptx.to_half(two.down, RANK * WIDE * 2)?
+    blood_serve.ptx.to_half(two.up, WIDE * RANK * 2)?
     two
 }
 
@@ -255,8 +267,8 @@ pub fn head(hd: Head, n: u64) needs { blood_serve.gpu.Accelerator } fails { bloo
     short.short = true
     blood_serve.ptx_split.start("gh_up", hd.sbuf, RANK * 4, hd.up, WIDE, nn, short)?
     blood_serve.gpu.Accelerator.start("gh_out", (8, nn), (256, 1), [hd.U, hd.gate, hd.h, nn])?
-    blood_serve.ptx_split.start("gh_logits", hd.h, D * 4, hd.lm, VOCAB, nn, blood_serve.ptx_split.to(hd.logits, VOCAB * 4))?
-    blood_serve.gpu.Accelerator.start("gh_max1", (PARTS, nn), (256, 1), [hd.logits, hd.maxp])?
+    blood_serve.ptx_split.start("gh_logits", hd.h, D * 4, hd.lm, hd.parts * PART, nn, blood_serve.ptx_split.to(hd.logits, VOCAB * 4))?
+    blood_serve.gpu.Accelerator.start("gh_max1", (hd.parts, nn), (256, 1), [hd.logits, hd.maxp])?
     blood_serve.gpu.Accelerator.start("gh_max2", (1, nn), (256, 1), [hd.maxp, hd.ids, nn])?
 }
 

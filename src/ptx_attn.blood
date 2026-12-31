@@ -508,19 +508,27 @@ pub fn setup(files: blood_serve.st.Files, layer: u64, slots: u64) -> (Weights, u
 
 /// `setup` for the block whose tensors are at `base`.
 pub fn setup_at(files: blood_serve.st.Files, base: str, slots: u64) -> (Weights, u64) needs { blood_serve.gpu.Accelerator } fails { Error } {
-    let q = put(files, "$base.q_proj.weight")?
-    let k = put(files, "$base.k_proj.weight")?
-    let v = put(files, "$base.v_proj.weight")?
-    let o = put(files, "$base.o_proj.weight")?
+    let q = put_matrix(files, "$base.q_proj.weight")?
+    let k = put_matrix(files, "$base.k_proj.weight")?
+    let v = put_matrix(files, "$base.v_proj.weight")?
+    let o = put_matrix(files, "$base.o_proj.weight")?
     let q_norm = put(files, "$base.q_norm.weight")?
     let k_norm = put(files, "$base.k_norm.weight")?
-    let iqk = put(files, "$base.indexer.index_qk_proj.weight")?
+    let iqk = put_matrix(files, "$base.indexer.index_qk_proj.weight")?
     let iq_norm = put(files, "$base.indexer.q_layernorm.weight")?
     let ik_norm = put(files, "$base.indexer.k_layernorm.weight")?
     let table = rope_table(slots)
     let rope = reserve(table.len() * 4)?
     write_floats(rope, table)?
     (Weights { q, k, v, o, q_norm, k_norm, iqk, iq_norm, ik_norm }, rope)
+}
+
+/// The matrix of a product, as FP16 (`ptx.to_half`).
+fn put_matrix(files: blood_serve.st.Files, name: str) -> u64 needs { blood_serve.gpu.Accelerator } fails { Error } {
+    let at = put(files, name)?
+    let l = blood_serve.st.loc(files, name) catch { blood_serve.st.Err { why } => fail bad("$why") }
+    blood_serve.ptx.to_half(at, l.len) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+    at
 }
 
 /// One tensor's own bytes onto the GPU.
