@@ -8,13 +8,16 @@ The memory speed of the GPU (1,792 GB/s) sets a limit, because each pass must re
 
 | Weights | Pass for one token | Pass that uses all experts | Best speed, one user | Users needed for 10,000 tok/s |
 |---|---:|---:|---:|---:|
-| 8 bit | 1.85 ms | 19.3 ms | 1,370 tok/s | 76 |
-| 4 bit | 0.92 ms | 9.6 ms | 2,740 tok/s | 38 |
+| BF16 | 3.70 ms | 38.52 ms | 685 tok/s | 152 |
 
 The last two columns assume 2.53 tokens per pass, the average that vLLM's multi-token prediction reached on our server. They leave out the cost of making the predictions.
 
-- **10,000 tokens per second** is possible in principle, with many users at once.
-- **1 ms to the first token** is possible in principle only with 4-bit weights and a prompt that is cached except for its last token. A new question of about 450 tokens uses nearly all experts, so its limit is about 19 ms at 8 bit and 10 ms at 4 bit.
+- **10,000 tokens per second** is possible in principle, with about 152 users at once.
+- **1 ms to the first token** is below this limit. With a prompt that is cached except for its last token, the best case is 3.70 ms. A new question of about 450 tokens uses nearly all experts, so its limit is about 39 ms. We get as close as we can.
+
+## No quantization
+
+The server uses the original BF16 weights of the model. We do not use 8-bit or 4-bit weights. The vLLM server that we measured uses FP8 weights, so it reads half as many bytes in each pass. Every comparison with it must say so.
 
 ## Only Blood
 
@@ -35,5 +38,3 @@ A release needs only Blood code, a passing test and a measured result in its not
 | v0.5 | Multi-token prediction | One user beats 195 tok/s |
 | v0.6 | 32, 64 and 128 users | The total beats vLLM at the same number of users |
 | later | One bottleneck per release, found by profiling | Each release is faster than the one before |
-
-4-bit weights can change the answers, so a 4-bit result is always reported with its accuracy next to the 8-bit result.
