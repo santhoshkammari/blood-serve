@@ -5,8 +5,8 @@
 /// are worked on at the same time instead.
 namespace blood_serve.ptx
 
-/// What every module starts with. Any GPU since 2018 can run it.
-pub const HEAD: str = ".version 7.0\n.target sm_70\n.address_size 64\n"
+/// What every module starts with. Any GPU since 2020 (Ampere) can run it; older ones have no BF16 products.
+pub const HEAD: str = ".version 7.0\n.target sm_80\n.address_size 64\n"
 
 /// A program that takes `count` numbers of 64 bits. They are in `%d0` and so on, and their low halves in `%r0` and so on.
 pub fn kernel(name: str, count: u64, body: str) -> str {
@@ -184,3 +184,31 @@ pub fn names(text: str) -> Vec<str> {
 }
 
 const ENTRY: str = ".visible .entry "
+
+/// Splits the eight F32 numbers from `%f<x>` on in two BF16 numbers each, whose sum is the number
+/// to about 16 bits: the high ones packed in `%r<out>` to `%r<out + 3>`, the low ones in the next
+/// four. Uses `%f<spare>` and `%r<temp>` to `%r<temp + 16>`.
+pub fn halves(x: u64, out: u64, temp: u64, spare: u64) -> str {
+    let b = ""
+    for i in 0..8u64 {
+        // BF16 is the high half of an F32; adding half of its last bit rounds.
+        b.push("mov.b32 %r${temp + 16}, %f${x + i};\nadd.u32 %r${temp + i}, %r${temp + 16}, 32768;\nand.b32 %r${temp + 16}, %r${temp + i}, 4294901760;\nmov.b32 %f$spare, %r${temp + 16};\n")
+        b.push("sub.rn.f32 %f$spare, %f${x + i}, %f$spare;\nmov.b32 %r${temp + 16}, %f$spare;\nadd.u32 %r${temp + 8 + i}, %r${temp + 16}, 32768;\n")
+    }
+    for i in 0..8u64 { b.push("prmt.b32 %r${out + i}, %r${temp + i * 2}, %r${temp + i * 2 + 1}, 30258;\n") }
+    b
+}
+
+/// The tensor cores' product of 16 rows of BF16 weights with 8 tokens' inputs, 32 columns, added
+/// to the F32 sums. In lane `4 * g + t` the weights of row `g` are in `%r<a>` to `%r<a + 3>` and
+/// those of row `g + 8` in the next four, eight columns from `8 * t` on, and the same columns of
+/// token `g` in `%r<x>` to `%r<x + 3>`. `%f<sum>` gets row `g` of token `2 * t`, the next one token
+/// `2 * t + 1`, and the two after them row `g + 8`.
+pub fn tensor(sum: u64, a: u64, x: u64) -> str {
+    let b = ""
+    let c = "{%f$sum, %f${sum + 1}, %f${sum + 2}, %f${sum + 3}}"
+    for m in [0u64, 2] {
+        b.push("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 $c, {%r${a + m}, %r${a + 4 + m}, %r${a + m + 1}, %r${a + 5 + m}}, {%r${x + m}, %r${x + m + 1}}, $c;\n")
+    }
+    b
+}

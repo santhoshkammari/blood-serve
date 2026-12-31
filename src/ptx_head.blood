@@ -234,7 +234,9 @@ pub fn head(hd: Head, n: u64) needs { blood_serve.gpu.Accelerator } fails { bloo
     let nn = n
     blood_serve.gpu.Accelerator.start("gh_norm", (STREAMS, nn), (256, 1), [hd.x, hd.norm, hd.U])?
     blood_serve.ptx_split.start("gh_down", hd.U, WIDE * 4, hd.down, RANK, nn, blood_serve.ptx_split.to(hd.sbuf, RANK * 4))?
-    blood_serve.ptx_split.start("gh_up", hd.sbuf, RANK * 4, hd.up, WIDE, nn, blood_serve.ptx_split.to(hd.gate, WIDE * 4))?
+    let short = blood_serve.ptx_split.to(hd.gate, WIDE * 4)
+    short.short = true
+    blood_serve.ptx_split.start("gh_up", hd.sbuf, RANK * 4, hd.up, WIDE, nn, short)?
     blood_serve.gpu.Accelerator.start("gh_out", (8, nn), (256, 1), [hd.U, hd.gate, hd.h, nn])?
     blood_serve.ptx_split.start("gh_logits", hd.h, D * 4, hd.lm, VOCAB, nn, blood_serve.ptx_split.to(hd.logits, VOCAB * 4))?
     blood_serve.gpu.Accelerator.start("gh_max1", (PARTS, nn), (256, 1), [hd.logits, hd.maxp])?

@@ -312,7 +312,9 @@ pub fn mix_down(l: Layer, w: MixerDev, n: u64) needs { blood_serve.gpu.Accelerat
 
 /// The mixer's up side: `sbuf` against the 8192 up rows, giving the gate.
 pub fn mix_up(l: Layer, w: MixerDev, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    blood_serve.ptx_split.start("gmu_up", l.sbuf, RANK * 4, w.up, WIDE, n, blood_serve.ptx_split.to(l.gate, WIDE * 4))?
+    let short = blood_serve.ptx_split.to(l.gate, WIDE * 4)
+    short.short = true
+    blood_serve.ptx_split.start("gmu_up", l.sbuf, RANK * 4, w.up, WIDE, n, short)?
 }
 
 /// One hyper-connection mixer: the four programs from `x` to `mixed` and `logits`, each timed

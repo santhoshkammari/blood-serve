@@ -1,13 +1,14 @@
 /// Matrix products for the whole engine, as PTX programs: `out[t][row] = dot(w[row], x[t])` with
 /// BF16 weights and F32 sums. No quantization.
 ///
-/// A group of threads is 256: eight warps, one output row each, and the 32 lanes of the warp share
+/// One token: a group is eight warps with one output row each, and the 32 lanes of the warp share
 /// the row's columns. In round `k` a warp reads weights `k * 256 .. k * 256 + 256`, 512 bytes in a
-/// row, eight weights a lane. So a row of 8192 columns is 32 rounds instead of 8192 steps of one
-/// thread. The lanes add their sums with five shuffles, and lane 0 writes the result.
+/// row, eight weights a lane. The lanes add their sums with five shuffles, and lane 0 writes.
 ///
-/// One load of the weights serves a tile of 1, 4 or 16 tokens (`tile`), which is where a pass of
-/// many users gets its speed: the weights cross the memory bus once a tile, not once a token.
+/// More tokens: the tensor cores do the products (`ptx.tensor`), 16 rows by 8 tokens at a time.
+/// They take BF16 inputs, so an F32 input goes in as two BF16 numbers that add up to it
+/// (`ptx.halves`). One load of the weights serves a tile of up to 64 tokens, which is where a pass
+/// of many users gets its speed: the weights cross the memory bus once a tile, not once a token.
 ///
 /// The order of the additions is not the CPU's, so results differ from it in the last bits.
 namespace blood_serve.ptx_split
@@ -34,109 +35,153 @@ pub struct To {
     pub split: u64,
     pub out2: u64,
     pub out2_stride: u64,
+    /// The rows have 256 columns.
+    pub short: bool,
 }
 
 /// The plain case: row `r` of token `t` at `out + t * out_stride + r * 4`.
 pub fn to(out: u64, out_stride: u64) -> To {
-    To { out, out_stride, off: 0, seqs: 0, poss: 0, slot_stride: 0, mode: 0, split: NO_SPLIT, out2: 0, out2_stride: 0 }
+    To { out, out_stride, off: 0, seqs: 0, poss: 0, slot_stride: 0, mode: 0, split: NO_SPLIT, out2: 0, out2_stride: 0, short: false }
 }
 
-/// Tokens that one load of the weights serves, for a pass of `n` tokens.
-pub fn tile(n: u64) -> u64 { if n <= 1 { 1 } else if n <= 4 { 4 } else { 16 } }
+/// The tiles there are programs for: tokens that one load of the weights serves.
+priv const TILES: [u64; 4] = [8, 16, 32, 64]
 
-/// The three programs of one product, `${name}_1`, `${name}_4` and `${name}_16`. `cols` is a
-/// multiple of 256. With `silu` the rows below `split` become `silu(dot / 4)` and the rest `dot / 4`.
+/// The tile for a pass of `n` tokens over `rows` rows: one that holds them all, but not so large
+/// that fewer than `BUSY` groups are left to spread over the GPU.
+priv fn tile(rows: u64, n: u64) -> u64 {
+    if n <= 1 { return 1 }
+    let best = TILES[0]
+    for t in TILES {
+        if t < n * 2 && rows / 16 * ((n + t - 1) / t) >= BUSY { best = t }
+    }
+    best
+}
+
+priv const BUSY: u64 = 60
+
+/// The programs of one product, `${name}_1` and `${name}_<tile>`. `cols` is 256 or a multiple of
+/// 2048. With `silu` the rows below `split` become `silu(dot / 4)` and the rest `dot / 4`.
 pub fn programs(name: str, cols: u64, silu: bool) -> str {
-    let out = ""
-    for t in [1u64, 4, 16] { out.push(program(name, cols, silu, t)) }
+    let out = single(name, cols, silu)
+    for t in TILES { out.push(tiled(name, cols, silu, t)) }
     out
 }
 
-/// Starts the product of `rows` rows of `w` with the `n` rows at `x`, `x_stride` bytes apart. The
-/// weights are read up to the next multiple of eight rows.
+/// Warps that share the columns of a row in a tiled program: all eight, or for short rows one.
+priv fn sharing(cols: u64) -> u64 { if cols >= 2048 { 8 } else { 1 } }
+
+/// Starts the product of `rows` rows of `w`, `cols` wide, with the `n` rows at `x`, `x_stride` bytes apart.
 pub fn start(name: str, x: u64, x_stride: u64, w: u64, rows: u64, n: u64, o: To)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    let t = tile(n)
-    blood_serve.gpu.Accelerator.start("${name}_$t", groups(rows, n), (256, 1), args(x, x_stride, w, rows, n, o))?
+    let t = tile(rows, n)
+    let high = if t == 1 { ROWS } else if o.short { 128 } else { 16 }
+    blood_serve.gpu.Accelerator.start("${name}_$t", ((rows + high - 1) / high, (n + t - 1) / t), (256, 1), args(x, x_stride, w, rows, n, o))?
 }
 
-/// The groups `start` uses, and below what it passes, for callers that time a program themselves.
-pub fn groups(rows: u64, n: u64) -> (u64, u64) { ((rows + ROWS - 1) / ROWS, (n + tile(n) - 1) / tile(n)) }
-
-pub fn args(x: u64, x_stride: u64, w: u64, rows: u64, n: u64, o: To) -> Vec<u64> {
+priv fn args(x: u64, x_stride: u64, w: u64, rows: u64, n: u64, o: To) -> Vec<u64> {
     [x, w, o.out, n, rows, x_stride, o.out_stride, o.off, o.seqs, o.poss, o.slot_stride, o.mode, o.split, o.out2, o.out2_stride]
 }
 
-// Registers: `%d20` the row's weights for this lane, `%d(30 + t)` token t's inputs for this lane,
-// `%f(t)` its sum, `%p(10 + t)` whether token t exists. `%r20` row, `%r21` lane, `%r(30 + t)` token.
-fn program(name: str, cols: u64, silu: bool, tokens: u64) -> str {
+// `%d20` the row's weights for this lane, `%d21` the token's inputs for it, `%f0` the sum, `%r20` row, `%r21` lane.
+fn single(name: str, cols: u64, silu: bool) -> str {
     let rounds = cols / COLS
     // Rounds whose loads are started together, so that a lane waits for memory once for all of them.
-    let most: u64 = if tokens == 1 { 8 } else if tokens == 4 { 4 } else { 1 }
-    let unroll = if most < rounds { most } else { rounds }
-    let b = "mov.u32 %r22, %tid.x;\nshr.u32 %r23, %r22, 5;\nand.b32 %r21, %r22, 31;\n"
-    b.push("mov.u32 %r24, %ctaid.x;\nmad.lo.u32 %r20, %r24, $ROWS, %r23;\nsetp.ge.u32 %p0, %r20, %r4;\n@%p0 ret;\n")
-    b.push("mul.wide.u32 %d20, %r20, ${cols * 2};\nadd.u64 %d20, %d20, %d1;\n")
-    b.push("mul.wide.u32 %d21, %r21, 16;\nadd.u64 %d20, %d20, %d21;\n")
-    b.push("mul.wide.u32 %d22, %r21, 32;\nadd.u64 %d22, %d22, %d0;\n")
-    b.push("mov.u32 %r25, %ctaid.y;\nmul.lo.u32 %r25, %r25, $tokens;\n")
-    for t in 0..tokens {
-        // A token past the last reads the tile's first, so that nothing outside the buffer is read.
-        b.push("add.u32 %r${30 + t}, %r25, $t;\nsetp.lt.u32 %p${10 + t}, %r${30 + t}, %r3;\nselp.b32 %r26, %r${30 + t}, %r25, %p${10 + t};\n")
-        b.push("mul.wide.u32 %d${30 + t}, %r26, %r5;\nadd.u64 %d${30 + t}, %d${30 + t}, %d22;\nmov.f32 %f$t, 0f00000000;\n")
-    }
-    b.push("mov.u32 %r27, ${rounds / unroll};\nrounds:\n")
-    for u in 0..unroll { b.push(blood_serve.ptx.load4("b32", "%r", 60 + u * 4, "%d20", u * COLS * 2)) }
-    for t in 0..tokens {
-        for u in 0..unroll {
-            for half in 0..2u64 { b.push(blood_serve.ptx.load4("f32", "%f", input(t * unroll + u, half * 4), "%d${30 + t}", u * COLS * 4 + half * 16)) }
-        }
-    }
+    let unroll: u64 = if rounds < 8 { rounds } else { 8 }
+    let b = "${blood_serve.ptx.warps()}setp.ge.u32 %p0, %r20, %r4;\n@%p0 ret;\n"
+    b.push("mul.wide.u32 %d20, %r20, ${cols * 2};\nadd.u64 %d20, %d20, %d1;\nmul.wide.u32 %d21, %r21, 16;\nadd.u64 %d20, %d20, %d21;\n")
+    b.push("mov.u32 %r41, %ctaid.y;\nmul.wide.u32 %d21, %r41, %r5;\nmul.wide.u32 %d22, %r21, 32;\nadd.u64 %d21, %d21, %d22;\nadd.u64 %d21, %d21, %d0;\n")
+    b.push("mov.f32 %f0, 0f00000000;\nmov.u32 %r27, ${rounds / unroll};\nrounds:\n")
+    for u in 0..unroll { b.push("${blood_serve.ptx.load4("b32", "%r", 60 + u * 4, "%d20", u * COLS * 2)}${blood_serve.ptx.load_floats(100 + u * 8, 8, "%d21", u * COLS * 4)}") }
     for u in 0..unroll {
         for i in 0..4u64 {
             // The low half of a word is the first weight; BF16 is the high half of an F32.
-            b.push("shl.b32 %r28, %r${60 + u * 4 + i}, 16;\nmov.b32 %f${weight(u, i * 2)}, %r28;\n")
-            b.push("and.b32 %r28, %r${60 + u * 4 + i}, 4294901760;\nmov.b32 %f${weight(u, i * 2 + 1)}, %r28;\n")
+            let w = "%r${60 + u * 4 + i}"
+            b.push("shl.b32 %r28, $w, 16;\nmov.b32 %f2, %r28;\nand.b32 %r28, $w, 4294901760;\nmov.b32 %f3, %r28;\n")
+            b.push("fma.rn.f32 %f0, %f2, %f${100 + u * 8 + i * 2}, %f0;\nfma.rn.f32 %f0, %f3, %f${101 + u * 8 + i * 2}, %f0;\n")
         }
     }
-    for t in 0..tokens {
-        for u in 0..unroll {
-            for i in 0..8u64 { b.push("fma.rn.f32 %f$t, %f${weight(u, i)}, %f${input(t * unroll + u, i)}, %f$t;\n") }
+    b.push("add.u64 %d20, %d20, ${unroll * COLS * 2};\nadd.u64 %d21, %d21, ${unroll * COLS * 4};\nsub.u32 %r27, %r27, 1;\nsetp.ne.u32 %p1, %r27, 0;\n@%p1 bra rounds;\n")
+    b.push("${blood_serve.ptx.sum_lanes([0], 1)}setp.ne.u32 %p0, %r21, 0;\n@%p0 ret;\nmov.u32 %r40, %r20;\n${store(0, silu)}")
+    blood_serve.ptx.kernel("${name}_1", 15, b)
+}
+
+// Each warp has 16 rows, `%r20` the first, and works on 32 columns at a time. With `sharing` 8
+// the warps of a group have the same rows and an eighth of the columns each, and add up in shared
+// memory. `%r22` is the lane's `g` and `%r23` its `t` of `ptx.tensor`; `%d20` and `%d21` the
+// weights of its two rows, `%d(30 + s)` the inputs of token `g` of the tile's eight tokens `s`.
+fn tiled(name: str, cols: u64, silu: bool, tokens: u64) -> str {
+    let sets = tokens / 8
+    let share = sharing(cols)
+    let chunks = cols / share / 32
+    let fit = if sets <= 2 { 8 } else { 16 / sets }
+    let unroll: u64 = if fit < chunks { fit } else { chunks }
+    let b = "mov.u32 %r28, %tid.x;\nshr.u32 %r24, %r28, 5;\nand.b32 %r21, %r28, 31;\nshr.u32 %r22, %r21, 2;\nand.b32 %r23, %r21, 3;\nmov.u32 %r20, %ctaid.x;\n"
+    if share == 8 {
+        b = ".shared .align 16 .b8 sh[${sets * 4096}];\n${b}shl.b32 %r20, %r20, 4;\n"
+    } else {
+        b.push("shl.b32 %r20, %r20, 3;\nadd.u32 %r20, %r20, %r24;\nshl.b32 %r20, %r20, 4;\n")
+    }
+    b.push("setp.ge.u32 %p0, %r20, %r4;\n@%p0 ret;\n")
+    // A row or a token past the last reads the last one, so that nothing outside the buffers is read.
+    b.push("sub.u32 %r25, %r4, 1;\nsub.u32 %r26, %r3, 1;\nmov.u32 %r29, %ctaid.y;\nmul.lo.u32 %r29, %r29, $tokens;\n")
+    b.push("mul.wide.u32 %d22, %r23, 16;\nmul.wide.u32 %d23, %r23, 32;\n")
+    if share == 8 { b.push("mul.wide.u32 %d24, %r24, ${cols / 8 * 2};\nadd.u64 %d22, %d22, %d24;\nadd.u64 %d23, %d23, %d24;\nadd.u64 %d23, %d23, %d24;\n") }
+    for r in 0..2u64 {
+        b.push("add.u32 %r30, %r20, %r22;\nadd.u32 %r30, %r30, ${r * 8};\nmin.u32 %r30, %r30, %r25;\nmul.wide.u32 %d${20 + r}, %r30, ${cols * 2};\nadd.u64 %d${20 + r}, %d${20 + r}, %d22;\nadd.u64 %d${20 + r}, %d${20 + r}, %d1;\n")
+    }
+    for s in 0..sets {
+        b.push("add.u32 %r30, %r29, %r22;\nadd.u32 %r30, %r30, ${s * 8};\nmin.u32 %r30, %r30, %r26;\nmul.wide.u32 %d${30 + s}, %r30, %r5;\nadd.u64 %d${30 + s}, %d${30 + s}, %d23;\nadd.u64 %d${30 + s}, %d${30 + s}, %d0;\n")
+    }
+    b.push("${blood_serve.ptx.clear_floats(0, sets * 4)}mov.u32 %r27, ${chunks / unroll};\nrounds:\n")
+    for u in 0..unroll { for r in 0..2u64 { b.push(blood_serve.ptx.load4("b32", "%r", 60 + u * 8 + r * 4, "%d${20 + r}", u * 64)) } }
+    for u in 0..unroll { for s in 0..sets { b.push(blood_serve.ptx.load_floats(40 + (u * sets + s) * 8, 8, "%d${30 + s}", u * 128)) } }
+    for u in 0..unroll {
+        for s in 0..sets {
+            b.push("${blood_serve.ptx.halves(40 + (u * sets + s) * 8, 150, 130, 35)}${blood_serve.ptx.tensor(s * 4, 60 + u * 8, 150)}${blood_serve.ptx.tensor(s * 4, 60 + u * 8, 154)}")
         }
-        b.push("add.u64 %d${30 + t}, %d${30 + t}, ${unroll * COLS * 4};\n")
     }
-    b.push("add.u64 %d20, %d20, ${unroll * COLS * 2};\nsub.u32 %r27, %r27, 1;\nsetp.ne.u32 %p1, %r27, 0;\n@%p1 bra rounds;\n")
-    for far in [16u64, 8, 4, 2, 1] {
-        for t in 0..tokens { b.push("shfl.sync.bfly.b32 %f20, %f$t, $far, 31, 4294967295;\nadd.rn.f32 %f$t, %f$t, %f20;\n") }
+    for r in 0..2u64 { b.push("add.u64 %d${20 + r}, %d${20 + r}, ${unroll * 64};\n") }
+    for s in 0..sets { b.push("add.u64 %d${30 + s}, %d${30 + s}, ${unroll * 128};\n") }
+    b.push("sub.u32 %r27, %r27, 1;\nsetp.ne.u32 %p1, %r27, 0;\n@%p1 bra rounds;\n")
+    if share == 8 {
+        // A warp leaves its sums, then the warp `s` adds and writes those of the tokens `s`.
+        b.push("mov.u32 %r31, sh;\nmul.lo.u32 %r32, %r21, 16;\nadd.u32 %r31, %r31, %r32;\nmul.lo.u32 %r33, %r24, ${sets * 512};\nadd.u32 %r33, %r33, %r31;\n")
+        for s in 0..sets { b.push("st.shared.v4.f32 [%r33+${s * 512}], {%f${s * 4}, %f${s * 4 + 1}, %f${s * 4 + 2}, %f${s * 4 + 3}};\n") }
+        b.push("bar.sync 0;\nsetp.ge.u32 %p0, %r24, $sets;\n@%p0 ret;\nmul.lo.u32 %r32, %r24, 512;\nadd.u32 %r31, %r31, %r32;\n${blood_serve.ptx.clear_floats(0, 4)}")
+        for w in 0..8u64 {
+            b.push("ld.shared.v4.f32 {%f40, %f41, %f42, %f43}, [%r31+${w * sets * 512}];\n")
+            for i in 0..4u64 { b.push("add.rn.f32 %f$i, %f$i, %f${40 + i};\n") }
+        }
+        b.push("shl.b32 %r34, %r24, 3;\nadd.u32 %r29, %r29, %r34;\n${stores(0, 0, silu)}")
+    } else {
+        for s in 0..sets { b.push(stores(s * 4, s * 8, silu)) }
     }
-    b.push("setp.ne.u32 %p0, %r21, 0;\n@%p0 ret;\n")
-    // `%p2` this row goes to `out2`; `%p3` the caches of many sequences.
-    b.push("setp.ge.u32 %p2, %r20, %r12;\nsetp.ne.u32 %p3, %r11, 0;\n")
-    b.push("mul.wide.u32 %d23, %r20, 4;\nadd.u64 %d23, %d23, %d2;\n")
-    b.push("sub.u32 %r28, %r20, %r12;\nmul.wide.u32 %d24, %r28, 4;\nadd.u64 %d24, %d24, %d13;\n")
-    for t in 0..tokens { b.push(store(t, silu)) }
     blood_serve.ptx.kernel("${name}_$tokens", 15, b)
 }
 
-/// Token `t`'s sum to where it goes.
-fn store(t: u64, silu: bool) -> str {
+/// Writes the four sums of `ptx.tensor` from `%f<first>` on, for the eight tokens from `%r29 + token` on.
+fn stores(first: u64, token: u64, silu: bool) -> str {
     let b = ""
-    if silu {
-        b.push("mul.rn.f32 %f$t, %f$t, 0f3E800000;\nneg.f32 %f21, %f$t;\nmul.rn.f32 %f21, %f21, ${blood_serve.ptx.float(1.4426950408889634f32)};\n")
-        b.push("ex2.approx.f32 %f21, %f21;\nadd.rn.f32 %f21, %f21, 0f3F800000;\ndiv.rn.f32 %f21, %f$t, %f21;\nselp.f32 %f$t, %f$t, %f21, %p2;\n")
+    for i in 0..4u64 {
+        let label = "past_${first}_$i"
+        b.push("add.u32 %r40, %r20, %r22;\nadd.u32 %r40, %r40, ${i / 2 * 8};\nshl.b32 %r41, %r23, 1;\nadd.u32 %r41, %r41, %r29;\nadd.u32 %r41, %r41, ${token + i % 2};\n")
+        b.push("setp.ge.u32 %p5, %r40, %r4;\nsetp.ge.u32 %p6, %r41, %r3;\nor.pred %p5, %p5, %p6;\n@%p5 bra $label;\n${store(first + i, silu)}$label:\n")
     }
-    let tok = "%r${30 + t}"
-    // The token's row in `out`, and its slot when `%p3`.
-    b.push("mov.u32 %r28, $tok;\nmov.u64 %d26, 0;\nand.pred %p4, %p3, %p${10 + t};\n")
-    b.push("mul.wide.u32 %d25, $tok, 4;\nadd.u64 %d27, %d25, %d9;\n@%p4 ld.global.u32 %r28, [%d27];\n")
-    b.push("add.u64 %d27, %d25, %d8;\nmov.u32 %r29, 0;\n@%p4 ld.global.u32 %r29, [%d27];\nmul.wide.u32 %d26, %r29, %r10;\n")
-    b.push("add.u32 %r28, %r28, %r7;\nmul.wide.u32 %d27, %r28, %r6;\nadd.u64 %d27, %d27, %d26;\nadd.u64 %d27, %d27, %d23;\n")
-    b.push("mul.wide.u32 %d28, $tok, %r14;\nadd.u64 %d28, %d28, %d24;\nselp.b64 %d27, %d28, %d27, %p2;\n")
-    b.push("@%p${10 + t} st.global.f32 [%d27], %f$t;\n")
     b
 }
 
-/// The register of input `i` of the `at`-th eight inputs, and of weight `i` in round `u`.
-fn input(at: u64, i: u64) -> u64 { 100 + at * 8 + i }
-
-fn weight(u: u64, i: u64) -> u64 { 30 + u * 8 + i }
+/// Writes the sum in `%f<f>`, row `%r40` of token `%r41`, to where it goes.
+fn store(f: u64, silu: bool) -> str {
+    // `%p2` this row goes to `out2`; `%p3` the caches of many sequences.
+    let b = "setp.ge.u32 %p2, %r40, %r12;\nsetp.ne.u32 %p3, %r11, 0;\n"
+    if silu {
+        b.push("mul.rn.f32 %f$f, %f$f, 0f3E800000;\nmov.f32 %f37, %f$f;\n${blood_serve.ptx.silu(37, 36)}selp.f32 %f$f, %f$f, %f37, %p2;\n")
+    }
+    b.push("mov.u32 %r42, %r41;\nmov.u32 %r43, 0;\nmul.wide.u32 %d25, %r41, 4;\n")
+    b.push("add.u64 %d27, %d25, %d9;\n@%p3 ld.global.u32 %r42, [%d27];\nadd.u64 %d27, %d25, %d8;\n@%p3 ld.global.u32 %r43, [%d27];\n")
+    b.push("mul.wide.u32 %d26, %r43, %r10;\nadd.u32 %r42, %r42, %r7;\nmul.wide.u32 %d27, %r42, %r6;\nadd.u64 %d27, %d27, %d26;\nmul.wide.u32 %d25, %r40, 4;\nadd.u64 %d27, %d27, %d25;\nadd.u64 %d27, %d27, %d2;\n")
+    b.push("mul.wide.u32 %d28, %r41, %r14;\nsub.u32 %r44, %r40, %r12;\nmul.wide.u32 %d25, %r44, 4;\nadd.u64 %d28, %d28, %d25;\nadd.u64 %d28, %d28, %d13;\n")
+    b.push("selp.b64 %d27, %d28, %d27, %p2;\nst.global.f32 [%d27], %f$f;\n")
+    b
+}
