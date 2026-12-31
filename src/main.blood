@@ -87,7 +87,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         let ids = if args.len() > 2 { args[2] } else { "760,6511,314,9338,369" }
         return provide { std.tasks.PoolTasks } { seqcheck(dir, ids) }
     }
-    if args.len() > 0 && (args[0] == "gpugen" || args[0] == "gpubench") {
+    if args.len() > 0 && (args[0] == "gpugen" || args[0] == "gpubench" || args[0] == "gpuprofile") {
         let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
         let ids_arg = if args.len() > 2 { args[2] } else { "760,6511,314,9338,369" }
         let n_new: u64 = if args.len() > 3 { parse_num(args[3]) } else { 8 }
@@ -105,7 +105,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
                 if args[0] == "gpubench" {
                     // gpubench DIR USERS NEW_TOKENS CONTEXT
                     let users: u64 = if args.len() > 2 { parse_num(args[2]) } else { 1 }
-                    blood_serve.gpu_engine.gpubench(dir, users, n_new, if args.len() > 4 { parse_num(args[4]) } else { 256 })
+                    blood_serve.gpu_engine.gpubench(dir, users, n_new, if args.len() > 4 { parse_num(args[4]) } else { 256 }, false)
+                } else if args[0] == "gpuprofile" {
+                    // As gpubench, then one pass measured program by program.
+                    let users: u64 = if args.len() > 2 { parse_num(args[2]) } else { 1 }
+                    provide { blood_serve.cuda.Watched(blood_serve.cuda.timer_of(cuda), std.sync.Mutex.new(Vec.new())) } {
+                        blood_serve.gpu_engine.gpubench(dir, users, n_new, if args.len() > 4 { parse_num(args[4]) } else { 256 }, true)
+                    }
                 } else { blood_serve.gpu_engine.gpugen(dir, ids_arg, n_new) }
             }
         }

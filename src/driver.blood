@@ -217,3 +217,55 @@ pub layer Nvidia(c: Cuda): blood_serve.gpu.Accelerator needs { Driver } {
         fail blood_serve.gpu.GpuError { why: "there is no program $name" }
     }
 }
+
+/// `Accelerator` over another one that also measures every program with two events. Starting the
+/// name `report`, which is no program, prints the microseconds and starts of each program since the
+/// last report, most time first, and forgets them.
+pub layer Watched(t: Timer, move log: std.sync.Mutex<Vec<(str, u64, u64)>>): blood_serve.gpu.Accelerator needs { Driver, blood_serve.gpu.Accelerator, std.os.Libc } {
+    fn reserve(bytes: u64) -> u64 fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.reserve(bytes)? }
+    fn release(at: u64) -> () { blood_serve.gpu.Accelerator.release(at) }
+    fn write(at: u64, d: [u8]) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.write(at, d)? }
+    fn write_floats(at: u64, d: [f32]) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.write_floats(at, d)? }
+    fn write_numbers(at: u64, d: [u32]) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.write_numbers(at, d)? }
+    fn read_floats(mut d: [f32], at: u64) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.read_floats(mut d, at)? }
+    fn start(name: str, groups: (u64, u64), threads: (u64, u64), args: [u64]) -> () fails { blood_serve.gpu.GpuError } {
+        if name == "report" {
+            timer_sync(t)?
+            let seen: Vec<(str, u64, u64)> = log.with { mut l => { let old = l.clone(); l.clear(); old } }
+            report(t, seen)?
+            return
+        }
+        let before = timer_new(t)?
+        timer_mark(t, before)?
+        blood_serve.gpu.Accelerator.start(name, groups, threads, args)?
+        let after = timer_new(t)?
+        timer_mark(t, after)?
+        log.with { mut l => l.push((name.clone(), before, after)) }
+    }
+}
+
+fn report(t: Timer, seen: Vec<(str, u64, u64)>) needs { Driver, std.os.Libc } fails { blood_serve.gpu.GpuError } {
+    let names: Vec<str> = []
+    let times: Vec<f32> = []
+    let starts: Vec<u64> = []
+    let all: f32 = 0.0
+    for (name, a, b) in seen {
+        let us = timer_ms(t, a, b)? * 1000.0
+        timer_free(t, a)
+        timer_free(t, b)
+        all += us
+        let at = names.len()
+        for i in 0..names.len() { if names[i] == name { at = i } }
+        if at == names.len() { names.push(name.clone()); times.push(0.0); starts.push(0) }
+        times[at] += us
+        starts[at] += 1
+    }
+    let out = "programs: ${seen.len()} starts, $all us\n"
+    for _ in 0..names.len() {
+        let top: u64 = 0
+        for i in 0..names.len() { if times[i] > times[top] { top = i } }
+        out.push("  ${names[top]} ${times[top]} us in ${starts[top]} starts\n")
+        times[top] = -1.0
+    }
+    try { std.os.print(out)? } catch { std.os.Errno { .. } => {} }
+}

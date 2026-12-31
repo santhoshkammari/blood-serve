@@ -258,6 +258,9 @@ pub fn pass_batch(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q
     for r in 0..n {
         let s: u64 = seqs[r].to_u64()
         if s >= slots_n { fail blood_serve.gpu.GpuError { why: "slot out of range" } }
+        if r > 0 && seqs[r - 1] != seqs[r] {
+            for q in 0..r { if seqs[q] == seqs[r] { fail blood_serve.gpu.GpuError { why: "the rows of a slot are not next to each other" } } }
+        }
         let p = eng.lens[s]
         poss.push(p.to_u32())
         if p + 1 > maxlen { maxlen = p + 1 }
@@ -368,7 +371,7 @@ priv fn median(mut v: Vec<u64>) -> u64 { v.sort(); v[v.len() / 2] }
 /// Speed with every layer loaded: `users` sequences of five prompt tokens each, then `n_new`
 /// passes that give every user one token. User 0 has the prompt whose tokens are known, so a fast
 /// but wrong engine shows. Prints the first-token time of one user alone and the decode speed.
-pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64) -> u8
+pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64, watched: bool) -> u8
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator } {
     let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
     defer { files.close() }
@@ -420,6 +423,12 @@ pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64) -> u8
         let tokens = users * (n_new - 1)
         say("user 0: $line\n")
         say("users=$users passes=${n_new - 1} median_pass_us=${median(mut times) / 1000} total_tok_s=${tokens * 1000000000 / all}\n")
+        if watched {
+            // One more pass, program by program; see `blood_serve.cuda.Watched`.
+            blood_serve.gpu.Accelerator.start("report", (1, 1), (1, 1), [])?
+            let _ = pass_batch(mut eng, files, m, who.view_of(), cur.view_of())?
+            blood_serve.gpu.Accelerator.start("report", (1, 1), (1, 1), [])?
+        }
         close(eng)
         true
     } catch {

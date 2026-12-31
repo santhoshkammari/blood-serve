@@ -48,6 +48,54 @@ pub fn load4(kind: str, prefix: str, first: u64, from: str, offset: u64) -> str 
     "ld.global.v4.$kind {$prefix$first, $prefix${first + 1}, $prefix${first + 2}, $prefix${first + 3}}, [$from+$offset];\n"
 }
 
+/// Which row and lane this is, in a program that gives each warp of 32 threads one row: `%r20` the
+/// row, eight to a group of 256 threads, and `%r21` the lane. Uses `%r22` to `%r24`.
+pub fn warps() -> str {
+    "mov.u32 %r22, %tid.x;\nshr.u32 %r23, %r22, 5;\nand.b32 %r21, %r22, 31;\nmov.u32 %r24, %ctaid.x;\nmad.lo.u32 %r20, %r24, 8, %r23;\n"
+}
+
+/// Adds each of `sums` over the 32 lanes of the warp; every lane gets the total. Uses `%f<spare>`.
+pub fn sum_lanes(sums: [u64], spare: u64) -> str {
+    let out = ""
+    for far in [16u64, 8, 4, 2, 1] {
+        for s in sums { out.push("shfl.sync.bfly.b32 %f$spare, %f$s, $far, 31, 4294967295;\nadd.rn.f32 %f$s, %f$s, %f$spare;\n") }
+    }
+    out
+}
+
+/// `%f<to> = 1 / (1 + exp(-%f<x>))`. `to` can be `x`.
+pub fn sigmoid(to: u64, x: u64) -> str {
+    "mul.rn.f32 %f$to, %f$x, ${float(-1.4426950408889634f32)};\nex2.approx.f32 %f$to, %f$to;\nadd.rn.f32 %f$to, %f$to, 0f3F800000;\nrcp.rn.f32 %f$to, %f$to;\n"
+}
+
+/// `%f<x> = %f<x> / (1 + exp(-%f<x>))`. Uses `%f<spare>`.
+pub fn silu(x: u64, spare: u64) -> str {
+    "mul.rn.f32 %f$spare, %f$x, ${float(-1.4426950408889634f32)};\nex2.approx.f32 %f$spare, %f$spare;\nadd.rn.f32 %f$spare, %f$spare, 0f3F800000;\ndiv.rn.f32 %f$x, %f$x, %f$spare;\n"
+}
+
+/// `%f<to> = 1 / sqrt(%f<x>)`. `to` can be `x`.
+pub fn inverse_root(to: u64, x: u64) -> str { "sqrt.rn.f32 %f$to, %f$x;\nrcp.rn.f32 %f$to, %f$to;\n" }
+
+/// Runs `body` for the token rows of one sequence, in order. The rows of a sequence are next to
+/// each other in a pass, and the group whose `ctaid.y` is the first of them works on all of them;
+/// the other groups have nothing to do. `seqs` is a register with the address of the rows' sequence
+/// numbers, `count` one with the number of rows. `first` runs once before the rows, and what comes
+/// after this text runs once after them. `%r30` is the row, `%r31` its sequence.
+/// Uses `%r32`, `%d30`, `%d31` and `%p2`.
+pub fn sequence_rows(seqs: str, count: str, first: str, body: str) -> str {
+    let out = "mov.u32 %r30, %ctaid.y;\nmul.wide.u32 %d30, %r30, 4;\nadd.u64 %d30, %d30, $seqs;\nld.global.u32 %r31, [%d30];\n"
+    out.push("setp.eq.u32 %p2, %r30, 0;\n@%p2 bra row_first;\nsub.u64 %d31, %d30, 4;\nld.global.u32 %r32, [%d31];\n")
+    out.push("setp.eq.u32 %p2, %r32, %r31;\n@%p2 ret;\nrow_first:\n${first}row_next:\n$body")
+    out.push("add.u32 %r30, %r30, 1;\nadd.u64 %d30, %d30, 4;\nsetp.ge.u32 %p2, %r30, $count;\n@%p2 bra row_done;\n")
+    out.push("ld.global.u32 %r32, [%d30];\nsetp.eq.u32 %p2, %r32, %r31;\n@%p2 bra row_next;\nrow_done:\n")
+    out
+}
+
+/// Stores four F32 values from `%f<first>` on.
+pub fn store4(first: u64, to: str, offset: u64) -> str {
+    "st.global.v4.f32 [$to+$offset], {%f$first, %f${first + 1}, %f${first + 2}, %f${first + 3}};\n"
+}
+
 /// Loads `count` words, a multiple of 4.
 pub fn load_words(first: u64, count: u64, from: str, offset: u64) -> str {
     let out = ""

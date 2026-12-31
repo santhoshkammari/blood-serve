@@ -437,10 +437,10 @@ pub fn run_timed(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Mo
     mix(l, l.attn_mix, n, mut parts)?
     let tp = std.time.wall_ns().to_u64()
     if l.gdn is .Some(d) {
-        let ts = Vec.filled(6, 0u64)
+        let ts = Vec.filled(5, 0u64)
         blood_serve.ptxgdn.run_timed_at(d, l.mixed, l.branch, n, mut ts)?
-        let names: [str] = ["gdn_proj", "gdn_conv", "gdn_norm", "gdn_delta", "gdn_gate", "gdn_out"]
-        for i in 0..6 { parts.push((names[i].clone(), ts[i])) }
+        let names: [str] = ["gdn_proj", "gdn_conv", "gdn_delta", "gdn_gate", "gdn_out"]
+        for i in 0..5 { parts.push((names[i].clone(), ts[i])) }
     } else if l.attn_w is .Some(w) {
         if l.attn_gcache is .Some(cch) { if l.attn_scr is .Some(s) {
             attn_dev(w, cch, l.attn_rope, l.attn_len, l.mixed, l.branch, n, s)?
