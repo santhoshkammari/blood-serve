@@ -26,6 +26,11 @@ pub shareable extern service Driver {
     @indirect fn write_numbers(f: u64, to: u64, @ptr d: [u32], size: u64) -> i32;
     @indirect fn read_floats(f: u64, @ptr mut d: [f32], from: u64, size: u64) -> i32;
     @indirect fn launch(f: u64, program: u64, x: u32, y: u32, z: u32, tx: u32, ty: u32, tz: u32, shared: u32, stream: u64, args: u64, extra: u64) -> i32;
+    /// Timing events, so a program's GPU time can be read without a wait after every one.
+    @indirect fn event_create(f: u64, mut out: u64, flags: u32) -> i32;
+    @indirect fn event_record(f: u64, ev: u64, stream: u64) -> i32;
+    @indirect fn event_ms(f: u64, mut out: f32, a: u64, b: u64) -> i32;
+    @indirect fn event_destroy(f: u64, ev: u64) -> i32;
 }
 
 /// Why there is no GPU on most computers.
@@ -47,6 +52,10 @@ pub struct Cuda {
     read: u64,
     launch: u64,
     finish: u64,
+    ev_create: u64,
+    ev_record: u64,
+    ev_ms: u64,
+    ev_destroy: u64,
     /// Memory for what a program takes: the numbers, then where each one is.
     args: u64,
     programs: Vec<(str, u64)>,
@@ -95,8 +104,62 @@ pub fn Cuda.open(programs: str) -> Cuda needs { Driver } fails { blood_serve.gpu
         reserve: found(library, c"cuMemAlloc_v2", "cuMemAlloc")?, release: found(library, c"cuMemFree_v2", "cuMemFree")?,
         write: found(library, c"cuMemcpyHtoD_v2", "cuMemcpyHtoD")?, read: found(library, c"cuMemcpyDtoH_v2", "cuMemcpyDtoH")?,
         launch: found(library, c"cuLaunchKernel", "cuLaunchKernel")?,
-        finish: found(library, c"cuCtxSynchronize", "cuCtxSynchronize")?, args, programs: move entries,
+        finish: found(library, c"cuCtxSynchronize", "cuCtxSynchronize")?,
+        ev_create: found(library, c"cuEventCreate", "cuEventCreate")?,
+        ev_record: found(library, c"cuEventRecord", "cuEventRecord")?,
+        ev_ms: found(library, c"cuEventElapsedTime", "cuEventElapsedTime")?,
+        ev_destroy: found(library, c"cuEventDestroy", "cuEventDestroy")?,
+        args, programs: move entries,
     }
+}
+
+/// What the timing calls need, taken from a `Cuda` so timing can go on beside a layer built
+/// from the same GPU. All scalars, so it is cheap to pass.
+pub struct Timer {
+    set_context: u64,
+    context: u64,
+    sync: u64,
+    ev_create: u64,
+    ev_record: u64,
+    ev_ms: u64,
+    ev_destroy: u64,
+}
+
+pub fn timer_of(c: Cuda) -> Timer {
+    Timer { set_context: c.set_context, context: c.context, sync: c.finish, ev_create: c.ev_create, ev_record: c.ev_record, ev_ms: c.ev_ms, ev_destroy: c.ev_destroy }
+}
+
+/// A new timing event on this GPU.
+pub fn timer_new(t: Timer) -> u64 needs { Driver } fails { blood_serve.gpu.GpuError } {
+    check("cuCtxSetCurrent", Driver.number(t.set_context, t.context))?
+    let ev: u64 = 0
+    check("cuEventCreate", Driver.event_create(t.ev_create, mut ev, 0))?
+    ev
+}
+
+/// Marks `ev` where the default stream has reached, without waiting.
+pub fn timer_mark(t: Timer, ev: u64) -> () needs { Driver } fails { blood_serve.gpu.GpuError } {
+    check("cuEventRecord", Driver.event_record(t.ev_record, ev, 0))?
+}
+
+/// The milliseconds between two marked events. Both must be done: `timer_sync` before asking.
+pub fn timer_ms(t: Timer, a: u64, b: u64) -> f32 needs { Driver } fails { blood_serve.gpu.GpuError } {
+    check("cuCtxSetCurrent", Driver.number(t.set_context, t.context))?
+    let ms: f32 = 0.0
+    check("cuEventElapsedTime", Driver.event_ms(t.ev_ms, mut ms, a, b))?
+    ms
+}
+
+/// Waits until everything started before is done.
+pub fn timer_sync(t: Timer) -> () needs { Driver } fails { blood_serve.gpu.GpuError } {
+    check("cuCtxSetCurrent", Driver.number(t.set_context, t.context))?
+    check("cuCtxSynchronize", Driver.nothing(t.sync))?
+}
+
+/// Frees an event.
+pub fn timer_free(t: Timer, ev: u64) -> () needs { Driver } {
+    let _ = Driver.number(t.set_context, t.context)
+    let _ = Driver.event_destroy(t.ev_destroy, ev)
 }
 
 fn found(library: u64, name: std.ffi.CStr, shown: str) -> u64 needs { Driver } fails { blood_serve.gpu.GpuError } {
