@@ -357,7 +357,7 @@ pub fn sse_chat_final(id: str, model: str, finish: str, u: Option<Usage>) -> str
     chunk_head(mut out, id, model, "chat.completion.chunk")
     out.push_str("{\"index\":0,\"delta\":{},\"finish_reason\":")
     push_json_str(mut out, finish)
-    out.push_str("]}")
+    out.push_str("}]")
     match u {
         .Some(ux) => push_usage(mut out, ux),
         .None => {}
@@ -383,7 +383,7 @@ pub fn sse_completion_final(id: str, model: str, finish: str, u: Option<Usage>) 
     chunk_head(mut out, id, model, "text_completion")
     out.push_str("{\"index\":0,\"text\":\"\",\"finish_reason\":")
     push_json_str(mut out, finish)
-    out.push_str("]}")
+    out.push_str("}]")
     match u {
         .Some(ux) => push_usage(mut out, ux),
         .None => {}
