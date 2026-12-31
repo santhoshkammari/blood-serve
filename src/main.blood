@@ -52,6 +52,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         let hidden = if args.len() > 2 { args[2] } else { "/disk2/santhosh/blood-serve-data/reference/hidden_prompt0.bin" }
         return provide { std.tasks.PoolTasks } { fullcheck(dir, hidden) }
     }
+    if args.len() > 0 && args[0] == "plecheck" {
+        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+        let hidden = if args.len() > 2 { args[2] } else { "/disk2/santhosh/blood-serve-data/reference/hidden_prompt0.bin" }
+        let ple = if args.len() > 3 { args[3] } else { "/disk2/santhosh/blood-serve-data/reference/ple_prompt0.bin" }
+        return provide { std.tasks.PoolTasks } { plecheck(dir, hidden, ple) }
+    }
     provide { std.Unsafe, blood_serve.cuda.Driver, std.os.Libc } {
         let program = "${blood_serve.ptx.HEAD}${hello_program()}"
         let cuda = blood_serve.cuda.Cuda.open(program) catch { e => { say("gpu: ${e.why}"); return 1 } }
@@ -109,7 +115,7 @@ fn blockcheck(dir: str, hidden: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.
     let m = blood_serve.q4.bind_model(files, 1) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
     let st = blood_serve.q4.State.new(m, 1) catch { _ => { say("state: bad config\n"); return 1 } }
     let x = x0
-    let ok: bool = try { blood_serve.q4.block(m, mut st, 0, 0, ids, mut x, 1)?; true }
+    let ok: bool = try { blood_serve.q4.block(files, m, mut st, 0, 0, ids, mut x, 1)?; true }
         catch { _ => { say("block: recurrent error\n"); false } }
     if !ok { return 1 }
     let bin = std.sys.Fs.read(hidden) catch { std.sys.IoError { .. } => { say("cannot read $hidden\n"); return 1 } }
@@ -166,7 +172,7 @@ fn fullcheck(dir: str, hidden: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.t
         let x = Vec.filled(wide_n, 0.0f32)
         for j in 0..wide_n { x[j] = blood_serve.st.bf16(bin, i * 81920 + j * 2) }
         let st = blood_serve.q4.State.new(m, 1) catch { _ => { say("block $i: state\n"); return 1 } }
-        let ok: bool = try { blood_serve.q4.block(m, mut st, i, 0, ids, mut x, 1)?; true }
+        let ok: bool = try { blood_serve.q4.block(files, m, mut st, i, 0, ids, mut x, 1)?; true }
             catch { _ => { say("block $i: run error\n"); bad_n += 1; false } }
         if !ok { continue }
         let value: f32 = if i < 39 {
@@ -185,4 +191,68 @@ fn fullcheck(dir: str, hidden: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.t
     }
     say("matched $match_n of 40, $bad_n differ\n")
     if bad_n == 0 { 0 } else { 1 }
+}
+
+/// Little-endian f32 from raw file bytes (the PLE probe saves f32).
+priv fn f32le(data: [u8], at: u64) -> f32 {
+    let b: u32 = 0
+    for i in 0..4 { b |= data[at + i].to_u32() << (8 * i).to_u32() }
+    std.f32.from_bits(b)
+}
+
+/// PLE-only check: run layer 1's PLE on the reference hidden[1] and compare the in-place add
+/// with the probe's ground truth (f32 [5, 8192], contiguous-shard gather). Isolates the PLE
+/// binding, hashing, gather and maths from the rest of block 1.
+fn plecheck(dir: str, hidden: str, pleref: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("load: $why\n"); return 1 } }
+    defer { files.close() }
+    let m = blood_serve.q4.bind_model(files, 40) catch { blood_serve.st.Err { why } => { say("bind: $why\n"); return 1 } }
+    let bin = std.sys.Fs.read(hidden) catch { std.sys.IoError { .. } => { say("cannot read $hidden\n"); return 1 } }
+    let ref = std.sys.Fs.read(pleref) catch { std.sys.IoError { .. } => { say("cannot read $pleref\n"); return 1 } }
+    let ids: [u32] = [760, 6511, 314, 9338, 369]
+    let n = 5 * 8192
+    let base = Vec.filled(n, 0.0f32)
+    for j in 0..n { base[j] = blood_serve.st.bf16(bin, 81920 + j * 2) }
+    let x = Vec.filled(n, 0.0f32)
+    for j in 0..n { x[j] = base[j] }
+    let st = blood_serve.q4.State.new(m, 1) catch { _ => { say("state\n"); return 1 } }
+    let ok: bool = try { blood_serve.ple.apply(files, m.ple.weights, m.ple.table, mut st.ple, ids, mut x, 1)?; true }
+        catch { _ => { say("ple: run error\n"); return 1 } }
+    if !ok { return 1 }
+    let sumsq = 0.0f32
+    let refsq = 0.0f32
+    let maxd = 0.0f32
+    let maxi: u64 = 0
+    for j in 0..n {
+        let d = (x[j] - base[j]) - f32le(ref.view_of(), j * 4)
+        sumsq += d * d
+        let r = f32le(ref.view_of(), j * 4)
+        refsq += r * r
+        if d.abs() > maxd { maxd = d.abs(); maxi = j }
+    }
+    let rms = (sumsq / n.to_f32()).sqrt()
+    let rrms = (refsq / n.to_f32()).sqrt()
+    say("ple add vs probe: relrms=${rms / rrms} maxdiff=$maxd at $maxi\n")
+    say("blood[0..3]: ${x[0] - base[0]} ${x[1] - base[1]} ${x[2] - base[2]} ${x[3] - base[3]}\n")
+    say("probe[0..3]: ${f32le(ref.view_of(), 0)} ${f32le(ref.view_of(), 4)} ${f32le(ref.view_of(), 8)} ${f32le(ref.view_of(), 12)}\n")
+    for s in 0..4 {
+        let j = s * 2048
+        say("stream $s blood: ${x[j] - base[j]} ${x[j + 1] - base[j + 1]}  probe: ${f32le(ref.view_of(), j * 4)} ${f32le(ref.view_of(), j * 4 + 4)}\n")
+    }
+    let pst = blood_serve.ple.State.new()
+    say("multipliers: ${m.ple.weights.multipliers[0]} ${m.ple.weights.multipliers[1]} ${m.ple.weights.multipliers[2]}\n")
+    say("offsets[0..3]: ${m.ple.weights.offsets[0]} ${m.ple.weights.offsets[1]} ${m.ple.weights.offsets[2]} ${m.ple.weights.offsets[3]}\n")
+    say("sizes[0..3]: ${m.ple.weights.sizes[0]} ${m.ple.weights.sizes[1]} ${m.ple.weights.sizes[2]} ${m.ple.weights.sizes[3]}\n")
+    let rows = Vec.filled(16, 0u64)
+    let emb = Vec.filled(2048, 0.0f32)
+    blood_serve.ple.indices(m.ple.weights, mut pst, 760, mut rows)
+    say("rows[0..3]: ${rows[0]} ${rows[1]} ${rows[2]} ${rows[3]}\n")
+    let ok2: bool = try { blood_serve.ple.gather(files, m.ple.table, rows, mut emb)?; true }
+        catch { _ => { say("gather: error\n"); false } }
+    if !ok2 { return 1 }
+    let erms = 0.0f32
+    for j in 0..2048 { erms += emb[j] * emb[j] }
+    say("emb rms: ${(erms / 2048.0f32).sqrt()}\n")
+    say("emb[0..3]: ${emb[0]} ${emb[1]} ${emb[2]} ${emb[3]}\n")
+    if rms / rrms < 0.02 { 0 } else { 1 }
 }

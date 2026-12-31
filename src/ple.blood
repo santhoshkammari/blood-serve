@@ -1,0 +1,138 @@
+// PLE (per-layer embedding) for Qwen4 layer 1, matching transformers Qwen4MoeTextPLELayer.
+// The hashing, gate and dilated depthwise conv follow github.com/jesposito/hemogoblin (MIT,
+// commit af2e957) engine/eng-q4-ple/layer.blood; the gather is rewritten here for the
+// checkpoint's 128-shard n-gram table (each shard [1250028, 128] BF16, global row r -> shard
+// r / rows, local r % rows). See THIRD_PARTY.md. Changes for blood-serve are marked.
+namespace blood_serve.ple
+
+priv const STREAMS: u64 = 4
+priv const HISTORY: u64 = 9
+priv const HEADS: u64 = 16
+
+@derive(Copy)
+pub enum Error { WeightShape, InputShape, Row { index: u64 } }
+
+/// The 128 n-gram shard locations: `fidx[k]` is the mapped file of shard k, `bases[k]` the byte
+/// offset of its rows, `rows` the row count per shard.
+pub struct Table {
+    pub fidx: Vec<u32>,
+    pub bases: Vec<u64>,
+    pub rows: u64,
+}
+
+/// Layer-1 PLE weights. The three norms carry the (1+w) gain; conv1d is raw.
+pub struct Weights {
+    pub key: blood_serve.mats.AnyMat,
+    pub value: blood_serve.mats.AnyMat,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    pub conv1d: Vec<f32>,
+    pub multipliers: Vec<u64>,
+    pub offsets: Vec<u64>,
+    pub sizes: Vec<u64>,
+    pub eos: u32,
+    pub norm_eps: f32,
+}
+
+/// Per-sequence PLE state: the two-token n-gram context and the normalized-value ring.
+pub struct State {
+    pub last: Option<u32> = .None,
+    pub older: Option<u32> = .None,
+    pub history: Vec<f32> = [],
+    pub oldest: u64 = 0,
+}
+
+pub fn State.new() -> State { State {} }
+
+/// One row per head: bigram heads use `pair`, trigram heads `triple` (blood-serve: copied from
+/// q4_ple.indices, eos-aware context).
+pub fn indices(w: Weights, mut st: State, token: u32, mut rows: [u64]) {
+    let prev = st.last ?? w.eos
+    let older = if prev == w.eos { w.eos } else { st.older ?? w.eos }
+    let pair = token.to_u64().wrapping_mul(w.multipliers[0]) ^ prev.to_u64().wrapping_mul(w.multipliers[1])
+    let triple = pair ^ older.to_u64().wrapping_mul(w.multipliers[2])
+    for h in 0..HEADS {
+        let mixed = if h < HEADS / 2 { pair } else { triple }
+        rows[h] = w.offsets[h] + mixed % w.sizes[h]
+    }
+    st.older = st.last
+    st.last = .Some(token)
+}
+
+/// Gather `rows.len()` table rows (each `out.len() / rows.len()` wide) from the mapped shards.
+pub fn gather(files: blood_serve.st.Files, t: Table, rows: [u64], mut out: [f32]) fails { Error, blood_serve.st.Err } {
+    let n = out.len() / rows.len()
+    for h in 0..rows.len() {
+        let r = rows[h]
+        let shard = r / t.rows
+        if shard >= t.fidx.len() { fail .Row { index: r } }
+        let local = r % t.rows
+        let data = blood_serve.st.bytes(files, t.fidx[shard])?
+        let at = t.bases[shard] + local * n * 2
+        for j in 0..n { out[h * n + j] = blood_serve.st.bf16(data, at + j * 2) }
+    }
+}
+
+priv fn gate(score: f32) -> f32 {
+    if score == 0.0 { return 0.5 }
+    let root = std.f32.max(score.abs(), 1.0e-6f32).sqrt()
+    1.0f32 / (1.0f32 + (if score < 0.0 { root } else { -root }).exp())
+}
+
+/// Read the three old taps before replacing the oldest row; add gated + silu(conv) in place.
+priv fn convolve(mut st: State, w: Weights, normalized: [f32], gated: [f32], mut x: [f32]) {
+    let width = x.len()
+    let a = st.oldest * width
+    let b = (st.oldest + 3) % HISTORY * width
+    let c = (st.oldest + 6) % HISTORY * width
+    for i in 0..width {
+        let sum = w.conv1d[4 * i] * st.history[a + i] + w.conv1d[4 * i + 1] * st.history[b + i] +
+            w.conv1d[4 * i + 2] * st.history[c + i] + w.conv1d[4 * i + 3] * normalized[i]
+        x[i] += gated[i] + forward.silu(sum)
+        st.history[a + i] = normalized[i]
+    }
+    st.oldest = (st.oldest + 1) % HISTORY
+}
+
+/// Add PLE in place to contiguous [token][stream][channel] residuals.
+pub fn apply(files: blood_serve.st.Files, w: Weights, t: Table, mut st: State, tokens: [u32], mut x: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { Error, blood_serve.st.Err } {
+    let d = w.value.outputs()
+    let width = STREAMS * d
+    if x.len() % width != 0 || x.len() / width != tokens.len() ||
+        (st.history.len() != 0 && st.history.len() != HISTORY * width) { fail .InputShape }
+    if tokens.len() == 0 { return }
+    if d == 0 || w.key.outputs() != width || w.key.inputs() != d ||
+        w.multipliers.len() != 3 || w.offsets.len() != HEADS || w.sizes.len() != HEADS { fail .WeightShape }
+    let threads = std.num.clamp(workers, 1, 4)
+    let scale = 1.0f32 / d.to_f32().sqrt()
+    let rows = Vec.filled(HEADS, 0u64)
+    let emb = Vec.filled(tokens.len() * d, 0.0f32)
+    for tk in 0..tokens.len() {
+        indices(w, mut st, tokens[tk], mut rows)
+        gather(files, t, rows, mut emb.slice_mut(tk * d, (tk + 1) * d))?
+    }
+    if st.history.len() == 0 { st.history = Vec.filled(HISTORY * width, 0.0f32) }
+    let key = Vec.filled(width, 0.0f32)
+    let value = Vec.filled(d, 0.0f32)
+    let k = Vec.filled(d, 0.0f32)
+    let q = Vec.filled(d, 0.0f32)
+    let gated = Vec.filled(width, 0.0f32)
+    let normalized = Vec.filled(width, 0.0f32)
+    for tk in 0..tokens.len() {
+        let input = emb.view_of()[tk * d..(tk + 1) * d]
+        forward.apply(w.key, input, 0, mut key, threads)
+        forward.apply(w.value, input, 0, mut value, threads)
+        for s in 0..STREAMS {
+            let i = s * d
+            let j = tk * width + i
+            forward.rms_norm(key.view_of()[i..i + d], w.norm_key[i..i + d], w.norm_eps, mut k)
+            forward.rms_norm(x[j..j + d], w.norm_query[i..i + d], w.norm_eps, mut q)
+            let g = gate(forward.dot(k.view_of(), q.view_of()) * scale)
+            for p in 0..d { gated[i + p] = value[p] * g }
+            forward.rms_norm(gated.view_of()[i..i + d], w.norm_conv[i..i + d], w.norm_eps, mut normalized.slice_mut(i, i + d))
+        }
+        convolve(mut st, w, normalized.view_of(), gated.view_of(), mut x[tk * width..(tk + 1) * width])
+    }
+}

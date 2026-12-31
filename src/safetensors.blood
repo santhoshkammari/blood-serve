@@ -135,7 +135,7 @@ pub fn i64s(data: [u8], at: u64, n: u64) -> Vec<u64> {
     let out = Vec.filled(n, 0u64)
     for i in 0..n {
         let v: u64 = 0
-        for b in 0..8 { v |= data[at + b].to_u64() << (8 * b) }
+        for b in 0..8 { v |= data[at + i * 8 + b].to_u64() << (8 * b) }
         out[i] = v
     }
     out

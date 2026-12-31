@@ -104,6 +104,14 @@ pub struct Indexed {
     pub ik_norm: Vec<f32>,
 }
 
+/// Layer 1's PLE: hashed n-gram features added onto the wide residual before its attention mix.
+/// The 41 GB n-gram table is never decoded at bind time; only the (file, byte base) pairs of its
+/// 128 shards are kept, and rows are gathered on demand.
+pub struct Ple {
+    pub weights: blood_serve.ple.Weights,
+    pub table: blood_serve.ple.Table,
+}
+
 /// Which cache a block failed in. Both wrapped causes are `Copy` unit enums.
 @derive(Copy)
 pub enum Error {
@@ -141,6 +149,8 @@ pub struct Model {
     pub blocks: Vec<Block>,
     pub recs: Vec<Recurrent>,
     pub indexed: Vec<Indexed>,
+    pub ple: Ple,
+    pub ple_at: u64,
     pub head: Mix,
     pub output: blood_serve.mats.AnyMat,
 }
@@ -150,6 +160,7 @@ pub struct Model {
 pub struct State {
     pub recurrent: recurrent.Cache,
     pub attention: attention.Cache,
+    pub ple: blood_serve.ple.State,
     pub scratch: q4moe.Scratch,
 }
 
@@ -157,6 +168,7 @@ pub fn State.new(m: Model, slots: u64) -> State fails { Error } {
     State {
         recurrent: recurrent.Cache.new(m.delta, slots, 1, .Exact) catch { cause => fail .Recurrent { cause } },
         attention: attention.Cache.new(m.softmax, slots, 1) catch { cause => fail .Attention { cause } },
+        ple: blood_serve.ple.State.new(),
         scratch: q4moe.Scratch.new(),
     }
 }
@@ -238,6 +250,40 @@ pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { file
             shared_down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.down_proj.weight")?, 512, 2048)?),
         })
     }
+    let pb = "model.language_model.layers.1.ple"
+    let fidx: Vec<u32> = []
+    let bases: Vec<u64> = []
+    for k in 0..128 {
+        let sl = blood_serve.st.loc(files, "$pb.ple_embedding.ngram_embedding.shard_$k.weight")?
+        if sl.shape.len() != 2 || sl.shape[0] != 1250028 || sl.shape[1] != 128 { fail blood_serve.st.Err { why: "ngram shard $k has a bad shape" } }
+        fidx.push(sl.shard)
+        bases.push(sl.at)
+    }
+    let ml = blood_serve.st.loc(files, "$pb.ple_embedding.layer_multipliers")?
+    let mdata = blood_serve.st.bytes(files, ml.shard)?
+    let multipliers = blood_serve.st.i64s(mdata, ml.at, 3)
+    let of = blood_serve.st.loc(files, "$pb.ple_embedding.ngram_heads_offsets")?
+    let odata = blood_serve.st.bytes(files, of.shard)?
+    let offsets = blood_serve.st.i64s(odata, of.at, 16)
+    let vs = blood_serve.st.loc(files, "$pb.ple_embedding.ngram_heads_vocab_sizes")?
+    let vdata = blood_serve.st.bytes(files, vs.shard)?
+    let sizes = blood_serve.st.i64s(vdata, vs.at, 16)
+    let ple = Ple {
+        weights: blood_serve.ple.Weights {
+            key: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$pb.key_proj.weight")?, 2048, 8192)?),
+            value: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$pb.value_proj.weight")?, 2048, 2048)?),
+            norm_key: floats_gain(files, "$pb.norm_key.weight", 8192)?,
+            norm_query: floats_gain(files, "$pb.norm_query.weight", 8192)?,
+            norm_conv: floats_gain(files, "$pb.norm_conv.weight", 8192)?,
+            conv1d: floats(files, "$pb.conv1d.weight", 32768)?,
+            multipliers: multipliers,
+            offsets: offsets,
+            sizes: sizes,
+            eos: 248044,
+            norm_eps: 1.0e-6,
+        },
+        table: blood_serve.ple.Table { fidx: fidx, bases: bases, rows: 1250028 },
+    }
     Model {
         embed: 2048, streams: 4, vocab: 248320, used: 8, eps: 1.0e-6,
         delta: recurrent.Config { family: .Qwen4Exp, embed: 2048, head_size: 128, key_heads: 16, value_heads: 32, norm_eps: 1.0e-6 },
@@ -245,6 +291,7 @@ pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { file
         indexer: attention.Indexer { heads: 4, head_size: 128, top_k: 2048 },
         embd: "model.language_model.embed_tokens.weight",
         blocks, recs, indexed,
+        ple, ple_at: 1,
         head: Mix {
             norm: floats_gain(files, "model.language_model.hyper_connection_mixer.hc_norm.weight", 8192)?,
             down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")?, 8192, 256)?),
@@ -254,15 +301,18 @@ pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { file
     }
 }
 
-/// Runs GDN block `phys` on the wide residual `x` of `tokens`, in place style: returns the new `x`.
 /// Runs block `phys` on the wide residual `x` of `tokens`, in place style: returns the new `x`.
-/// GDN layers read the recurrent cache; full-attention layers (i%4==3) read the attention cache.
-/// `slot` is this layer's cache slot, so every layer keeps its own K/V and recurrent state.
-pub fn block(m: Model, mut st: State, phys: u64, slot: u64, tokens: [u32], mut x: [f32], workers: u64)
-    needs { std.tasks.Tasks } fails { Error } {
+/// Layer `m.ple_at` first adds its PLE (hashed n-gram) contribution to `x`. GDN layers read the
+/// recurrent cache; full-attention layers (i%4==3) read the attention cache. `slot` is this
+/// layer's cache slot, so every layer keeps its own K/V and recurrent state.
+pub fn block(files: blood_serve.st.Files, m: Model, mut st: State, phys: u64, slot: u64, tokens: [u32], mut x: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { Error, blood_serve.ple.Error, blood_serve.st.Err } {
     let n = tokens.len()
     let b = m.blocks[phys]
     let d = m.embed
+    if phys == m.ple_at {
+        blood_serve.ple.apply(files, m.ple.weights, m.ple.table, mut st.ple, tokens, mut x, workers)?
+    }
     let mixed = Vec.filled(n * d, 0.0f32)
     let inject = Vec.filled(n * m.streams, 0.0f32)
     q4moe.mix_all(b.attn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
@@ -303,11 +353,11 @@ priv fn greedy(logits: [f32]) -> u32 requires logits.len() > 0 {
 /// The wide residual after every block: start from the embedding, then run all blocks in order,
 /// each on its own cache slot. `x` is `tokens.len() * streams * embed` floats.
 pub fn hidden(files: blood_serve.st.Files, m: Model, tokens: [u32], workers: u64) -> Vec<f32>
-    needs { std.tasks.Tasks } fails { Error, blood_serve.st.Err } {
+    needs { std.tasks.Tasks } fails { Error, blood_serve.ple.Error, blood_serve.st.Err } {
     let slots = m.blocks.len()
     let st = State.new(m, slots)?
     let x = blood_serve.bind.start(files, tokens, m.embd, m.embed, m.streams)?
-    for i in 0..slots { block(m, mut st, i, i, tokens, mut x, workers)? }
+    for i in 0..slots { block(files, m, mut st, i, i, tokens, mut x, workers)? }
     x
 }
 
@@ -318,14 +368,14 @@ pub fn logits(m: Model, mut st: State, x: [f32], mut out: [f32], workers: u64) n
 
 /// Greedy generation: prefill `tokens`, then emit `n_new` more. Returns only the generated ids.
 pub fn generate(files: blood_serve.st.Files, m: Model, tokens: [u32], n_new: u64, workers: u64) -> Vec<u32>
-    needs { std.tasks.Tasks } fails { Error, blood_serve.st.Err } requires tokens.len() > 0 {
+    needs { std.tasks.Tasks } fails { Error, blood_serve.ple.Error, blood_serve.st.Err } requires tokens.len() > 0 {
     let slots = m.blocks.len()
     let wide = m.embed * m.streams
     let vocab = m.vocab
     let st = State.new(m, slots)?
     let lg = Vec.filled(vocab, 0.0f32)
     let x = blood_serve.bind.start(files, tokens, m.embd, m.embed, m.streams)?
-    for i in 0..slots { block(m, mut st, i, i, tokens, mut x, workers)? }
+    for i in 0..slots { block(files, m, mut st, i, i, tokens, mut x, workers)? }
     logits(m, mut st, x[x.len() - wide..x.len()], mut lg, workers)
     let next = greedy(lg.view_of())
     let gen: Vec<u32> = []
@@ -333,7 +383,7 @@ pub fn generate(files: blood_serve.st.Files, m: Model, tokens: [u32], n_new: u64
         gen.push(next)
         let cur: [u32] = [next]
         let xc = blood_serve.bind.start(files, cur, m.embd, m.embed, m.streams)?
-        for i in 0..slots { block(m, mut st, i, i, cur, mut xc, workers)? }
+        for i in 0..slots { block(files, m, mut st, i, i, cur, mut xc, workers)? }
         logits(m, mut st, xc[xc.len() - wide..xc.len()], mut lg, workers)
         next = greedy(lg.view_of())
     }
