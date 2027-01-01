@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measured on 1 January 2027 on one RTX PRO 6000 Blackwell Max-Q (96 GB, 300 W), with the original BF16 weights of Qwen4-35B-A3B and greedy decoding. No other job used the GPU.
+Measured on 1 January 2027 on one RTX PRO 6000 Blackwell Max-Q (96 GB, 300 W), with the original BF16 weights of Qwen4-35B-A3B unless a table says otherwise, and greedy decoding. No other job used the GPU.
 
 ## Code edit: the best case
 
@@ -23,6 +23,27 @@ To run it again:
 
 ## Fresh text
 
+One chat with `serve --users 2 --context 262144 --drafter` (DFlash 2) over HTTP, in tokens per second with the time to the first token included. The 4-bit column is NVIDIA's [Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4): 4-bit experts, the rest in BF16.
+
+| Prompt | BF16 | 4-bit experts |
+|---|---:|---:|
+| Story | 191 | 227 |
+| Explanation | 299 | 384 |
+| Python code | 404 | 517 |
+| Go code | 350 | 470 |
+| JSON list | 452 | 553 |
+| Thinking | 452 | 568 |
+| **All six** | **327** | **409** |
+| GPU memory | 88 GB | 44 GB |
+
+Five runs in a row gave 327 or 328 with BF16, and the last three with 4-bit experts gave 408 to 410. A few earlier runs were slower, down to 202 for all six. Another program used the same GPU at about that time, which is the likely cause but not a proven one.
+
+The drafter proposes up to 15 tokens for one or two users and up to 7 for more. It was trained for 7. For one chat with 4-bit experts, 15 gave 409 tok/s and 7 gave 380. NVIDIA reports about the same accuracy for its checkpoint as for BF16; we did not measure accuracy.
+
+### With the model's own draft layer
+
+These are older runs, with up to 7 drafts.
+
 With little to copy, copied drafts do not help, and the speed depends on the drafter. This is one user of `serve --users 2 --context 262144` over HTTP, up to 700 new tokens for each of eight prompts, one run each, in tokens per second with the time to the first token included.
 
 | Prompt | Model's own draft layer | With `--drafter` (DFlash 2) |
@@ -37,7 +58,7 @@ With little to copy, copied drafts do not help, and the speed depends on the dra
 | Thinking, number theory | 171 | 263 |
 | **All eight** | **189** | **245** |
 
-The drafter reads the model's hidden states and proposes up to 7 tokens in one pass of its own. From its confidence the engine decides how many of them are worth checking. The [weights](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) are a separate download. The answers can differ after a close choice, as described under Limits.
+The drafter reads the model's hidden states and proposes its tokens in one pass of its own. From its confidence the engine decides how many of them are worth checking. The [weights](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) are a separate download. The answers can differ after a close choice, as described under Limits.
 
 On the code edit above, without copied drafts, the drafter gives 390 tok/s instead of 246 for one user, 950 instead of 574 for 4, and 2,317 instead of 1,874 for 16. With copied drafts the two are about the same.
 

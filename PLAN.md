@@ -15,9 +15,9 @@ The last two columns assume 2.53 tokens per pass, the average that vLLM's multi-
 - **10,000 tokens per second** is possible in principle, with about 152 users at once.
 - **1 ms to the first token** is below this limit. With a prompt that is cached except for its last token, the best case is 3.70 ms. A new question of about 450 tokens uses nearly all experts, so its limit is about 39 ms. We get as close as we can.
 
-## No quantization
+## Weights
 
-The server uses the original BF16 weights of the model. We do not use 8-bit or 4-bit weights. The vLLM server that we measured uses FP8 weights, so it reads half as many bytes in each pass. Every comparison with it must say so.
+The original BF16 weights are the default, and the table above is for them. The only other format is NVIDIA's NVFP4 checkpoint, which has 4-bit experts and keeps the rest in BF16. Every result must say which weights it used. The vLLM server that we measured uses FP8 weights, so it reads half as many bytes in each pass as BF16. Every comparison with it must say so.
 
 ## Only Blood
 
