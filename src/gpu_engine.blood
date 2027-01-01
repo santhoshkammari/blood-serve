@@ -560,9 +560,8 @@ priv fn draft_block(mut eng: Engine, f: blood_serve.ptx_flash.Dev, seqs: [u32], 
         let s: u64 = users[u].to_u64()
         for i in 0..count { eng.guesses[s * DRAFTS + i] = drafts[u].ids[i] }
         let copied = eng.copiers[s].draft.len()
-        let agree: u64 = 0
-        while agree < copied && agree < count && eng.copiers[s].draft[agree] == eng.guesses[s * DRAFTS + agree] { agree += 1 }
-        if agree < copied && agree < count {
+        let (agree, alike) = compare(eng.copiers[s].draft, drafts[u].ids)
+        if !alike {
             if agree == 0 && eng.copiers[s].unsure { blood_serve.copying.drop(mut eng.copiers[s]) } else { blood_serve.copying.hold(mut eng.copiers[s]) }
             copied = 0
         }
@@ -571,6 +570,16 @@ priv fn draft_block(mut eng: Engine, f: blood_serve.ptx_flash.Dev, seqs: [u32], 
     }
     let worth = choose(chances, sure)
     for u in 0..users.len() { eng.worth[users[u]] = worth[u] }
+}
+
+/// How many tokens a copied draft and the drafter's begin with in common, and whether that is enough to try the
+/// copied one. Only the first `SHORT_DRAFTS` count: the drafter's later ones are wrong too often to ask for.
+priv fn compare(copied: [u32], drafted: [u32]) -> (u64, bool) {
+    let most = if copied.len() < drafted.len() { copied.len() } else { drafted.len() }
+    if most > SHORT_DRAFTS { most = SHORT_DRAFTS }
+    let same: u64 = 0
+    while same < most && copied[same] == drafted[same] { same += 1 }
+    (same, same == most)
 }
 
 /// The time of a pass in microseconds, with the drafting before it, by its rows; between them a line.

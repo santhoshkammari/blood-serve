@@ -331,6 +331,17 @@ test "gpu block drafts: rounds give the tokens of plain passes" {
     }
 }
 
+test "a copied draft is tried if the drafter begins the same way" {
+    let copied: [u32] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    // The eighth is wrong, which is often so.
+    assert compare(copied, [1u32, 2, 3, 4, 5, 6, 7, 0, 9, 10, 11, 12, 13, 14, 15]) == (7, true)
+    assert compare(copied, [1u32, 2, 3, 4, 5, 6, 0, 8]) == (6, false)
+    assert compare(copied, [0u32, 2, 3]) == (0, false)
+    // A short or missing copied draft has nothing more to compare.
+    assert compare([1u32, 2], [1u32, 2, 0]) == (2, true)
+    assert compare([], [1u32]) == (0, true)
+}
+
 test "drafts are worth a row when they are likely right" {
     // Sure ones all, unlikely ones none, and a likely one after an unlikely one is no better than that.
     assert choose([Vec.filled(7, 0.99f32)], 1) == [7]
