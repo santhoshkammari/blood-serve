@@ -11,9 +11,9 @@ priv const DOWN_GROUPS: u64 = 33
 /// Rounds of 256 columns whose weights are loaded together.
 priv const AHEAD: u64 = 16
 
-/// The most rows of a pass these programs are for. With 6 both ways take the same time, and with 8 the old
-/// one is faster: it reads the down weights once for all rows, and `gms_down` once a row.
-pub const MOST: u64 = 5
+/// The most rows of a pass `gms_down` and `gms_up` are for. They read the weights once a row, so from 4 rows
+/// on the tiled programs are as fast, and then faster.
+pub const MOST: u64 = 3
 
 /// A group (`ctaid.x`) has eight down rows of one token (`ctaid.y`), one a warp. It makes the whole normed
 /// residual in shared memory, as FP16: a thread has eight channels of all four streams. `%d0` the residual, `%d1` the
@@ -86,12 +86,131 @@ fn up_program() -> str {
     blood_serve.ptx.kernel("gms_up", 7, b)
 }
 
-pub fn programs() -> str { "${down_program()}${up_program()}" }
+/// The most rows of a pass for the tiled programs, and the tokens and the down rows of a group of theirs.
+pub const MANY: u64 = 16
+priv const TILE: u64 = 8
+priv const BLOCK: u64 = 16
+/// Groups for the down rows of a stream, and for the channels of the up rows.
+priv const BLOCKS: u64 = 17
+priv const SLICES: u64 = 128
+/// The bytes of a stream's share of the down rows of a token, and of all four.
+priv const PART: u64 = 264 * 4
+priv const PARTS: u64 = PART * 4
+
+/// `%r<to + j>`: token `j` of the group's tile, or the last one of the pass where there are fewer. `%r27`: how
+/// many there are. `%r22` the tile, `%r<n>` the tokens of the pass.
+priv fn tile_tokens(to: u64, n: u64) -> str {
+    let b = "shl.b32 %r28, %r22, 3;\nsub.u32 %r27, %r$n, %r28;\nmin.u32 %r27, %r27, $TILE;\nsub.u32 %r29, %r$n, 1;\n"
+    for j in 0..TILE { b.push("add.u32 %r${to + j}, %r28, $j;\nmin.u32 %r${to + j}, %r${to + j}, %r29;\n") }
+    b
+}
+
+/// `down_program` for eight tokens at once. A group has one stream (`ctaid.y`) of a tile of tokens and 16 down rows
+/// (`ctaid.x`, `BLOCKS` of them for a tile), and each warp an eighth of the columns. So the weights are read once
+/// for all tokens, and what a stream adds to a row goes out on its own: `tiled_up` adds the four. Arguments as
+/// there, but `%d6` takes those shares, `PARTS` bytes a token, `%d7` nothing, and `%r10` is the number of tokens.
+priv fn tiled_down() -> str {
+    let roots: u64 = TILE * 4096
+    let sums = roots + 256
+    let b = ".shared .align 16 .b8 sh[${sums + 4096}];\nmov.u32 %r20, %tid.x;\nmov.u32 %r26, %ctaid.x;\ndiv.u32 %r22, %r26, $BLOCKS;\nrem.u32 %r21, %r26, $BLOCKS;\nmov.u32 %r19, %ctaid.y;\nshr.u32 %r23, %r20, 5;\nand.b32 %r24, %r20, 31;\nshr.u32 %r17, %r24, 2;\nand.b32 %r18, %r24, 3;\nmov.u32 %r25, sh;\n"
+    // `%r26` the lane's first row, `%d20` its weights; row 264 and those after it don't exist.
+    b.push("shl.b32 %r26, %r21, 4;\nadd.u32 %r26, %r26, %r17;\nmul.wide.u32 %d20, %r26, ${WIDE * 2};\nmul.wide.u32 %d21, %r19, 4096;\nadd.u64 %d20, %d20, %d21;\nmul.wide.u32 %d21, %r23, 512;\nadd.u64 %d20, %d20, %d21;\nmul.wide.u32 %d21, %r18, 16;\nadd.u64 %d20, %d20, %d21;\nadd.u64 %d20, %d20, %d4;\nsetp.lt.u32 %p7, %r21, ${BLOCKS - 1};\n")
+    for k in 0..8u64 { b.push("${blood_serve.ptx.load4("b32", "%r", 60 + k * 8, "%d20", k * 64)}@%p7 ${blood_serve.ptx.load4("b32", "%r", 64 + k * 8, "%d20", BLOCK / 2 * WIDE * 2 + k * 64)}") }
+    b.push("${tile_tokens(40, 10)}mul.wide.u32 %d22, %r20, 32;\nmul.wide.u32 %d23, %r19, 8192;\nadd.u64 %d23, %d23, %d22;\nadd.u64 %d3, %d3, %d23;\n${blood_serve.ptx.load_floats(0, 8, "%d3", 0)}")
+    for j in 0..TILE { b.push("mul.wide.u32 %d24, %r${40 + j}, 32768;\nadd.u64 %d${30 + j}, %d24, %d23;\nadd.u64 %d24, %d${30 + j}, %d0;\n${blood_serve.ptx.load_floats(10 + j * 8, 8, "%d24", 0)}") }
+    b.push("setp.eq.u32 %p1, %r9, 0;\n@%p1 bra added;\n")
+    for j in 0..TILE { b.push("mul.wide.u32 %d24, %r${40 + j}, 8192;\nadd.u64 %d24, %d24, %d22;\nadd.u64 %d24, %d24, %d1;\n${blood_serve.ptx.load_floats(80 + j * 8, 8, "%d24", 0)}mul.wide.u32 %d24, %r${40 + j}, 16;\nadd.u64 %d24, %d24, %d2;\nmul.wide.u32 %d25, %r19, 4;\nadd.u64 %d24, %d24, %d25;\nld.global.f32 %f${150 + j}, [%d24];\n") }
+    for j in 0..TILE {
+        b.push("${blood_serve.ptx.sigmoid(150 + j, 150 + j)}add.rn.f32 %f${150 + j}, %f${150 + j}, %f${150 + j};\n")
+        for i in 0..8u64 { b.push("fma.rn.f32 %f${10 + j * 8 + i}, %f${80 + j * 8 + i}, %f${150 + j}, %f${10 + j * 8 + i};\n") }
+    }
+    b.push("added:\n")
+    // The first eight groups of a stream each write the new residual of a token.
+    for j in 0..TILE { b.push("setp.eq.u32 %p2, %r21, $j;\nsetp.gt.and.u32 %p2, %r27, $j, %p2;\nadd.u64 %d24, %d${30 + j}, %d5;\n@%p2 ${blood_serve.ptx.store4(10 + j * 8, "%d24", 0)}@%p2 ${blood_serve.ptx.store4(14 + j * 8, "%d24", 16)}") }
+    for j in 0..TILE {
+        b.push("mov.f32 %f${80 + j}, 0f00000000;\n")
+        for i in 0..8u64 { b.push("fma.rn.f32 %f${80 + j}, %f${10 + j * 8 + i}, %f${10 + j * 8 + i}, %f${80 + j};\n") }
+    }
+    b.push("${blood_serve.ptx.sum_lanes([80, 81, 82, 83, 84, 85, 86, 87], 88)}setp.eq.u32 %p3, %r24, 0;\nshl.b32 %r30, %r23, 5;\nadd.u32 %r30, %r30, %r25;\n")
+    for h in 0..2u64 { b.push("@%p3 st.shared.v4.f32 [%r30+${roots + h * 16}], {%f${80 + h * 4}, %f${81 + h * 4}, %f${82 + h * 4}, %f${83 + h * 4}};\n") }
+    b.push("bar.sync 0;\n")
+    for w in 0..8u64 { for h in 0..2u64 { let f = 80 + w + h * 32; b.push("ld.shared.v4.f32 {%f$f, %f${f + 8}, %f${f + 16}, %f${f + 24}}, [%r25+${roots + w * 32 + h * 16}];\n") } }
+    b.push("shl.b32 %r31, %r20, 4;\nadd.u32 %r31, %r31, %r25;\nsetp.eq.u32 %p4, %r21, 0;\n")
+    for j in 0..TILE {
+        let s = 80 + j * 8
+        b.push("${blood_serve.ptx.sum8(s)}mul.rn.f32 %f$s, %f$s, ${blood_serve.ptx.float(1.0f32 / 2048.0f32)};\nadd.rn.f32 %f$s, %f$s, ${blood_serve.ptx.float(1.0e-6f32)};\n${blood_serve.ptx.inverse_root(s, s)}")
+        for i in 0..8u64 { let f = 10 + j * 8 + i; b.push("mul.rn.f32 %f$f, %f$f, %f$s;\nmul.rn.f32 %f$f, %f$f, %f$i;\n") }
+        b.push("${blood_serve.ptx.packed(10 + j * 8, 32)}st.shared.v4.b32 [%r31+${j * 4096}], {%r32, %r33, %r34, %r35};\n")
+        b.push("setp.eq.and.u32 %p2, %r20, $j, %p4;\nsetp.gt.and.u32 %p2, %r27, $j, %p2;\nmul.wide.u32 %d24, %r${40 + j}, 16;\nmul.wide.u32 %d25, %r19, 4;\nadd.u64 %d24, %d24, %d25;\nadd.u64 %d24, %d24, %d8;\n@%p2 st.global.f32 [%d24], %f$s;\n")
+    }
+    b.push("bar.sync 0;\nshl.b32 %r31, %r17, 12;\nadd.u32 %r31, %r31, %r25;\nshl.b32 %r32, %r23, 9;\nadd.u32 %r31, %r31, %r32;\nshl.b32 %r32, %r18, 4;\nadd.u32 %r31, %r31, %r32;\n${blood_serve.ptx.clear_floats(0, 4)}")
+    for k in 0..8u64 { b.push("ld.shared.v4.b32 {%r32, %r33, %r34, %r35}, [%r31+${k * 64}];\n${blood_serve.ptx.tensor(0, 60 + k * 8, 32)}") }
+    // The eight warps' sums; then the first has the group's.
+    b.push("shl.b32 %r31, %r20, 4;\nadd.u32 %r31, %r31, %r25;\nst.shared.v4.f32 [%r31+$sums], {%f0, %f1, %f2, %f3};\nbar.sync 0;\nsetp.ne.u32 %p3, %r23, 0;\n@%p3 ret;\n")
+    for w in 0..8u64 { b.push("ld.shared.v4.f32 {%f${80 + w}, %f${88 + w}, %f${96 + w}, %f${104 + w}}, [%r31+${sums + w * 512}];\n") }
+    b.push("mul.wide.u32 %d24, %r19, $PART;\nadd.u64 %d6, %d6, %d24;\nmul.wide.u32 %d24, %r26, 4;\nadd.u64 %d6, %d6, %d24;\n")
+    for e in 0..2u64 { for u in 0..2u64 {
+        b.push("${blood_serve.ptx.sum8(80 + e * 16 + u * 8)}shl.b32 %r32, %r18, 1;\nadd.u32 %r32, %r32, $u;\nsetp.lt.u32 %p2, %r32, %r27;\nadd.u32 %r33, %r26, ${e * 8};\nsetp.lt.and.u32 %p2, %r33, 260, %p2;\nadd.u32 %r32, %r32, %r28;\nmul.wide.u32 %d24, %r32, $PARTS;\nadd.u64 %d24, %d24, %d6;\n@%p2 st.global.f32 [%d24+${e * 32}], %f${80 + e * 16 + u * 8};\n")
+    } }
+    blood_serve.ptx.kernel("gmt_down", 11, b)
+}
+
+/// `up_program` for eight tokens at once. A group has 16 channels (`ctaid.x`, `SLICES` of them for a tile of tokens),
+/// and each of its four warps those of one stream. `%d0` the shares of `tiled_down`, `%d1` the up weights, `%d2` the
+/// residual, `%d3` one over the roots, `%d4` the gains, `%d5` mixed, `%r6` tokens, `%d7` the new logits.
+priv fn tiled_up() -> str {
+    let b = ".shared .align 16 .b8 sh[6144];\nmov.u32 %r20, %tid.x;\nmov.u32 %r26, %ctaid.x;\ndiv.u32 %r22, %r26, $SLICES;\nrem.u32 %r21, %r26, $SLICES;\nshr.u32 %r23, %r20, 5;\nand.b32 %r24, %r20, 31;\nshr.u32 %r17, %r24, 2;\nand.b32 %r18, %r24, 3;\nmov.u32 %r25, sh;\n"
+    // `%r19` the lane's first channel, `%d21` its place in the residual and the gains.
+    b.push("shl.b32 %r19, %r21, 4;\nadd.u32 %r19, %r19, %r17;\nshl.b32 %r26, %r23, 11;\nadd.u32 %r26, %r26, %r19;\nmul.wide.u32 %d20, %r26, 512;\nmul.wide.u32 %d21, %r18, 16;\nadd.u64 %d20, %d20, %d21;\nadd.u64 %d20, %d20, %d1;\nmul.wide.u32 %d21, %r26, 4;\nadd.u64 %d4, %d4, %d21;\n")
+    for k in 0..8u64 { b.push("${blood_serve.ptx.load4("b32", "%r", 60 + k * 8, "%d20", k * 64)}${blood_serve.ptx.load4("b32", "%r", 64 + k * 8, "%d20", 4096 + k * 64)}") }
+    b.push("ld.global.f32 %f14, [%d4];\nld.global.f32 %f15, [%d4+32];\n${tile_tokens(40, 6)}")
+    // The lane's two tokens, `%r30` and `%r31`.
+    for u in 0..2u64 {
+        b.push("shl.b32 %r${30 + u}, %r18, 1;\nadd.u32 %r${30 + u}, %r${30 + u}, $u;\nsetp.lt.u32 %p${10 + u}, %r${30 + u}, %r27;\nadd.u32 %r${30 + u}, %r${30 + u}, %r28;\nmin.u32 %r${30 + u}, %r${30 + u}, %r29;\n")
+        b.push("mul.wide.u32 %d22, %r${30 + u}, 32768;\nadd.u64 %d22, %d22, %d21;\nadd.u64 %d22, %d22, %d2;\nld.global.f32 %f${16 + u}, [%d22];\nld.global.f32 %f${18 + u}, [%d22+32];\n")
+        b.push("mul.wide.u32 %d22, %r${30 + u}, 16;\nmul.wide.u32 %d23, %r23, 4;\nadd.u64 %d22, %d22, %d23;\nadd.u64 %d22, %d22, %d3;\nld.global.f32 %f${20 + u}, [%d22];\n")
+    }
+    // The low rank rows: a thread has 16 columns of one token.
+    b.push("shr.u32 %r32, %r20, 4;\nadd.u32 %r32, %r32, %r28;\nmin.u32 %r32, %r32, %r29;\nand.b32 %r33, %r20, 15;\nmul.wide.u32 %d22, %r32, $PARTS;\nadd.u64 %d22, %d22, %d0;\nmul.wide.u32 %d23, %r33, 64;\nadd.u64 %d22, %d22, %d23;\n")
+    for q in 0..4u64 { b.push(blood_serve.ptx.load_floats(100 + q * 16, 16, "%d22", q * PART)) }
+    let shrink = blood_serve.ptx.float(0.25f32 / blood_serve.ptx.HALF_SCALE)
+    b.push("setp.ne.u32 %p3, %r21, 0;\nshr.u32 %r34, %r20, 2;\nsetp.ge.or.u32 %p3, %r34, %r27, %p3;\n@%p3 bra lows;\nadd.u32 %r34, %r34, %r28;\nand.b32 %r35, %r20, 3;\nmul.wide.u32 %d24, %r34, $PARTS;\nadd.u64 %d24, %d24, %d0;\nmul.wide.u32 %d25, %r35, 4;\nadd.u64 %d24, %d24, %d25;\n")
+    for q in 0..4u64 { b.push("ld.global.f32 %f${30 + q}, [%d24+${q * PART + 1024}];\n") }
+    b.push("add.rn.f32 %f30, %f30, %f31;\nadd.rn.f32 %f30, %f30, %f32;\nadd.rn.f32 %f30, %f30, %f33;\nmul.rn.f32 %f30, %f30, $shrink;\nmul.wide.u32 %d24, %r34, 16;\nadd.u64 %d24, %d24, %d25;\nadd.u64 %d24, %d24, %d7;\nst.global.f32 [%d24], %f30;\nlows:\n")
+    for i in 0..16u64 {
+        for q in 1..4u64 { b.push("add.rn.f32 %f${100 + i}, %f${100 + i}, %f${100 + q * 16 + i};\n") }
+        b.push("mul.rn.f32 %f${100 + i}, %f${100 + i}, $shrink;\n${blood_serve.ptx.silu(100 + i, 99)}")
+    }
+    b.push("shl.b32 %r34, %r20, 5;\nadd.u32 %r34, %r34, %r25;\n")
+    for h in 0..2u64 { b.push("${blood_serve.ptx.packed(100 + h * 8, 36)}st.shared.v4.b32 [%r34+${h * 16}], {%r36, %r37, %r38, %r39};\n") }
+    b.push("bar.sync 0;\nshl.b32 %r34, %r17, 9;\nadd.u32 %r34, %r34, %r25;\nshl.b32 %r35, %r18, 4;\nadd.u32 %r34, %r34, %r35;\n${blood_serve.ptx.clear_floats(0, 4)}")
+    for k in 0..8u64 { b.push("ld.shared.v4.b32 {%r36, %r37, %r38, %r39}, [%r34+${k * 64}];\n${blood_serve.ptx.tensor(0, 60 + k * 8, 36)}") }
+    for e in 0..2u64 { for u in 0..2u64 {
+        let f = e * 2 + u
+        b.push("mul.rn.f32 %f$f, %f$f, ${blood_serve.ptx.float(1.0f32 / blood_serve.ptx.HALF_SCALE)};\n${blood_serve.ptx.sigmoid(f, f)}mul.rn.f32 %f${16 + f}, %f${16 + f}, %f${20 + u};\nmul.rn.f32 %f${16 + f}, %f${16 + f}, %f${14 + e};\nmul.rn.f32 %f$f, %f${16 + f}, %f$f;\n")
+    } }
+    b.push("shl.b32 %r34, %r20, 4;\nadd.u32 %r34, %r34, %r25;\nst.shared.v4.f32 [%r34+4096], {%f0, %f1, %f2, %f3};\nbar.sync 0;\nsetp.ne.u32 %p3, %r23, 0;\n@%p3 ret;\n")
+    for q in 0..4u64 { b.push("ld.shared.v4.f32 {%f${q * 4}, %f${q * 4 + 1}, %f${q * 4 + 2}, %f${q * 4 + 3}}, [%r34+${4096 + q * 512}];\n") }
+    b.push("mul.wide.u32 %d21, %r19, 4;\nadd.u64 %d5, %d5, %d21;\n")
+    for u in 0..2u64 {
+        b.push("mul.wide.u32 %d22, %r${30 + u}, 8192;\nadd.u64 %d22, %d22, %d5;\n")
+        for e in 0..2u64 {
+            let f = e * 2 + u
+            for q in 1..4u64 { b.push("add.rn.f32 %f$f, %f$f, %f${q * 4 + f};\n") }
+            b.push("mul.rn.f32 %f$f, %f$f, ${blood_serve.ptx.float(0.25f32)};\n@%p${10 + u} st.global.f32 [%d22+${e * 32}], %f$f;\n")
+        }
+    }
+    blood_serve.ptx.kernel("gmt_up", 8, b)
+}
+
+pub fn programs() -> str { "${down_program()}${up_program()}${tiled_down()}${tiled_up()}" }
 
 /// What the mixers of a short pass share: the last branch, and scratch for the low rank rows and the roots.
 pub struct Room {
     pub branch: u64,
     pub low: u64,
+    /// The tiled programs' low rank rows, each stream's share on its own: `PARTS` bytes a token.
+    pub parts: u64,
     pub roots: u64,
     pub mixed: u64,
 }
@@ -100,6 +219,15 @@ pub struct Room {
 /// weights `down`, `up` and `norm` to `room.mixed`, with the next branch's logits in `to_logits`.
 pub fn mix(x: u64, logits: u64, owed: bool, to: u64, to_logits: u64, down: u64, up: u64, norm: u64, room: Room, n: u64)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    if n > MOST { return tiled(x, logits, owed, to, to_logits, down, up, norm, room, n)? }
     blood_serve.gpu.Accelerator.start("gms_down", (DOWN_GROUPS, n), (256, 1), [x, room.branch, logits, norm, down, to, room.low, to_logits, room.roots, if owed { 1 } else { 0 }])?
     blood_serve.gpu.Accelerator.start("gms_up", (1024, 1), (256, 1), [room.low, up, to, room.roots, norm, room.mixed, n])?
+}
+
+/// `mix` with the tiled programs.
+pub fn tiled(x: u64, logits: u64, owed: bool, to: u64, to_logits: u64, down: u64, up: u64, norm: u64, room: Room, n: u64)
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let tiles = (n + TILE - 1) / TILE
+    blood_serve.gpu.Accelerator.start("gmt_down", (BLOCKS * tiles, 4), (256, 1), [x, room.branch, logits, norm, down, to, room.parts, to_logits, room.roots, if owed { 1 } else { 0 }, n])?
+    blood_serve.gpu.Accelerator.start("gmt_up", (SLICES * tiles, 1), (128, 1), [room.parts, up, to, room.roots, norm, room.mixed, n, to_logits])?
 }

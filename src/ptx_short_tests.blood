@@ -55,7 +55,7 @@ test "short mixers give the bits of the programs they join" {
             let logits = floats(noise(n * 4, 6))?
             let to = floats(Vec.filled(n * WIDE, 9.0f32))?
             let to_logits = floats(Vec.filled(n * 4, 9.0f32))?
-            let room = blood_serve.ptx_short.Room { branch, low: floats(Vec.filled(n * 256, 9.0f32))?, roots: floats(Vec.filled(n * 4, 9.0f32))?, mixed: floats(Vec.filled(n * 2048, 9.0f32))? }
+            let room = blood_serve.ptx_short.Room { branch, low: floats(Vec.filled(n * 256, 9.0f32))?, parts: 0, roots: floats(Vec.filled(n * 4, 9.0f32))?, mixed: floats(Vec.filled(n * 2048, 9.0f32))? }
             // The old ones, a row at a time, in place in `x`.
             let normed = floats(Vec.filled(WIDE, 0.0f32))?
             let low = floats(Vec.filled(256, 0.0f32))?
@@ -88,6 +88,63 @@ test "short mixers give the bits of the programs they join" {
                 }
             }
             for at in [down, up, norm, x, branch, logits, to, to_logits, room.low, room.roots, room.mixed, normed, low, gate, mixed, old_logits] { blood_serve.gpu.Accelerator.release(at) }
+        }
+    }
+}
+
+/// The largest difference between two lists, by the size of the largest number in `b`.
+priv fn apart(a: [f32], b: [f32]) -> f32 {
+    let most = 0.0f32
+    let size = 0.0f32
+    for i in 0..b.len() {
+        let d = (a[i] - b[i]).abs()
+        if !(d <= most) { most = d }
+        if b[i].abs() > size { size = b[i].abs() }
+    }
+    most / size
+}
+
+test "tiled mixers give the numbers of the short ones, for any tokens of a tile" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let programs: str = blood_serve.gpu_model.programs()?
+        let cuda = blood_serve.cuda.Cuda.open(programs)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let most = blood_serve.ptx_short.MANY
+            let down = weights(264 * WIDE, 1)?
+            let up = weights(WIDE * 256, 2)?
+            let norm = floats(noise(WIDE, 3))?
+            let x = floats(noise(most * WIDE, 4))?
+            let branch = floats(noise(most * 2048, 5))?
+            let logits = floats(noise(most * 4, 6))?
+            for n in [1u64, 2, 5, 8, 9, 15, 16] { for owed in [false, true] {
+                // Each has one row more, which has to stay as it is.
+                let outs: Vec<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> = []
+                for new in [false, true] {
+                    let to = floats(Vec.filled((n + 1) * WIDE, 9.0f32))?
+                    let to_logits = floats(Vec.filled((n + 1) * 4, 9.0f32))?
+                    let room = blood_serve.ptx_short.Room { branch, low: floats(Vec.filled(256, 9.0f32))?, parts: floats(Vec.filled((n + 1) * 1056, 9.0f32))?, roots: floats(Vec.filled((n + 1) * 4, 9.0f32))?, mixed: floats(Vec.filled((n + 1) * 2048, 9.0f32))? }
+                    if new {
+                        blood_serve.ptx_short.tiled(x, logits, owed, to, to_logits, down, up, norm, room, n)?
+                    } else {
+                        for t in 0..n {
+                            let one = blood_serve.ptx_short.Room { branch: branch + t * 8192, low: room.low, parts: 0, roots: room.roots + t * 16, mixed: room.mixed + t * 8192 }
+                            blood_serve.ptx_short.mix(x + t * WIDE * 4, logits + t * 16, owed, to + t * WIDE * 4, to_logits + t * 16, down, up, norm, one, 1)?
+                        }
+                    }
+                    outs.push((read(to, (n + 1) * WIDE)?, read(to_logits, (n + 1) * 4)?, read(room.roots, (n + 1) * 4)?, read(room.mixed, (n + 1) * 2048)?))
+                    for at in [to, to_logits, room.low, room.parts, room.roots, room.mixed] { blood_serve.gpu.Accelerator.release(at) }
+                }
+                let (to, to_logits, roots, mixed) = outs[0]
+                let (to2, to_logits2, roots2, mixed2) = outs[1]
+                assert to2 == to
+                assert mixed2[n * 2048] == 9.0 && to_logits2[n * 4] == 9.0 && roots2[n * 4] == 9.0
+                for t in 0..n {
+                    assert apart(roots2[t * 4..t * 4 + 4], roots[t * 4..t * 4 + 4]) < 1.0e-6
+                    assert apart(to_logits2[t * 4..t * 4 + 4], to_logits[t * 4..t * 4 + 4]) < 1.0e-4
+                    assert apart(mixed2[t * 2048..t * 2048 + 2048], mixed[t * 2048..t * 2048 + 2048]) < 1.0e-4
+                }
+            } }
+            for at in [down, up, norm, x, branch, logits] { blood_serve.gpu.Accelerator.release(at) }
         }
     }
 }

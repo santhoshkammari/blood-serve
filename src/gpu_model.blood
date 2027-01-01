@@ -513,12 +513,12 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
     let long = n >= blood_serve.ptx_mix.LONG
     // A short pass has the residual between its two branches in `l.U`, and the logits behind the roots in `l.gate`.
     let short = can_owe(n)
-    let room = blood_serve.ptx_short.Room { branch: l.branch, low: l.sbuf, roots: l.gate, mixed: l.mixed }
+    let room = blood_serve.ptx_short.Room { branch: l.branch, low: l.sbuf, parts: l.gate + 8192, roots: l.gate, mixed: l.mixed }
     let between = l.gate + 4096
     // The attention or GDN's input, kept for the block drafter or in the scratch.
     let a = l.clone()
     if l.tap != 0 { a.mixed = l.tap }
-    let before = blood_serve.ptx_short.Room { branch: l.branch, low: l.sbuf, roots: l.gate, mixed: a.mixed }
+    let before = blood_serve.ptx_short.Room { branch: l.branch, low: l.sbuf, parts: l.gate + 8192, roots: l.gate, mixed: a.mixed }
     if short {
         blood_serve.ptx_short.mix(l.x, l.logits, owed, l.U, between, l.attn_mix.down, l.attn_mix.up, l.attn_mix.norm, before, n)?
     } else if long { blood_serve.ptx_mix.roots(l.x, l.U, n)?; mix_long(a, l.attn_mix, n)? } else { mix_go(a, l.attn_mix, n)? }
@@ -550,7 +550,7 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
 }
 
 /// Whether a layer may leave its last branch for the next one in a pass of `n` rows.
-pub fn can_owe(n: u64) -> bool { n <= blood_serve.ptx_short.MOST }
+pub fn can_owe(n: u64) -> bool { n <= blood_serve.ptx_short.MANY }
 
 /// Reads the layer's residual back: `n * WIDE` floats from the device address `at`.
 pub fn read(at: u64, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
