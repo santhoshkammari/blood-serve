@@ -1,0 +1,63 @@
+/// The block drafter against its reference in PyTorch, on made-up features. Needs both checkpoints
+/// and a GPU.
+namespace blood_serve.ptx_flash_tests
+
+priv const ROWS: u64 = 512
+priv const SEEN: u64 = 2200
+priv const SHORT: u64 = 37
+
+test "block drafter drafts what the reference drafts" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let programs: str = blood_serve.ptx_head.programs()
+        let model: str = blood_serve.gpu_model.programs()?
+        programs.push(model[blood_serve.ptx.HEAD.len()..])
+        let cuda = blood_serve.cuda.Cuda.open(programs)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+            defer { files.close() }
+            let hd = blood_serve.ptx_head.load(files, 32, true)?
+            let own = blood_serve.st.open("../../models/qwen4-dflash2-agent")?
+            defer { own.close() }
+            let d = blood_serve.ptx_flash.load(own, ROWS, 2, 4096)?
+            // Slot 0 has more positions than the window, slot 1 only a few.
+            let x: u64 = 12345
+            let done: u64 = 0
+            while done < SEEN {
+                let n = if SEEN - done < ROWS { SEEN - done } else { ROWS }
+                let taps: Vec<Vec<f32>> = []
+                for _ in 0..5u64 { taps.push(Vec.with_capacity<f32>(n * 2048)) }
+                for _ in 0..n { for k in 0..5u64 { for _ in 0..2048u64 {
+                    x = (x * 1103515245 + 12345) % 2147483648
+                    taps[k].push((x / 65536).to_f32() / 16384.0 - 1.0)
+                } } }
+                for k in 0..5u64 { blood_serve.gpu.Accelerator.write_floats(blood_serve.ptx_flash.tap_at(d, k), taps[k])? }
+                let from: Vec<u32> = []
+                let seqs: Vec<u32> = []
+                let poss: Vec<u32> = []
+                for i in 0..n { from.push(i.to_u32()); seqs.push(0); poss.push((done + i).to_u32()) }
+                blood_serve.ptx_flash.learn(d, from, seqs, poss)?
+                if done == 0 {
+                    // The same rows, last first, for the other slot.
+                    let back: Vec<u32> = []
+                    let other: Vec<u32> = []
+                    for i in 0..SHORT { back.push((SHORT - 1 - i).to_u32()); other.push(1) }
+                    blood_serve.ptx_flash.learn(d, back, other, back)?
+                }
+                done += n
+            }
+            let out = blood_serve.ptx_flash.draft(d, hd, [0, 1], [760, 9338], [SEEN.to_u32(), SHORT.to_u32()], 8, true)?
+            assert out[0].ids == [6331, 6849, 11, 1092, 198, 12195, 799]
+            assert out[1].ids == [220, 3062, 11, 321, 39879, 151499, 238298]
+            let sure: [f32] = [0.44508, 0.12622, 0.20251, 0.33872, 0.56735, 0.53834, 0.49674]
+            for i in 0..7u64 { assert (out[0].sure[i] - sure[i]).abs() < 0.01 }
+            // Alone the products take other paths, and without the rare ids the first five are the same.
+            let one = blood_serve.ptx_flash.draft(d, hd, [1], [9338], [SHORT.to_u32()], 8, true)?
+            assert one[0].ids == out[1].ids
+            let few = blood_serve.ptx_flash.draft(d, hd, [1], [9338], [SHORT.to_u32()], 8, false)?
+            assert few[0].ids[0..5] == out[1].ids[0..5]
+            assert few[0].ids[5] < 99840
+            blood_serve.ptx_flash.free(d)
+            blood_serve.ptx_head.free(hd)
+        }
+    }
+}

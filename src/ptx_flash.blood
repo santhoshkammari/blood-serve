@@ -1,0 +1,592 @@
+/// The block drafter (DFlash 2, `dari-ai/Qwen4-35B-A3B-DFlash2-Agent`) on the GPU: five small
+/// decoder layers that draft up to seven tokens of a sequence in one pass, where the model's own
+/// draft layer (`ptx_draft.blood`) needs a pass for each.
+///
+/// It reads the model's mind: the mixed attention inputs of the five layers `TAPS`, which a pass
+/// computes anyway, become one vector a position (`fc`), and its keys and values in every layer of
+/// the drafter. They are kept by position, like the model's own caches, so a slot that goes back to
+/// an earlier state needs no copy. A block is the sequence's last token and mask tokens after it.
+/// Its rows attend to the last `WINDOW` positions and to the rows before them. Around each sublayer
+/// is a convolution of a row with the one before it, with factors the row itself gives.
+/// The model's `lm_head` scores the rows, and from the `BEST` ids of each row a walk picks one after
+/// the other, with a score for each pair of neighbours (the selector).
+///
+/// The maths is that of `training/qwen4_dflash/drafter.py` in github.com/dari-ai (Apache-2.0). BF16
+/// weights, F32 sums, no quantization; keys and values are kept as FP16.
+namespace blood_serve.ptx_flash
+
+priv const D: u64 = 2048
+priv const LAYERS: u64 = 5
+/// The layers of the model whose mixed attention input the drafter reads.
+pub const TAPS: [u64; 5] = [20, 24, 28, 32, 36]
+/// The rows of a block: a token and the drafts after it.
+pub const ROWS: u64 = 8
+/// The most tokens drafted for a sequence.
+pub const MOST: u64 = ROWS - 1
+priv const MASK: u32 = 248077
+priv const WINDOW: u64 = 2048
+priv const FFN: u64 = 6144
+/// Keys and values of a position in a layer, FP16: two heads of 128 keys, then two of 128 values. The
+/// four values of a lane are next to each other; for keys those are `2l`, `2l + 1` and 64 further.
+priv const PLACE: u64 = 1024
+/// Positions behind the last one that the attention may read, and then gives no weight.
+priv const SLACK: u64 = 128
+/// Positions in a round of the attention's loop, for each of its eight warps.
+priv const AHEAD: u64 = 16
+/// Candidates of a row.
+priv const BEST: u64 = 16
+/// Positions in the fine rope table; the coarse one has every 512th.
+priv const FINE: u64 = 512
+/// Ids in a part of the vocabulary that one group searches, and the lists of candidates of a row.
+priv const PART: u64 = blood_serve.ptx_head.VOCAB / LISTS
+priv const LISTS: u64 = 10
+/// The first parts of the vocabulary have nearly all tokens of most texts. The special tokens are in
+/// the last ids, `TAIL` of them, which get the last list then.
+pub const FEW: u64 = 4
+priv const TAIL: u64 = 512
+priv const LOW: str = "0fF149F2CA"
+
+/// The bytes of keys and values for a sequence of up to `ctx` positions.
+pub fn slot_bytes(ctx: u64) -> u64 { (ctx + SLACK) * PLACE * LAYERS }
+
+/// Values of this file's scratch for a row of a pass, and for a row of a block.
+pub const PASS_ROW_BYTES: u64 = D * 4 * (LAYERS + LAYERS + 1 + 1) + 512 * LAYERS * 4 + 12
+pub const BLOCK_ROW_BYTES: u64 = 3 * D * 4 + 512 * 4 + 2560 * 4 + 3 * FFN * 4 + 256 * 4 + (LISTS + 1) * BEST * 8 + 4
+
+/// The place of a thread with eight of a row's channels: the thread in `%r20`, the row in `%r21`, and the
+/// byte offset of its channels in a row in `%d21`.
+priv fn here() -> str { "mov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.y;\nmul.wide.u32 %d21, %r20, 32;\n" }
+
+/// `%d<to> = %d<base> + %r<row> * stride`.
+priv fn at(to: u64, base: u64, row: u64, stride: u64) -> str { "mul.wide.u32 %d$to, %r$row, $stride;\nadd.u64 %d$to, %d$to, %d$base;\n" }
+
+/// Collects the tapped rows a context is made of. A group is one tap (`ctaid.x`) of one row. `%d0` the
+/// taps, `%d1` bytes of one tap, `%d2` the number of each row in the pass, `%d3` out, 10240 F32 a row.
+priv fn gather_program() -> str {
+    let b = "${here()}mov.u32 %r22, %ctaid.x;\n${at(20, 2, 21, 4)}ld.global.u32 %r23, [%d20];\n"
+    b.push("mul.wide.u32 %d22, %r22, %r1;\nadd.u64 %d0, %d0, %d22;\n${at(22, 0, 23, D * 4)}add.u64 %d22, %d22, %d21;\n${blood_serve.ptx.load_floats(10, 8, "%d22", 0)}")
+    b.push("${at(23, 3, 21, D * 4 * LAYERS)}mul.wide.u32 %d24, %r22, ${D * 4};\nadd.u64 %d23, %d23, %d24;\nadd.u64 %d23, %d23, %d21;\n${blood_serve.ptx.store4(10, "%d23", 0)}${blood_serve.ptx.store4(14, "%d23", 16)}")
+    blood_serve.ptx.kernel("df_gather", 4, b)
+}
+
+/// The norm of a context vector. `%d0` in, `%d1` gains, `%d2` out.
+priv fn norm_program() -> str {
+    let b = ".shared .align 16 .b8 sh[32];\n${here()}${at(20, 0, 21, D * 4)}add.u64 %d20, %d20, %d21;\nadd.u64 %d1, %d1, %d21;\n"
+    b.push("${blood_serve.ptx.load_floats(10, 8, "%d20", 0)}${blood_serve.ptx.load_floats(50, 8, "%d1", 0)}${blood_serve.ptxdraft.normalize(8)}")
+    blood_serve.ptx.kernel("df_norm", 3, b)
+}
+
+/// The cosines and sines of position `%r<pos>` for the lane `%r21`'s two rates: `%f<to>` cos, sin, cos, sin.
+/// `coarse` and `fine` are the registers of the tables. Uses `%d40`, `%d41`, `%r58`, `%r59`, `%f290` to `%f297`.
+priv fn angles(pos: u64, to: u64, coarse: u64, fine: u64) -> str {
+    let b = "shr.u32 %r58, %r$pos, 9;\nand.b32 %r59, %r$pos, ${FINE - 1};\n${at(40, coarse, 58, 512)}${at(41, fine, 59, 512)}"
+    b.push("mul.wide.u32 %d42, %r21, 16;\nadd.u64 %d40, %d40, %d42;\nadd.u64 %d41, %d41, %d42;\n${blood_serve.ptx.load_floats(290, 4, "%d40", 0)}${blood_serve.ptx.load_floats(294, 4, "%d41", 0)}")
+    for i in [0u64, 2] {
+        b.push("mul.rn.f32 %f${to + i}, %f${291 + i}, %f${295 + i};\nneg.f32 %f${to + i}, %f${to + i};\nfma.rn.f32 %f${to + i}, %f${290 + i}, %f${294 + i}, %f${to + i};\n")
+        b.push("mul.rn.f32 %f${to + 1 + i}, %f${290 + i}, %f${295 + i};\nfma.rn.f32 %f${to + 1 + i}, %f${291 + i}, %f${294 + i}, %f${to + 1 + i};\n")
+    }
+    b
+}
+
+/// A query or key of 128 values, of which the lane `%r21` has four from `%f<x>` on: `2l`, `2l + 1`, and
+/// those 64 further. Loads them from the address in `%d<from>`, normalizes them with the gains at `%d<gains>`
+/// and turns them by the angles at `%f<turn>`. Uses `%d43`, `%d44`, `%f280` to `%f287`.
+priv fn key(x: u64, from: u64, gains: u64, turn: u64) -> str {
+    let b = "mul.wide.u32 %d43, %r21, 8;\nadd.u64 %d44, %d43, %d$gains;\nadd.u64 %d43, %d43, %d$from;\n"
+    b.push("ld.global.v2.f32 {%f$x, %f${x + 1}}, [%d43];\nld.global.v2.f32 {%f${x + 2}, %f${x + 3}}, [%d43+256];\n")
+    b.push("ld.global.v2.f32 {%f280, %f281}, [%d44];\nld.global.v2.f32 {%f282, %f283}, [%d44+256];\nmov.f32 %f284, 0f00000000;\n")
+    for i in 0..4u64 { b.push("fma.rn.f32 %f284, %f${x + i}, %f${x + i}, %f284;\n") }
+    b.push("${blood_serve.ptx.sum_lanes([284], 285)}mul.rn.f32 %f284, %f284, ${blood_serve.ptx.float(1.0f32 / 128.0f32)};\nadd.rn.f32 %f284, %f284, ${blood_serve.ptx.float(1.0e-6f32)};\n${blood_serve.ptx.inverse_root(284, 284)}")
+    for i in 0..4u64 { b.push("mul.rn.f32 %f${x + i}, %f${x + i}, %f284;\nmul.rn.f32 %f${x + i}, %f${x + i}, %f${280 + i};\n") }
+    for i in 0..2u64 {
+        let c = turn + i * 2
+        b.push("mul.rn.f32 %f286, %f${x + 2 + i}, %f${c + 1};\nneg.f32 %f286, %f286;\nfma.rn.f32 %f286, %f${x + i}, %f$c, %f286;\n")
+        b.push("mul.rn.f32 %f287, %f${x + i}, %f${c + 1};\nfma.rn.f32 %f${x + 2 + i}, %f${x + 2 + i}, %f$c, %f287;\nmov.f32 %f${x + i}, %f286;\n")
+    }
+    b
+}
+
+/// Keeps the keys and values of new positions. A group of one warp has one head of one layer
+/// (`ctaid.x`) of one row. `%d0` the products, for each layer 256 keys and 256 values, `%d1` the
+/// layers' key gains, `%d2` and `%d3` the rope tables, `%d4` the cache, `%d5` bytes of a slot in it, `%d6`
+/// and `%d7` each row's slot and position, `%d8` bytes of a layer.
+priv fn keys_program() -> str {
+    let b = "mov.u32 %r21, %tid.x;\nmov.u32 %r22, %ctaid.x;\nmov.u32 %r23, %ctaid.y;\nshr.u32 %r24, %r22, 1;\nand.b32 %r25, %r22, 1;\n"
+    b.push("${at(20, 6, 23, 4)}${at(22, 7, 23, 4)}ld.global.u32 %r26, [%d20];\nld.global.u32 %r27, [%d22];\n")
+    b.push("${at(23, 0, 23, 2560 * 4)}mul.wide.u32 %d24, %r24, 2048;\nadd.u64 %d23, %d23, %d24;\nmul.wide.u32 %d24, %r25, 512;\nadd.u64 %d23, %d23, %d24;\n${at(25, 1, 24, 512)}")
+    b.push("${angles(27, 20, 2, 3)}${key(10, 23, 25, 20)}mul.wide.u32 %d26, %r21, 16;\nadd.u64 %d26, %d26, %d23;\n${blood_serve.ptx.load_floats(14, 4, "%d26", 1024)}")
+    b.push("cvt.u64.u32 %d27, %r26;\nmul.lo.u64 %d27, %d27, %d5;\nadd.u64 %d4, %d4, %d27;\ncvt.u64.u32 %d27, %r24;\nmul.lo.u64 %d27, %d27, %d8;\nadd.u64 %d4, %d4, %d27;\n")
+    b.push("${at(28, 4, 27, PLACE)}mul.wide.u32 %d27, %r25, 256;\nadd.u64 %d28, %d28, %d27;\nmul.wide.u32 %d27, %r21, 8;\nadd.u64 %d28, %d28, %d27;\n${blood_serve.ptx.packed(10, 30)}")
+    b.push("st.global.v2.b32 [%d28], {%r30, %r31};\nst.global.v2.b32 [%d28+512], {%r32, %r33};\n")
+    blood_serve.ptx.kernel("df_keys", 9, b)
+}
+
+/// The start of a block: a row's embedding is its residual and, normalized, the first input. `%d0` the
+/// BF16 table, `%d1` gains, `%d2` out, `%d3` ids, `%d4` residuals.
+priv fn start_program() -> str {
+    let b = ".shared .align 16 .b8 sh[32];\n${here()}${at(20, 3, 21, 4)}ld.global.u32 %r22, [%d20];\n${at(20, 0, 22, D * 2)}mul.wide.u32 %d22, %r20, 16;\nadd.u64 %d20, %d20, %d22;\n${blood_serve.ptx.load_words(30, 4, "%d20", 0)}"
+    for i in 0..4u64 { b.push("shl.b32 %r40, %r${30 + i}, 16;\nand.b32 %r41, %r${30 + i}, 4294901760;\nmov.b32 %f${10 + i * 2}, %r40;\nmov.b32 %f${11 + i * 2}, %r41;\n") }
+    b.push("${at(23, 4, 21, D * 4)}add.u64 %d23, %d23, %d21;\n${blood_serve.ptx.store4(10, "%d23", 0)}${blood_serve.ptx.store4(14, "%d23", 16)}")
+    b.push("add.u64 %d1, %d1, %d21;\n${blood_serve.ptx.load_floats(50, 8, "%d1", 0)}${blood_serve.ptxdraft.normalize(8)}")
+    blood_serve.ptx.kernel("df_start", 5, b)
+}
+
+/// The convolution of a thread's eight channels, in `%f10` to `%f17`: each row and the one before it in its block
+/// of `%r<rows>`, times the base factors and those of the row, one for 16 channels. `%d<x>` rows, `%d<delta>` the
+/// rows' factors of this side, 512 F32 apart, `%d<base>` the base factors.
+priv fn convolve(x: u64, delta: u64, base: u64, rows: u64) -> str {
+    let b = "${at(50, x, 21, D * 4)}add.u64 %d50, %d50, %d21;\nadd.u64 %d51, %d$base, %d21;\n${at(52, delta, 21, 2048)}shr.u32 %r50, %r20, 1;\nmul.wide.u32 %d53, %r50, 4;\nadd.u64 %d52, %d52, %d53;\n"
+    b.push("ld.global.f32 %f90, [%d52];\nld.global.f32 %f91, [%d52+512];\n${blood_serve.ptx.load_floats(60, 8, "%d50", 0)}${blood_serve.ptx.load_floats(70, 8, "%d51", 0)}${blood_serve.ptx.load_floats(80, 8, "%d51", D * 4)}${blood_serve.ptx.clear_floats(100, 8)}")
+    b.push("rem.u32 %r51, %r21, %r$rows;\nsetp.eq.u32 %p9, %r51, 0;\n@%p9 bra alone;\nsub.u64 %d50, %d50, ${D * 4};\n${blood_serve.ptx.load_floats(100, 8, "%d50", 0)}alone:\n")
+    for i in 0..8u64 { b.push("add.rn.f32 %f${70 + i}, %f${70 + i}, %f90;\nadd.rn.f32 %f${80 + i}, %f${80 + i}, %f91;\nmul.rn.f32 %f${10 + i}, %f${60 + i}, %f${70 + i};\nfma.rn.f32 %f${10 + i}, %f${100 + i}, %f${80 + i}, %f${10 + i};\n") }
+    b
+}
+
+/// The convolution before a sublayer. `%d0` rows, `%d1` the rows' factors, `%d2` base factors, `%d3` out, `%r4` rows of a block.
+priv fn conv_program() -> str {
+    let b = "${here()}${convolve(0, 1, 2, 4)}${at(22, 3, 21, D * 4)}add.u64 %d22, %d22, %d21;\n${blood_serve.ptx.store4(10, "%d22", 0)}${blood_serve.ptx.store4(14, "%d22", 16)}"
+    blood_serve.ptx.kernel("df_conv", 5, b)
+}
+
+/// The end of a sublayer and the start of the next: the convolution, the sum with the residual, and
+/// its norm. `%d0` the sublayer's rows, `%d1` gains, `%d2` out, `%d3` the rows' factors, `%d4` base factors,
+/// `%d5` residuals, `%r6` rows of a block.
+priv fn next_program() -> str {
+    let b = ".shared .align 16 .b8 sh[32];\n${here()}${convolve(0, 3, 4, 6)}${at(23, 5, 21, D * 4)}add.u64 %d23, %d23, %d21;\n${blood_serve.ptx.load_floats(20, 8, "%d23", 0)}"
+    for i in 0..8u64 { b.push(blood_serve.ptx.add(10 + i, 10 + i, 20 + i)) }
+    b.push("${blood_serve.ptx.store4(10, "%d23", 0)}${blood_serve.ptx.store4(14, "%d23", 16)}add.u64 %d1, %d1, %d21;\n${blood_serve.ptx.load_floats(50, 8, "%d1", 0)}${blood_serve.ptxdraft.normalize(8)}")
+    blood_serve.ptx.kernel("df_next", 7, b)
+}
+
+/// `silu(gate) * up`. A group has 2048 of a row's 6144 channels. `%d0` rows of gates, then ups, `%d1` out.
+priv fn gate_program() -> str {
+    let b = "${here()}mov.u32 %r22, %ctaid.x;\nmul.wide.u32 %d22, %r22, 8192;\nadd.u64 %d21, %d21, %d22;\n${at(20, 0, 21, FFN * 8)}add.u64 %d20, %d20, %d21;\n${at(23, 1, 21, FFN * 4)}add.u64 %d23, %d23, %d21;\n"
+    b.push("${blood_serve.ptx.load_floats(10, 8, "%d20", 0)}${blood_serve.ptx.load_floats(20, 8, "%d20", FFN * 4)}")
+    for i in 0..8u64 { b.push("${blood_serve.ptx.silu(10 + i, 30)}mul.rn.f32 %f${10 + i}, %f${10 + i}, %f${20 + i};\n") }
+    b.push("${blood_serve.ptx.store4(10, "%d23", 0)}${blood_serve.ptx.store4(14, "%d23", 16)}")
+    blood_serve.ptx.kernel("df_gate", 2, b)
+}
+
+/// `%f<to> = exp(%f<x>)`.
+priv fn exp(to: u64, x: u64) -> str { "mul.rn.f32 %f$to, %f$x, ${blood_serve.ptx.float(1.4426950408889634f32)};\nex2.approx.f32 %f$to, %f$to;\n" }
+
+/// The attention of one head (`ctaid.x`) of one row. Each of the eight warps has every eighth position
+/// of the window, and one row of the block if it is not after this one. It adds the values up with
+/// weights relative to its largest score, `%f30`; `%f31` is the sum of the weights. Warp 0 joins them.
+/// `%d0` queries, keys and values of the rows, `%d1` and `%d2` the gains of queries and keys, `%d3` and `%d4` the
+/// rope tables, `%d5` the cache of the layer, `%d6` bytes of a slot, `%d7` and `%d8` slot and position of each
+/// block, `%d9` out, `%r10` rows of a block.
+priv fn attention_program() -> str {
+    let b = ".shared .align 16 .b8 sh[4160];\nmov.u32 %r20, %tid.x;\nand.b32 %r21, %r20, 31;\nshr.u32 %r22, %r20, 5;\nmov.u32 %r23, %ctaid.x;\nmov.u32 %r24, %ctaid.y;\ndiv.u32 %r25, %r24, %r10;\nrem.u32 %r26, %r24, %r10;\nshr.u32 %r29, %r23, 3;\n"
+    b.push("${at(20, 7, 25, 4)}${at(21, 8, 25, 4)}ld.global.u32 %r27, [%d20];\nld.global.u32 %r28, [%d21];\n")
+    b.push("${at(22, 0, 24, 10240)}mul.wide.u32 %d23, %r23, 512;\nadd.u64 %d22, %d22, %d23;\nadd.u32 %r30, %r28, %r26;\n${angles(30, 20, 3, 4)}${key(10, 22, 1, 20)}")
+    for i in 10..14u64 { b.push("mul.rn.f32 %f$i, %f$i, ${blood_serve.ptx.float(0.08838834764831845f32)};\n") }
+    // The row of the block.
+    b.push("mov.f32 %f30, $LOW;\n${blood_serve.ptx.clear_floats(31, 5)}setp.gt.u32 %p1, %r22, %r26;\n@%p1 bra window;\n")
+    b.push("sub.u32 %r31, %r24, %r26;\nadd.u32 %r31, %r31, %r22;\n${at(24, 0, 31, 10240)}mul.wide.u32 %d25, %r29, 512;\nadd.u64 %d24, %d24, %d25;\nadd.u64 %d24, %d24, 8192;\nadd.u32 %r30, %r28, %r22;\n${angles(30, 20, 3, 4)}${key(40, 24, 2, 20)}")
+    b.push("mul.wide.u32 %d25, %r21, 16;\nadd.u64 %d25, %d25, %d24;\n${blood_serve.ptx.load_floats(32, 4, "%d25", 1024)}mov.f32 %f30, 0f00000000;\n")
+    for i in 0..4u64 { b.push("fma.rn.f32 %f30, %f${10 + i}, %f${40 + i}, %f30;\n") }
+    b.push("${blood_serve.ptx.sum_lanes([30], 44)}mov.f32 %f31, 0f3F800000;\nwindow:\n")
+    // `%r40` the warp's next position, `%r41` the rounds left.
+    b.push("max.u32 %r40, %r28, $WINDOW;\nsub.u32 %r40, %r40, $WINDOW;\nsub.u32 %r41, %r28, %r40;\nadd.u32 %r41, %r41, ${AHEAD * 8 - 1};\ndiv.u32 %r41, %r41, ${AHEAD * 8};\nadd.u32 %r40, %r40, %r22;\n")
+    b.push("cvt.u64.u32 %d26, %r27;\nmul.lo.u64 %d26, %d26, %d6;\nadd.u64 %d26, %d26, %d5;\n${at(27, 26, 40, PLACE)}mul.wide.u32 %d28, %r29, 256;\nadd.u64 %d27, %d27, %d28;\nmul.wide.u32 %d28, %r21, 8;\nadd.u64 %d27, %d27, %d28;\n")
+    let round = ""
+    for i in 0..AHEAD { round.push("ld.global.v2.b32 {%r${60 + i * 4}, %r${61 + i * 4}}, [%d27+${i * 8 * PLACE}];\nld.global.v2.b32 {%r${62 + i * 4}, %r${63 + i * 4}}, [%d27+${i * 8 * PLACE + 512}];\n") }
+    let scores: Vec<u64> = []
+    for i in 0..AHEAD {
+        let s = 100 + i
+        scores.push(s)
+        round.push("${blood_serve.ptx.two_weights(60 + i * 4, 46)}${blood_serve.ptx.two_weights(61 + i * 4, 48)}mul.rn.f32 %f$s, %f46, %f10;\n")
+        for k in 1..4u64 { round.push("fma.rn.f32 %f$s, %f${46 + k}, %f${10 + k}, %f$s;\n") }
+    }
+    round.push(blood_serve.ptx.sum_lanes(scores, 45))
+    round.push("mov.f32 %f50, %f30;\n")
+    for i in 0..AHEAD { round.push("add.u32 %r42, %r40, ${i * 8};\nsetp.lt.u32 %p3, %r42, %r28;\nselp.f32 %f${100 + i}, %f${100 + i}, $LOW, %p3;\nmax.f32 %f50, %f50, %f${100 + i};\n") }
+    round.push("sub.rn.f32 %f51, %f30, %f50;\n${exp(51, 51)}mov.f32 %f30, %f50;\n")
+    for i in 31..36u64 { round.push("mul.rn.f32 %f$i, %f$i, %f51;\n") }
+    for i in 0..AHEAD {
+        round.push("sub.rn.f32 %f51, %f${100 + i}, %f50;\n${exp(51, 51)}add.rn.f32 %f31, %f31, %f51;\n${blood_serve.ptx.two_weights(62 + i * 4, 46)}${blood_serve.ptx.two_weights(63 + i * 4, 48)}")
+        for k in 0..4u64 { round.push("fma.rn.f32 %f${32 + k}, %f51, %f${46 + k}, %f${32 + k};\n") }
+    }
+    round.push("add.u32 %r40, %r40, ${AHEAD * 8};\nadd.u64 %d27, %d27, ${AHEAD * 8 * PLACE};\n")
+    b.push(blood_serve.ptx.repeat("rounds", "%r41", round))
+    // The warps' sums meet in shared memory.
+    b.push("mov.u32 %r50, sh;\nmul.lo.u32 %r51, %r21, 16;\nadd.u32 %r51, %r51, %r50;\nmul.lo.u32 %r52, %r22, 512;\nadd.u32 %r52, %r52, %r51;\nst.shared.v4.f32 [%r52], {%f32, %f33, %f34, %f35};\n")
+    b.push("setp.eq.u32 %p4, %r21, 0;\nmul.lo.u32 %r53, %r22, 8;\nadd.u32 %r53, %r53, %r50;\n@%p4 st.shared.v2.f32 [%r53+4096], {%f30, %f31};\nbar.sync 0;\nsetp.ne.u32 %p5, %r22, 0;\n@%p5 ret;\n")
+    for w in 0..8u64 { b.push("ld.shared.v2.f32 {%f${60 + w}, %f${70 + w}}, [%r50+${4096 + w * 8}];\n") }
+    b.push("mov.f32 %f50, %f60;\n")
+    for w in 1..8u64 { b.push("max.f32 %f50, %f50, %f${60 + w};\n") }
+    b.push(blood_serve.ptx.clear_floats(31, 5))
+    for w in 0..8u64 {
+        b.push("sub.rn.f32 %f51, %f${60 + w}, %f50;\n${exp(51, 51)}fma.rn.f32 %f31, %f${70 + w}, %f51, %f31;\nld.shared.v4.f32 {%f80, %f81, %f82, %f83}, [%r51+${w * 512}];\n")
+        for k in 0..4u64 { b.push("fma.rn.f32 %f${32 + k}, %f51, %f${80 + k}, %f${32 + k};\n") }
+    }
+    for k in 0..4u64 { b.push("div.rn.f32 %f${32 + k}, %f${32 + k}, %f31;\n") }
+    b.push("${at(29, 9, 24, D * 4)}add.u64 %d29, %d29, %d23;\nmul.wide.u32 %d28, %r21, 16;\nadd.u64 %d29, %d29, %d28;\n${blood_serve.ptx.store4(32, "%d29", 0)}")
+    blood_serve.ptx.kernel("df_attend", 11, b)
+}
+
+/// The value and id in `%f<v>` and `%r<i>` take the place of those in `%f<best>` and `%r<id>` if they are
+/// better: larger, or as large with a smaller id. Uses `%p10` and `%p11`.
+priv fn better(v: u64, i: u64, best: u64, id: u64) -> str {
+    "setp.lt.u32 %p10, %r$i, %r$id;\nsetp.eq.and.f32 %p10, %f$v, %f$best, %p10;\nsetp.gt.f32 %p11, %f$v, %f$best;\nor.pred %p11, %p11, %p10;\nselp.f32 %f$best, %f$v, %f$best, %p11;\nselp.b32 %r$id, %r$i, %r$id, %p11;\n"
+}
+
+/// The `BEST` best of a group's 256 threads, which have two each in order, `%f30` with `%r30` and `%f31` with
+/// `%r31`, stored from `%d<to>` on, a value and an id each. In a round the threads find the best, and the one
+/// that had it goes on with its second. The rounds take turns with two areas of shared memory, so
+/// one barrier a round is enough.
+priv fn choose(to: u64) -> str {
+    let b = "mov.u32 %r33, sh;\nand.b32 %r34, %r20, 31;\nsetp.eq.u32 %p12, %r34, 0;\nshr.u32 %r35, %r20, 2;\nadd.u32 %r35, %r35, %r33;\nsetp.eq.u32 %p13, %r20, 0;\n"
+    for t in 0..BEST {
+        let area = t % 2 * 64
+        b.push("mov.f32 %f32, %f30;\nmov.u32 %r32, %r30;\n")
+        for far in [16u64, 8, 4, 2, 1] { b.push("shfl.sync.bfly.b32 %f33, %f32, $far, 31, 4294967295;\nshfl.sync.bfly.b32 %r36, %r32, $far, 31, 4294967295;\n${better(33, 36, 32, 32)}") }
+        b.push("@%p12 st.shared.f32 [%r35+$area], %f32;\n@%p12 st.shared.u32 [%r35+${area + 4}], %r32;\nbar.sync 0;\n")
+        for w in 0..8u64 { b.push("ld.shared.f32 %f33, [%r33+${area + w * 8}];\nld.shared.u32 %r36, [%r33+${area + w * 8 + 4}];\n${better(33, 36, 32, 32)}") }
+        b.push("@%p13 st.global.f32 [%d$to+${t * 8}], %f32;\n@%p13 st.global.u32 [%d$to+${t * 8 + 4}], %r32;\n")
+        b.push("setp.eq.u32 %p14, %r32, %r30;\n@%p14 mov.f32 %f30, %f31;\n@%p14 mov.u32 %r30, %r31;\n@%p14 mov.f32 %f31, $LOW;\n@%p14 mov.u32 %r31, 4294967295;\n")
+    }
+    b
+}
+
+/// The value in `%f<40 + i>`, of the next id, becomes a thread's best or second if it is larger.
+priv fn keep(i: u64) -> str {
+    "add.u32 %r24, %r24, 256;\nsetp.gt.f32 %p1, %f${40 + i}, %f30;\nsetp.gt.f32 %p2, %f${40 + i}, %f31;\n@%p2 mov.f32 %f31, %f${40 + i};\n@%p2 mov.u32 %r31, %r24;\n@%p1 mov.f32 %f31, %f30;\n@%p1 mov.u32 %r31, %r30;\n@%p1 mov.f32 %f30, %f${40 + i};\n@%p1 mov.u32 %r30, %r24;\n"
+}
+
+/// The best candidates among a part of a row's logits. A thread has every 256th id and keeps its best two,
+/// so of the best 16 one is missed only if three of them are in one thread. `%d0` logits, `%d1` lists out,
+/// `%r2` rows of a block: the first row drafts nothing. `tail` is the program for the last ids.
+priv fn part_program(tail: bool) -> str {
+    let steps = if tail { TAIL / 256 } else { PART / 256 }
+    let b = ".shared .align 8 .b8 sh[128];\nmov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.x;\nmov.u32 %r22, %ctaid.y;\nrem.u32 %r23, %r22, %r2;\nsetp.eq.u32 %p0, %r23, 0;\n@%p0 ret;\n"
+    b.push(if tail { "add.u32 %r24, %r20, ${blood_serve.ptx_head.VOCAB - TAIL};\nmov.u32 %r21, ${LISTS - 1};\n" } else { "mad.lo.u32 %r24, %r21, $PART, %r20;\n" })
+    b.push("${at(20, 0, 22, blood_serve.ptx_head.VOCAB * 4)}mul.wide.u32 %d21, %r24, 4;\nadd.u64 %d20, %d20, %d21;\nmad.lo.u32 %r25, %r22, $LISTS, %r21;\n${at(22, 1, 25, BEST * 8)}")
+    b.push("ld.global.f32 %f30, [%d20];\nmov.u32 %r30, %r24;\nmov.f32 %f31, $LOW;\nmov.u32 %r31, 4294967295;\n")
+    if tail {
+        b.push("ld.global.f32 %f40, [%d20+1024];\n${keep(0)}")
+    } else {
+        b.push("mov.u32 %r26, ${(steps - 1) / 8};\nsteps:\n")
+        for i in 0..8u64 { b.push("ld.global.f32 %f${40 + i}, [%d20+${(i + 1) * 1024}];\n") }
+        for i in 0..8u64 { b.push(keep(i)) }
+        b.push("add.u64 %d20, %d20, 8192;\nsub.u32 %r26, %r26, 1;\nsetp.ne.u32 %p3, %r26, 0;\n@%p3 bra steps;\n")
+    }
+    b.push(choose(22))
+    blood_serve.ptx.kernel(if tail { "df_tail" } else { "df_part" }, 3, b)
+}
+
+/// The best candidates of a row's lists: the first `%r3` and, with `%r4` not 0, the last. `%d0` lists, `%d1` out,
+/// `%r2` rows of a block.
+priv fn lists_program() -> str {
+    let b = ".shared .align 8 .b8 sh[128];\nmov.u32 %r20, %tid.x;\nmov.u32 %r22, %ctaid.y;\nrem.u32 %r23, %r22, %r2;\nsetp.eq.u32 %p0, %r23, 0;\n@%p0 ret;\nshr.u32 %r24, %r20, 4;\n"
+    b.push("mov.f32 %f30, $LOW;\nmov.u32 %r30, 4294967295;\nmov.f32 %f31, $LOW;\nmov.u32 %r31, 4294967295;\nsetp.lt.u32 %p1, %r24, %r3;\nsetp.ne.u32 %p2, %r4, 0;\nsetp.eq.and.u32 %p2, %r24, ${LISTS - 1}, %p2;\nor.pred %p1, %p1, %p2;\n")
+    b.push("${at(20, 0, 22, LISTS * BEST * 8)}mul.wide.u32 %d21, %r20, 8;\nadd.u64 %d20, %d20, %d21;\n@%p1 ld.global.f32 %f30, [%d20];\n@%p1 ld.global.u32 %r30, [%d20+4];\n${at(22, 1, 22, BEST * 8)}${choose(22)}")
+    blood_serve.ptx.kernel("df_lists", 5, b)
+}
+
+/// The eight BF16 values of `%r<w>` to `%r<w + 3>`, as F32 from `%f<to>` on. Uses `%r58`.
+priv fn eight(w: u64, to: u64) -> str {
+    let b = ""
+    for i in 0..4u64 { b.push("shl.b32 %r58, %r${w + i}, 16;\nmov.b32 %f${to + i * 2}, %r58;\nand.b32 %r58, %r${w + i}, 4294901760;\nmov.b32 %f${to + i * 2 + 1}, %r58;\n") }
+    b
+}
+
+/// The selector's walk through a block: the token before and the row give a state, its product with a
+/// candidate's vector is added to that one's logit, and the best candidate is the token before the next
+/// row. A warp has two candidates. `%d0` candidates, `%d1` the rows' projections, 256 F32, `%d2` and `%d3` the BF16
+/// vectors of each id as the one before and the one after, `%d4` the rows' ids, `%d5` out: `MOST` ids a block,
+/// and for each its part in the softmax of the row's scores, `%r6` rows of a block.
+priv fn walk_program() -> str {
+    let b = ".shared .align 8 .b8 sh[256];\nmov.u32 %r20, %tid.x;\nand.b32 %r21, %r20, 31;\nshr.u32 %r22, %r20, 5;\nmov.u32 %r23, %ctaid.y;\nmul.lo.u32 %r24, %r23, %r6;\n${at(20, 4, 24, 4)}ld.global.u32 %r30, [%d20];\n"
+    b.push("${at(21, 5, 23, MOST * 8)}mov.u32 %r25, 1;\nmul.wide.u32 %d22, %r21, 16;\nadd.u64 %d2, %d2, %d22;\nadd.u64 %d3, %d3, %d22;\nadd.u64 %d1, %d1, %d22;\nadd.u64 %d1, %d1, %d22;\nmov.u32 %r33, sh;\nmul.lo.u32 %r34, %r22, 8;\nadd.u32 %r34, %r34, %r33;\nsetp.eq.u32 %p4, %r21, 0;\nsetp.eq.u32 %p5, %r20, 0;\n")
+    b.push("rows:\nsetp.ge.u32 %p0, %r25, %r6;\n@%p0 ret;\nadd.u32 %r26, %r24, %r25;\n${at(23, 0, 26, BEST * 8)}mul.wide.u32 %d24, %r22, 8;\nadd.u64 %d23, %d23, %d24;\n")
+    b.push("ld.global.f32 %f20, [%d23];\nld.global.u32 %r27, [%d23+4];\nld.global.f32 %f21, [%d23+64];\nld.global.u32 %r28, [%d23+68];\n")
+    b.push("${at(25, 2, 30, 512)}${at(26, 3, 27, 512)}${at(27, 3, 28, 512)}${at(28, 1, 26, 1024)}")
+    b.push("${blood_serve.ptx.load_words(40, 4, "%d25", 0)}${blood_serve.ptx.load_words(44, 4, "%d26", 0)}${blood_serve.ptx.load_words(48, 4, "%d27", 0)}${blood_serve.ptx.load_floats(30, 8, "%d28", 0)}")
+    b.push("${eight(40, 40)}${eight(44, 50)}${eight(48, 60)}${blood_serve.ptx.clear_floats(22, 2)}")
+    for i in 0..8u64 { b.push("mul.rn.f32 %f${30 + i}, %f${30 + i}, %f${40 + i};\nfma.rn.f32 %f22, %f${30 + i}, %f${50 + i}, %f22;\nfma.rn.f32 %f23, %f${30 + i}, %f${60 + i}, %f23;\n") }
+    b.push("${blood_serve.ptx.sum_lanes([22, 23], 24)}add.rn.f32 %f20, %f20, %f22;\nadd.rn.f32 %f21, %f21, %f23;\nand.b32 %r35, %r25, 1;\nshl.b32 %r35, %r35, 7;\nadd.u32 %r36, %r35, %r34;\n")
+    b.push("@%p4 st.shared.f32 [%r36], %f20;\n@%p4 st.shared.u32 [%r36+4], %r27;\n@%p4 st.shared.f32 [%r36+64], %f21;\n@%p4 st.shared.u32 [%r36+68], %r28;\nbar.sync 0;\nadd.u32 %r37, %r35, %r33;\n")
+    for i in 0..BEST { b.push("ld.shared.f32 %f${70 + i}, [%r37+${i * 8}];\nld.shared.u32 %r${70 + i}, [%r37+${i * 8 + 4}];\n") }
+    b.push("mov.f32 %f90, %f70;\nmov.u32 %r30, %r70;\n")
+    for i in 1..BEST { b.push(better(70 + i, 70 + i, 90, 30)) }
+    b.push("mov.f32 %f91, 0f00000000;\n")
+    for i in 0..BEST { b.push("sub.rn.f32 %f92, %f${70 + i}, %f90;\n${exp(92, 92)}add.rn.f32 %f91, %f91, %f92;\n") }
+    b.push("rcp.rn.f32 %f91, %f91;\n@%p5 st.global.u32 [%d21], %r30;\n@%p5 st.global.f32 [%d21+${MOST * 4}], %f91;\nadd.u64 %d21, %d21, 4;\nadd.u32 %r25, %r25, 1;\nbra rows;\n")
+    blood_serve.ptx.kernel("df_walk", 7, b)
+}
+
+/// Every program of this file, without a header. The products with 2048 columns are the attention's `attn_in`.
+pub fn programs() -> str {
+    let out = "${gather_program()}${norm_program()}${keys_program()}${start_program()}${conv_program()}${next_program()}${gate_program()}"
+    out.push("${attention_program()}${part_program(false)}${part_program(true)}${lists_program()}${walk_program()}")
+    out.push(blood_serve.ptx_split.programs("df_fc", D * LAYERS, false))
+    out.push(blood_serve.ptx_split.programs("df_down", FFN, false))
+    out
+}
+
+/// A layer's weights: queries, keys and values one after the other, and gates and ups too.
+struct Layer {
+    norms: [u64; 2],
+    /// The factors' projection and the base factors of the two convolutions: before and after the
+    /// attention, and before and after the gates.
+    kernels: [u64; 2],
+    bases: [u64; 2],
+    qkv: u64,
+    out: u64,
+    q_norm: u64,
+    k_norm: u64,
+    gates: u64,
+    down: u64,
+}
+
+/// The drafter on the device: its weights, the keys and values of every slot, and the scratch for
+/// passes of `rows` rows and blocks of `slots` sequences.
+pub struct Dev {
+    priv fc: u64,
+    priv fc_norm: u64,
+    priv norm: u64,
+    priv layers: Vec<Layer>,
+    /// The keys' and values' weights of all layers, and the gains of their keys.
+    priv kv: u64,
+    priv k_norms: u64,
+    priv project: u64,
+    priv before: u64,
+    priv after: u64,
+    priv coarse: u64,
+    priv fine: u64,
+    priv cache: u64,
+    priv slot_stride: u64,
+    priv layer_stride: u64,
+    /// Where the tapped layers leave their mixed attention inputs: `rows` rows of 2048 F32 for each tap.
+    pub taps: u64,
+    priv rows: u64,
+    priv slots: u64,
+    // Of a pass: the rows taken, their slots and positions, and the steps to keys and values.
+    priv from: u64,
+    priv seqs: u64,
+    priv poss: u64,
+    priv wide: u64,
+    priv raw: u64,
+    priv context: u64,
+    priv kvs: u64,
+    // Of blocks: slot and position, the rows' ids, and the steps of a layer.
+    priv who: u64,
+    priv where_at: u64,
+    priv ids: u64,
+    priv stream: u64,
+    priv h: u64,
+    priv factors: u64,
+    priv x: u64,
+    priv heads: u64,
+    priv ffn: u64,
+    priv gated: u64,
+    priv states: u64,
+    priv lists: u64,
+    priv best: u64,
+    priv picks: u64,
+    priv allocs: Vec<u64>,
+    /// The bytes reserved.
+    pub bytes: u64,
+}
+
+priv fn take(mut d: Dev, bytes: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let at = blood_serve.gpu.Accelerator.reserve(bytes)?
+    d.allocs.push(at)
+    d.bytes += bytes
+    at
+}
+
+priv fn tensor(files: blood_serve.st.Files, name: str, count: u64) -> [u8] from { files } fails { blood_serve.gpu.GpuError, blood_serve.st.Err } {
+    let l = blood_serve.st.loc(files, name)?
+    if l.len != count * 2 { fail blood_serve.gpu.GpuError { why: "$name has another size than this drafter's" } }
+    blood_serve.st.bytes(files, l.shard)?[l.at..l.at + l.len]
+}
+
+/// Tensors of `columns` columns, one after the other, as the FP16 weights of a product.
+priv fn weights(mut d: Dev, files: blood_serve.st.Files, names: [str], rows: [u64], columns: u64) -> u64
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err } {
+    let all: u64 = 0
+    for r in rows { all += r }
+    let to = take(mut d, all * columns * 2)?
+    let done: u64 = 0
+    for i in 0..names.len() {
+        blood_serve.gpu.Accelerator.write(to + done * columns * 2, tensor(files, names[i], rows[i] * columns)?)?
+        done += rows[i]
+    }
+    blood_serve.ptx.to_half(to, all * columns * 2)?
+    to
+}
+
+/// A tensor of `count` values as F32.
+priv fn floats(mut d: Dev, files: blood_serve.st.Files, name: str, count: u64) -> u64
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err } {
+    let to = take(mut d, count * 4)?
+    blood_serve.gpu.Accelerator.write_floats(to, blood_serve.st.f32s(tensor(files, name, count)?, 0, count))?
+    to
+}
+
+/// A rope table: for `count` positions, `step` apart, the cosine and sine of each of the 64 rates.
+priv fn rope(count: u64, step: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(count * 128)
+    for p in 0..count { for i in 0..64u64 {
+        let angle = (p * step).to_f64() * 10000000.0f64.pow(-(i.to_f64()) / 64.0)
+        out.push(angle.cos().to_f32())
+        out.push(angle.sin().to_f32())
+    } }
+    out
+}
+
+/// Loads the drafter of the folder that `files` has open, for `slots` sequences of up to `ctx` positions.
+pub fn load(files: blood_serve.st.Files, rows: u64, slots: u64, ctx: u64) -> Dev
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err } {
+    let d = Dev {
+        fc: 0, fc_norm: 0, norm: 0, layers: [], kv: 0, k_norms: 0, project: 0, before: 0, after: 0, coarse: 0, fine: 0, cache: 0,
+        slot_stride: slot_bytes(ctx), layer_stride: (ctx + SLACK) * PLACE, taps: 0, rows, slots, from: 0, seqs: 0, poss: 0, wide: 0, raw: 0, context: 0, kvs: 0,
+        who: 0, where_at: 0, ids: 0, stream: 0, h: 0, factors: 0, x: 0, heads: 0, ffn: 0, gated: 0, states: 0, lists: 0, best: 0, picks: 0, allocs: [], bytes: 0,
+    }
+    d.fc = weights(mut d, files, ["fc.weight"], [D], D * LAYERS)?
+    d.fc_norm = floats(mut d, files, "hidden_norm.weight", D)?
+    d.norm = floats(mut d, files, "norm.weight", D)?
+    let kv_names: Vec<str> = []
+    for i in 0..LAYERS {
+        let p = "layers.$i"
+        let a = "$p.self_attn"
+        for n in ["k_proj", "v_proj"] { kv_names.push("$a.$n.weight") }
+        d.layers.push(Layer {
+            norms: [floats(mut d, files, "$p.input_layernorm.weight", D)?, floats(mut d, files, "$p.post_attention_layernorm.weight", D)?],
+            kernels: [weights(mut d, files, ["$p.attention_conv.kernel_projection.weight"], [512], D)?, weights(mut d, files, ["$p.mlp_conv.kernel_projection.weight"], [512], D)?],
+            bases: [floats(mut d, files, "$p.attention_conv.base_kernel", 4 * D)?, floats(mut d, files, "$p.mlp_conv.base_kernel", 4 * D)?],
+            qkv: weights(mut d, files, ["$a.q_proj.weight", "$a.k_proj.weight", "$a.v_proj.weight"], [D, 256, 256], D)?,
+            out: weights(mut d, files, ["$a.o_proj.weight"], [D], D)?,
+            q_norm: floats(mut d, files, "$a.q_norm.weight", 128)?,
+            k_norm: floats(mut d, files, "$a.k_norm.weight", 128)?,
+            gates: weights(mut d, files, ["$p.mlp.gate_proj.weight", "$p.mlp.up_proj.weight"], [FFN, FFN], D)?,
+            down: weights(mut d, files, ["$p.mlp.down_proj.weight"], [D], FFN)?,
+        })
+    }
+    d.kv = weights(mut d, files, kv_names, Vec.filled(LAYERS * 2, 256u64), D)?
+    d.k_norms = take(mut d, LAYERS * 512)?
+    for i in 0..LAYERS { blood_serve.gpu.Accelerator.copy(d.k_norms + i * 512, d.layers[i].k_norm, 512)? }
+    let s = "candidate_selector"
+    d.project = weights(mut d, files, ["$s.hidden_projection.weight"], [256], D)?
+    for (name, first) in [("$s.predecessor_codebook", true), ("$s.successor_codebook", false)] {
+        let to = take(mut d, blood_serve.ptx_head.VOCAB * 512)?
+        blood_serve.gpu.Accelerator.write(to, tensor(files, name, blood_serve.ptx_head.VOCAB * 256)?)?
+        if first { d.before = to } else { d.after = to }
+    }
+    let coarse = rope((ctx + ROWS) / FINE + 1, FINE)
+    d.coarse = take(mut d, coarse.len() * 4)?
+    blood_serve.gpu.Accelerator.write_floats(d.coarse, coarse)?
+    d.fine = take(mut d, FINE * 512)?
+    blood_serve.gpu.Accelerator.write_floats(d.fine, rope(FINE, 1))?
+    d.cache = take(mut d, slots * d.slot_stride)?
+    // The attention reads a little past a sequence's end, where there must be numbers.
+    blood_serve.gpu.Accelerator.zero(d.cache, slots * d.slot_stride)?
+    d.taps = take(mut d, rows * D * 4 * LAYERS)?
+    d.from = take(mut d, rows * 4)?
+    d.seqs = take(mut d, rows * 4)?
+    d.poss = take(mut d, rows * 4)?
+    d.wide = take(mut d, rows * D * 4 * LAYERS)?
+    d.raw = take(mut d, rows * D * 4)?
+    d.context = take(mut d, rows * D * 4)?
+    d.kvs = take(mut d, rows * 2560 * 4)?
+    let n = slots * ROWS
+    d.who = take(mut d, slots * 4)?
+    d.where_at = take(mut d, slots * 4)?
+    d.ids = take(mut d, n * 4)?
+    d.stream = take(mut d, n * D * 4)?
+    d.h = take(mut d, n * D * 4)?
+    d.factors = take(mut d, n * 2048)?
+    d.x = take(mut d, n * D * 4)?
+    d.heads = take(mut d, n * 2560 * 4)?
+    d.ffn = take(mut d, n * FFN * 8)?
+    d.gated = take(mut d, n * FFN * 4)?
+    d.states = take(mut d, n * 1024)?
+    d.lists = take(mut d, n * LISTS * BEST * 8)?
+    d.best = take(mut d, n * BEST * 8)?
+    d.picks = take(mut d, slots * MOST * 8)?
+    d
+}
+
+/// Releases everything `load` reserved.
+pub fn free(d: Dev) needs { blood_serve.gpu.Accelerator } { for at in d.allocs { blood_serve.gpu.Accelerator.release(at) } }
+
+/// Where the tap number `i` goes.
+pub fn tap_at(d: Dev, i: u64) -> u64 { d.taps + i * d.rows * D * 4 }
+
+/// Starts what makes keys and values of rows of the pass that just ended: row `from[i]` is the token
+/// at position `poss[i]` of slot `seqs[i]`.
+pub fn learn(d: Dev, from: [u32], seqs: [u32], poss: [u32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let n = from.len()
+    if n == 0 { return () }
+    if n > d.rows { fail blood_serve.gpu.GpuError { why: "more rows than the drafter has room for" } }
+    blood_serve.gpu.Accelerator.write_numbers(d.from, from)?
+    blood_serve.gpu.Accelerator.write_numbers(d.seqs, seqs)?
+    blood_serve.gpu.Accelerator.write_numbers(d.poss, poss)?
+    blood_serve.gpu.Accelerator.start("df_gather", (LAYERS, n), (256, 1), [d.taps, d.rows * D * 4, d.from, d.wide])?
+    blood_serve.ptx_split.start("df_fc", d.wide, D * 4 * LAYERS, d.fc, D, n, blood_serve.ptx_split.to(d.raw, D * 4))?
+    blood_serve.gpu.Accelerator.start("df_norm", (1, n), (256, 1), [d.raw, d.fc_norm, d.context])?
+    blood_serve.ptx_split.start("attn_in", d.context, D * 4, d.kv, 2560, n, blood_serve.ptx_split.to(d.kvs, 2560 * 4))?
+    blood_serve.gpu.Accelerator.start("df_keys", (LAYERS * 2, n), (32, 1), [d.kvs, d.k_norms, d.coarse, d.fine, d.cache, d.slot_stride, d.seqs, d.poss, d.layer_stride])?
+}
+
+/// What was drafted for a sequence: the tokens, and how sure the drafter is of each if the ones before are right.
+pub struct Draft {
+    pub ids: Vec<u32>,
+    pub sure: Vec<f32>,
+}
+
+/// Drafts `rows - 1` tokens for each slot of `who` after its token `last[i]`, which is at position `poss[i]`;
+/// `learn` has seen all positions before it. `hd` is the model's head, whose scratch is used, and `parts`
+/// how many parts of the vocabulary to draft from: `FEW`, or all of `LISTS`.
+pub fn draft(d: Dev, hd: blood_serve.ptx_head.Head, who: [u32], last: [u32], poss: [u32], rows: u64, all_ids: bool) -> Vec<Draft>
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let users = who.len()
+    let n = users * rows
+    if users > d.slots || rows < 2 || rows > ROWS || n > hd.nmax { fail blood_serve.gpu.GpuError { why: "the block does not fit" } }
+    let ids: Vec<u32> = []
+    for t in last { for r in 0..rows { ids.push(if r == 0 { t } else { MASK }) } }
+    blood_serve.gpu.Accelerator.write_numbers(d.who, who)?
+    blood_serve.gpu.Accelerator.write_numbers(d.where_at, poss)?
+    blood_serve.gpu.Accelerator.write_numbers(d.ids, ids)?
+    blood_serve.gpu.Accelerator.start("df_start", (1, n), (256, 1), [hd.emb, d.layers[0].norms[0], d.h, d.ids, d.stream])?
+    for i in 0..LAYERS {
+        let l = d.layers[i]
+        blood_serve.ptx_split.start("attn_in", d.h, D * 4, l.kernels[0], 512, n, blood_serve.ptx_split.to(d.factors, 2048))?
+        blood_serve.gpu.Accelerator.start("df_conv", (1, n), (256, 1), [d.h, d.factors, l.bases[0], d.x, rows])?
+        blood_serve.ptx_split.start("attn_in", d.x, D * 4, l.qkv, 2560, n, blood_serve.ptx_split.to(d.heads, 2560 * 4))?
+        blood_serve.gpu.Accelerator.start("df_attend", (16, n), (256, 1), [d.heads, l.q_norm, l.k_norm, d.coarse, d.fine, d.cache + i * d.layer_stride, d.slot_stride, d.who, d.where_at, d.x, rows])?
+        blood_serve.ptx_split.start("attn_in", d.x, D * 4, l.out, D, n, blood_serve.ptx_split.to(d.h, D * 4))?
+        blood_serve.gpu.Accelerator.start("df_next", (1, n), (256, 1), [d.h, l.norms[1], d.x, d.factors + 1024, l.bases[0] + 2 * D * 4, d.stream, rows])?
+        blood_serve.ptx_split.start("attn_in", d.x, D * 4, l.kernels[1], 512, n, blood_serve.ptx_split.to(d.factors, 2048))?
+        blood_serve.gpu.Accelerator.start("df_conv", (1, n), (256, 1), [d.x, d.factors, l.bases[1], d.h, rows])?
+        blood_serve.ptx_split.start("attn_in", d.h, D * 4, l.gates, 2 * FFN, n, blood_serve.ptx_split.to(d.ffn, FFN * 8))?
+        blood_serve.gpu.Accelerator.start("df_gate", (3, n), (256, 1), [d.ffn, d.gated])?
+        blood_serve.ptx_split.start("df_down", d.gated, FFN * 4, l.down, D, n, blood_serve.ptx_split.to(d.x, D * 4))?
+        let gains = if i + 1 < LAYERS { d.layers[i + 1].norms[0] } else { d.norm }
+        blood_serve.gpu.Accelerator.start("df_next", (1, n), (256, 1), [d.x, gains, d.h, d.factors + 1024, l.bases[1] + 2 * D * 4, d.stream, rows])?
+    }
+    let parts = if all_ids { LISTS } else { FEW }
+    let row = blood_serve.ptx_head.VOCAB * 4
+    blood_serve.ptx_split.start("gh_logits", d.h, D * 4, hd.lm, parts * PART, n, blood_serve.ptx_split.to(hd.logits, row))?
+    blood_serve.ptx_split.start("attn_in", d.h, D * 4, d.project, 256, n, blood_serve.ptx_split.to(d.states, 1024))?
+    blood_serve.gpu.Accelerator.start("df_part", (parts, n), (256, 1), [hd.logits, d.lists, rows])?
+    if !all_ids {
+        let skip = blood_serve.ptx_head.VOCAB - TAIL
+        blood_serve.ptx_split.start("gh_logits", d.h, D * 4, hd.lm + skip * D * 2, TAIL, n, blood_serve.ptx_split.to(hd.logits + skip * 4, row))?
+        blood_serve.gpu.Accelerator.start("df_tail", (1, n), (256, 1), [hd.logits, d.lists, rows])?
+    }
+    blood_serve.gpu.Accelerator.start("df_lists", (1, n), (256, 1), [d.lists, d.best, rows, parts, if all_ids { 0 } else { 1 }])?
+    blood_serve.gpu.Accelerator.start("df_walk", (1, users), (256, 1), [d.best, d.states, d.before, d.after, d.ids, d.picks, rows])?
+    let got = Vec.filled(users * MOST * 2, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut got, d.picks)?
+    let out: Vec<Draft> = []
+    for u in 0..users {
+        let one = Draft { ids: [], sure: [] }
+        for i in 0..rows - 1 { one.ids.push(got[u * MOST * 2 + i].to_bits()); one.sure.push(got[u * MOST * 2 + MOST + i]) }
+        out.push(one)
+    }
+    out
+}

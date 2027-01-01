@@ -62,8 +62,9 @@ fn work(mut eng: blood_serve.gpu_engine.Engine, files: blood_serve.st.Files, m: 
 }
 
 /// Serves up to `slots` users at the same time, with `ctx` tokens each, until the process is stopped;
-/// more requests wait for a free slot. A pass has up to `rows` tokens.
-pub fn serve(dir: str, port: u16, slots: u64, ctx: u64, rows: u64) -> u8
+/// more requests wait for a free slot. A pass has up to `rows` tokens. `flash` is the folder of the block
+/// drafter, or empty for the model's own draft layer.
+pub fn serve(dir: str, port: u16, slots: u64, ctx: u64, rows: u64, flash: str) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator } {
     let room = 2 * blood_serve.gpu_engine.DRAFTS + 1
     if slots == 0 || rows < CHUNK || rows / slots < 1 + blood_serve.gpu_engine.DRAFTS || ctx <= room + 1 { say("serve: bad --users, --context or --rows\n"); return 1 }
@@ -72,9 +73,9 @@ pub fn serve(dir: str, port: u16, slots: u64, ctx: u64, rows: u64) -> u8
     let tok = blood_serve.tokenizer.Tokenizer.load_dir(dir) catch { _ => { say("serve: cannot load the tokenizer in $dir\n"); return 1 } }
     try {
         let m = blood_serve.q4.bind_model(files, 40)?
-        let eng = blood_serve.gpu_engine.open_with(files, m, 40, slots, ctx, rows, true, true)?
+        let eng = blood_serve.gpu_engine.open_with(files, m, 40, slots, ctx, rows, true, true, flash)?
         eng.copies = COPIES
-        eng.drafts = if slots >= 16 { 1 } else { 2 }
+        eng.drafts = blood_serve.gpu_engine.usual_drafts(slots, flash)
         let owner = Vec.filled(slots, NOBODY)
         let last = Vec.filled(slots, 0u32)
         let used = Vec.filled(slots, 0u64)

@@ -14,7 +14,7 @@
 
 <p align="center"><b>10,187 tok/s</b> with 16 users · <b>3,171 tok/s</b> with 1 · original BF16 weights, no quantization · one 96 GB GPU</p>
 
-<p align="center">This is the best case, text that repeats its source. Fresh prose runs at about 197 tok/s for 1 user. <a href="docs/BENCHMARKS.md">All numbers and limits</a></p>
+<p align="center">This is the best case, text that repeats its source. New text for 1 user runs at 184 to 326 tok/s over HTTP with the optional drafter. <a href="docs/BENCHMARKS.md">All numbers and limits</a></p>
 
 **Try it** on Linux with [Blood 0.0.28](https://blood.so), an NVIDIA driver, a free 96 GB GPU and the Qwen4-35B-A3B safetensors:
 
@@ -24,5 +24,7 @@ blood build --release -o blood-serve
 ./blood-serve gputext /path/to/Qwen4-35B-A3B bench/edit.txt 1500 16 255            # the speed test
 ./blood-serve serve --model /path/to/Qwen4-35B-A3B --users 1 --context 262144    # OpenAI API on 127.0.0.1
 ```
+
+**Faster new text:** download the [DFlash 2 drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) by dari-ai (Apache-2.0) and add `--drafter /path/to/Qwen4-35B-A3B-DFlash2-Agent` to `serve`. It proposes up to 7 tokens at a time and the model checks them.
 
 **Status:** early. `serve` has chat, completions, streaming and tool calls, with up to 262,144 tokens of context. Answers are always greedy (`temperature` is ignored). The next turn of a chat reads only its new messages. Next steps are in the [plan](PLAN.md), and reused code is credited in [THIRD_PARTY.md](THIRD_PARTY.md).

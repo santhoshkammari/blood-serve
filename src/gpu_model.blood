@@ -79,6 +79,7 @@ pub fn programs() -> str fails { blood_serve.gpu.GpuError } {
     out.push(blood_serve.ptx_mix.programs())
     out.push(blood_serve.ptx_short.programs())
     out.push(blood_serve.ptxdraft.programs())
+    out.push(blood_serve.ptx_flash.programs())
     out
 }
 
@@ -178,6 +179,8 @@ pub struct Layer {
     pub sbuf: u64,
     pub gate: u64,
     pub mixed: u64,
+    /// Where `run_batch` leaves the input of the attention or GDN instead, for the block drafter; 0: in `mixed`.
+    pub tap: u64,
     pub logits: u64,
     pub branch: u64,
     pub nmax: u64,
@@ -285,7 +288,7 @@ pub fn load_block(files: blood_serve.st.Files, b: blood_serve.q4.Block, base: st
             phys, recurrent: rec, gdn, attn_w: aw, attn_rope: rope, attn_gcache: gc, attn_len, attn_scr: scr,
             ple_state: ple, ple_dev, moe, moe_bufs: bufs, attn_mix, ffn_mix,
             x: o.x, U: o.U, sbuf: o.sbuf, gate: o.gate, mixed: o.mixed, logits: o.logits, branch: o.branch,
-            nmax, carried: carry is .Some(_), guest: true, allocs,
+            nmax, carried: carry is .Some(_), guest: true, tap: 0, allocs,
         }
     }
     let l = Layer {
@@ -298,7 +301,7 @@ pub fn load_block(files: blood_serve.st.Files, b: blood_serve.q4.Block, base: st
         mixed: take(mut allocs, nmax * D * 4)?,
         logits: take(mut allocs, nmax * STREAMS * 4)?,
         branch: take(mut allocs, nmax * D * 4)?,
-        nmax, carried: carry is .Some(_), guest: false, allocs,
+        nmax, carried: carry is .Some(_), guest: false, tap: 0, allocs,
     }
     blood_serve.gpu.Accelerator.write_floats(l.x, Vec.filled(nmax * WIDE, 0.0f32))?
     l
@@ -512,11 +515,15 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
     let short = can_owe(n)
     let room = blood_serve.ptx_short.Room { branch: l.branch, low: l.sbuf, roots: l.gate, mixed: l.mixed }
     let between = l.gate + 4096
+    // The attention or GDN's input, kept for the block drafter or in the scratch.
+    let a = l.clone()
+    if l.tap != 0 { a.mixed = l.tap }
+    let before = blood_serve.ptx_short.Room { branch: l.branch, low: l.sbuf, roots: l.gate, mixed: a.mixed }
     if short {
-        blood_serve.ptx_short.mix(l.x, l.logits, owed, l.U, between, l.attn_mix.down, l.attn_mix.up, l.attn_mix.norm, room, n)?
-    } else if long { blood_serve.ptx_mix.roots(l.x, l.U, n)?; mix_long(l, l.attn_mix, n)? } else { mix_go(l, l.attn_mix, n)? }
+        blood_serve.ptx_short.mix(l.x, l.logits, owed, l.U, between, l.attn_mix.down, l.attn_mix.up, l.attn_mix.norm, before, n)?
+    } else if long { blood_serve.ptx_mix.roots(l.x, l.U, n)?; mix_long(a, l.attn_mix, n)? } else { mix_go(a, l.attn_mix, n)? }
     if l.gdn is .Some(d) {
-        blood_serve.ptxgdn.run_seqs_at(d, l.mixed, l.branch, n, seqs_at, pool.gdn_stride, turns, blood_serve.ptx_attn.many_near(poss, n))?
+        blood_serve.ptxgdn.run_seqs_at(d, a.mixed, l.branch, n, seqs_at, pool.gdn_stride, turns, blood_serve.ptx_attn.many_near(poss, n))?
     } else if l.attn_w is .Some(w) {
         if l.attn_gcache is .Some(cch) { if l.attn_scr is .Some(s) {
             let maxlen: u64 = 0
@@ -524,7 +531,7 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
             if maxlen > pool.ctx { fail blood_serve.gpu.GpuError { why: "the cache is full" } }
             let maxp = (maxlen + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
             blood_serve.ptx_attn.launch(w, l.attn_rope, s, cch.k, cch.v, cch.raw,
-                pool.attn_stride, seqs_at, poss_at, 0, maxp, l.mixed, l.branch, n, 1, blood_serve.ptx_attn.many_near(poss, n)) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+                pool.attn_stride, seqs_at, poss_at, 0, maxp, a.mixed, l.branch, n, 1, blood_serve.ptx_attn.many_near(poss, n)) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         } }
     }
     if short {

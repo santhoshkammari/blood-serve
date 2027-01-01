@@ -101,7 +101,7 @@ attribution header; blood-serve edits are marked `blood-serve`):
   and `engine/eng-model/model.blood`.
 - `src/http.blood` and `src/openai.blood` — adapted from `jayleaton/qwen4-blood-spark` (Apache-2.0),
   `pkg/server` (`http_server.blood`, `handler.blood`, `types.blood`) at commit
-  `acbdb6cc25e3746411cbaaaa258e28932fcc079f` (clone in `/disk2/santhosh/external-repos/`). Taken:
+  `acbdb6cc25e3746411cbaaaa258e28932fcc079f`. Taken:
   the single-readiness-queue event loop shape (token scheme, accept/flush/hang-up helpers, also
   modelled on the toolchain's `kqueue_server` example) and the OpenAI JSON/SSE builder layout.
   Rewritten for Blood 0.0.28: streaming state machine, stop sequences, usage, 4xx handling.
@@ -138,6 +138,11 @@ language governing permissions and limitations under the License.
   `catch_up` prompt rows, and the own-residual draft feedback). No code copied verbatim;
   `src/mtp.blood` is an original Blood implementation of the same equations (llama.cpp-verified
   at 1e-4 in hemogoblin).
+- `github.com/dari-ai/dari` (Apache-2.0) — `training/qwen4_dflash/drafter.py` and the selector, for the
+  maths of the DFlash 2 block drafter. No code copied; `src/ptx_flash.blood` is an original Blood
+  implementation that gives the same drafts as the PyTorch code in a recorded test. The weights are
+  not in this repository: [dari-ai/Qwen4-35B-A3B-DFlash2-Agent](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent)
+  (Apache-2.0), after the DFlash method ([paper](https://arxiv.org/abs/2602.06036)).
 - `vllm` (Apache-2.0) — `vllm/model_executor/models/qwen4_exp/nvidia/mtp.py` (`MtpLayerHC`,
   `MtpModel`), the round structure: draft up to 3, verify 4, keep the longest correct prefix.
   Read for reference, no code copied.

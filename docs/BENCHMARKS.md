@@ -23,7 +23,23 @@ To run it again:
 
 ## Fresh text
 
-With little to copy, one user gets about 197 tok/s, and copied drafts do not help.
+With little to copy, copied drafts do not help, and the speed depends on the drafter. This is one user of `serve --users 2 --context 262144` over HTTP, up to 700 new tokens for each of eight prompts, one run each, in tokens per second with the time to the first token included.
+
+| Prompt | Model's own draft layer | With `--drafter` (DFlash 2) |
+|---|---:|---:|
+| Story | 182 | 184 |
+| History of a city | 183 | 187 |
+| Explanation | 197 | 242 |
+| Python code | 195 | 326 |
+| Go code | 200 | 290 |
+| JSON list | 231 | 261 |
+| Thinking, a word problem | 167 | 280 |
+| Thinking, number theory | 171 | 263 |
+| **All eight** | **189** | **245** |
+
+The drafter reads the model's hidden states and proposes up to 7 tokens in one pass of its own. From its confidence the engine decides how many of them are worth checking. The [weights](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) are a separate download. The answers can differ after a close choice, as described under Limits.
+
+On the code edit above, without copied drafts, the drafter gives 390 tok/s instead of 246 for one user, 950 instead of 574 for 4, and 2,317 instead of 1,874 for 16. With copied drafts the two are about the same.
 
 ## How copied drafts work
 
