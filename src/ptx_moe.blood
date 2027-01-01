@@ -4,7 +4,7 @@
 /// - `moe_router`: the 256 router scores of each token, a `ptx_split` product.
 /// - `moe_route`: the 8 best experts of a token and their softmax weights, and the gate of the
 ///   shared expert. The shared expert is expert 256 here, and every token's ninth choice.
-/// - `moe_sort`: the (token, expert) pairs in expert order, cut into tiles: up to `TILE` pairs of
+/// - `moe_sort`, for more than one token: the (token, expert) pairs in expert order, cut into tiles: up to `TILE` pairs of
 ///   one expert. One read of an expert's weights serves a whole tile, which is where a pass of
 ///   many users gets its speed.
 /// - `moe_gate_up_*` and `moe_down_*`: the SwiGLU of the experts, a tile at a time.
@@ -42,6 +42,8 @@ pub const TOKEN_BYTES: u64 = D * 4 * 2 + EXPERTS * 4 + PICKS * (FF * 4 + D * 4 +
 /// router (F32 `[2048]`). A score's rank is the number of better ones, and an equal score with a
 /// lower id counts as better, as in `q4moe.route`. The softmax over the chosen eight equals the
 /// softmax over all 256 divided by the sum of the chosen, which is what `q4moe.shares` computes.
+/// The pairs of a single token (`%r8` tokens) need no sorting: its tiles, tokens and places go to `%d5`, `%d6`
+/// and `%d7` from here, as `moe_sort` would write them but in the order of the choice.
 fn route() -> str {
     // Shared memory: 256 scores, then the 8 best scores, their 8 ids, and 8 partial sums.
     let b = ".shared .align 16 .b8 sh[1120];\nmov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.x;\nmov.u32 %r22, sh;\n"
@@ -68,7 +70,9 @@ fn route() -> str {
     b.push("mov.f32 %f8, %f5;\n${blood_serve.ptx.sum_lanes([8, 6], 2)}div.rn.f32 %f5, %f5, %f8;\n${blood_serve.ptx.sigmoid(6, 6)}@!%p7 mov.f32 %f5, %f6;\n")
     b.push("setp.gt.u32 %p0, %r20, 8;\n@%p0 ret;\nmul.wide.u32 %d44, %r21, ${PICKS * 4};\nmul.wide.u32 %d45, %r20, 4;\nadd.u64 %d44, %d44, %d45;\n")
     b.push("add.u64 %d45, %d44, %d2;\nst.global.u32 [%d45], %r32;\nadd.u64 %d45, %d44, %d3;\nst.global.f32 [%d45], %f5;\n")
-    blood_serve.ptx.kernel("moe_route", 5, b)
+    b.push("setp.ne.u32 %p0, %r8, 1;\n@%p0 ret;\nmov.u32 %r33, 0;\nmov.u32 %r34, 1;\nadd.u64 %d45, %d44, %d6;\nst.global.u32 [%d45], %r33;\nadd.u64 %d45, %d44, %d7;\nst.global.u32 [%d45], %r20;\n")
+    b.push("mul.wide.u32 %d45, %r20, 16;\nadd.u64 %d45, %d45, %d5;\nst.global.v4.u32 [%d45], {%r20, %r34, %r32, %r33};\n")
+    blood_serve.ptx.kernel("moe_route", 9, b)
 }
 
 /// The pairs in expert order, in one group of 256 threads. `%d0` the experts of `%r4` pairs
@@ -360,8 +364,8 @@ pub fn launch_all(dev: Dev, x_at: u64, out_at: u64, bufs: Bufs, tokens: u64)
     let full = EXPERTS + 1 + pairs / most
     let count = if full < pairs { full } else { pairs }
     blood_serve.ptx_split.start("moe_router", x_at, D * 4, dev.router, EXPERTS, tokens, blood_serve.ptx_split.to(bufs.logits, EXPERTS * 4))?
-    blood_serve.gpu.Accelerator.start("moe_route", (tokens, 1), (256, 1), [x_at, bufs.logits, bufs.order, bufs.weights, dev.srouter])?
-    blood_serve.gpu.Accelerator.start("moe_sort", (1, 1), (256, 1), [bufs.order, bufs.sorted, bufs.places, bufs.tiles, pairs, count, most, log])?
+    blood_serve.gpu.Accelerator.start("moe_route", (tokens, 1), (256, 1), [x_at, bufs.logits, bufs.order, bufs.weights, dev.srouter, bufs.tiles, bufs.sorted, bufs.places, tokens])?
+    if tokens > 1 { blood_serve.gpu.Accelerator.start("moe_sort", (1, 1), (256, 1), [bufs.order, bufs.sorted, bufs.places, bufs.tiles, pairs, count, most, log])? }
     blood_serve.gpu.Accelerator.start("moe_gate_up_$most", (FF / high, count), (256, 1), [bufs.tiles, x_at, bufs.sorted, dev.gate_up, bufs.act])?
     blood_serve.gpu.Accelerator.start("moe_down_$most", (D / high, count), (256, 1), [bufs.tiles, bufs.act, bufs.sorted, dev.down, bufs.y])?
     blood_serve.gpu.Accelerator.start("moe_blend", (8, tokens), (256, 1), [bufs.places, bufs.weights, bufs.y, out_at, tokens])?
