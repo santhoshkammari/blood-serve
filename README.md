@@ -5,6 +5,7 @@
 <p align="center">
   <a href="https://github.com/santhoshkammari/blood-serve/stargazers"><img src="https://img.shields.io/github/stars/santhoshkammari/blood-serve?style=flat" alt="Stars"></a>
   <a href="https://github.com/santhoshkammari/blood-serve/forks"><img src="https://img.shields.io/github/forks/santhoshkammari/blood-serve?style=flat" alt="Forks"></a>
+  <a href="https://hits.sh/github.com/santhoshkammari/blood-serve/"><img src="https://hits.sh/github.com/santhoshkammari/blood-serve.svg?label=visits&color=dc1f3a" alt="Visits"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat" alt="License: MIT"></a>
 </p>
 
