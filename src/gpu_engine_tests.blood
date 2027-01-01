@@ -315,3 +315,62 @@ test "gpu drafts: rounds give the tokens of plain passes" {
         }
     }
 }
+
+
+/// The prompt `toks` in `slot`, from what the slot has of it, and the tokens of `rounds` rounds.
+priv fn answer(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, slot: u32, toks: [u32], rounds: u64) -> Vec<u32>
+    needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
+    fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
+    rewind(mut eng, slot.to_u64(), toks)?
+    let out: Vec<u32> = [feed(mut eng, files, m, slot, toks, 1024)?]
+    for _ in 0..rounds {
+        let last = out[out.len() - 1]
+        for new in round(mut eng, files, m, [slot], [last])? { for id in new { out.push(id) } }
+    }
+    leave(mut eng, slot.to_u64())
+    out
+}
+
+test "prompt cache: a prompt goes on from a save and gives the tokens of a new one" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let programs: str = blood_serve.ptx_head.programs()
+        let layers: str = blood_serve.gpu_model.programs()?
+        programs.push(layers[blood_serve.ptx.HEAD.len()..])
+        let cuda = blood_serve.cuda.Cuda.open(programs)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let eng = open_with(files, m, 40, 2, 2048, 1024, true, true)?
+            keep_saves(mut eng, 2)?
+            let start = blood_serve.tokenizer.IM_START_ID
+            // Messages start at 300 and 701, which is not a multiple of the indexer's pool.
+            let one: Vec<u32> = []
+            for i in 0..720u64 { one.push(if i == 0 || i == 300 || i == 701 { start } else { (1000 + i * i * 31 % 9000).to_u32() }) }
+            assert cached(eng, 0, one) == 0
+            let first = answer(mut eng, files, m, 0, one, 12)?
+            // The same again, the next turn of that chat, and another chat with the same first message.
+            let next = one.clone()
+            for i in 0..90u64 { next.push(if i == 60 { start } else { (2000 + i * 7).to_u32() }) }
+            let other = one.clone()
+            for i in 301..720u64 { if i != 701 { other[i] = (3000 + i * 3).to_u32() } }
+            let strange = one.clone()
+            strange[10] = 5
+            assert cached(eng, 0, one) == 701 && cached(eng, 0, next) == 701 && cached(eng, 0, other) == 300 && cached(eng, 0, strange) == 0
+            assert answer(mut eng, files, m, 0, one, 12)? == first
+            let resumed = answer(mut eng, files, m, 0, other, 12)?
+            assert cached(eng, 0, one) == 300
+            assert cached(eng, 1, other) == 0
+            assert answer(mut eng, files, m, 1, other, 12)? == resumed
+            assert resumed != first
+            // The second turn: the same passes in an empty slot, and after a full answer in this one.
+            assert answer(mut eng, files, m, 0, one, 12)? == first
+            let after = answer(mut eng, files, m, 0, next, 12)?
+            reset_slot(mut eng, 1)?
+            assert cached(eng, 1, one) == 0
+            assert answer(mut eng, files, m, 1, one, 0)?[0] == first[0]
+            assert answer(mut eng, files, m, 1, next, 12)? == after
+            close(eng)
+        }
+    }
+}

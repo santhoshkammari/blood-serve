@@ -77,7 +77,7 @@ pub fn attn_raw_at(p: SeqPool, layer: u64) -> u64 { attn_k_at(p, layer) + 2 * p.
 
 /// Zeroes the recurrent state of one slot, so a freed slot starts clean when a later request takes it.
 pub fn zero_slot(p: SeqPool, slot: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
-    if p.n_gdn > 0 { blood_serve.gpu.Accelerator.write_floats(p.at + slot * p.gdn_stride, Vec.filled(p.gdn_stride / 4, 0.0f32))? }
+    if p.n_gdn > 0 { blood_serve.gpu.Accelerator.zero(p.at + slot * p.gdn_stride, p.gdn_stride)? }
 }
 
 /// Per-pass token arrays on the GPU: `nmax` sequence numbers then `nmax` positions, u32 each.

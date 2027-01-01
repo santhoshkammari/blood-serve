@@ -35,7 +35,7 @@ The engine looks for the place in the earlier text that the answer seems to repe
 - **10,000 tok/s needs 16 users and repeating text.** One or four users do not reach it yet.
 - **The first token takes longer than the 1 ms goal.** The smallest passes alone take about 11 ms.
 - **The context is limited to 262,144 tokens, and one user with all of it needs about 80 GB of GPU memory.** More users need a smaller `--context`.
-- **A prompt is read from its start every time.** There is no prompt cache yet, so each turn of a long chat waits for the whole text again.
+- **The prompt cache holds one text for each user place.** Another chat in the same place replaces it, and the places do not share a system prompt yet.
 
 ## Long prompts over HTTP
 
@@ -47,6 +47,17 @@ One user of `serve --users 1 --context 262144`, one run each. Each prompt is a l
 | 12,059 | 1.4 s | 8,545 | 110 |
 | 53,838 | 6.5 s | 8,228 | 104 |
 | 260,806 | 42.7 s | 6,112 | 92 |
+
+## The next turn of a chat
+
+A place keeps the text of its last chat, and a new prompt continues from the last saved message that is the same. This is a chat of four turns over about 37,000 tokens with `serve --users 2 --context 262144`, one run with no other requests. Each answer was the same with and without the cache.
+
+| Turn | Prompt tokens | First token, cached | First token, not cached |
+|---:|---:|---:|---:|
+| 1 | 37,395 | 72 ms (asked again) | 4,410 ms |
+| 2 | 37,459 | 108 ms | 4,479 ms |
+| 3 | 37,521 | 108 ms | 4,495 ms |
+| 4 | 37,580 | 81 ms | 4,500 ms |
 
 ## vLLM on the same GPU
 

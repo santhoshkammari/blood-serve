@@ -25,4 +25,4 @@ blood build --release -o blood-serve
 ./blood-serve serve --model /path/to/Qwen4-35B-A3B --users 1 --context 262144    # OpenAI API on 127.0.0.1
 ```
 
-**Status:** early. `serve` has chat, completions, streaming and tool calls, with up to 262,144 tokens of context. Answers are always greedy (`temperature` is ignored), and there is no prompt cache yet. Next steps are in the [plan](PLAN.md), and reused code is credited in [THIRD_PARTY.md](THIRD_PARTY.md).
+**Status:** early. `serve` has chat, completions, streaming and tool calls, with up to 262,144 tokens of context. Answers are always greedy (`temperature` is ignored). The next turn of a chat reads only its new messages. Next steps are in the [plan](PLAN.md), and reused code is credited in [THIRD_PARTY.md](THIRD_PARTY.md).

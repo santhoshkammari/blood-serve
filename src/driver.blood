@@ -25,6 +25,8 @@ pub shareable extern service Driver {
     @indirect fn write(f: u64, to: u64, @ptr d: [u8], size: u64) -> i32;
     @indirect fn write_floats(f: u64, to: u64, @ptr d: [f32], size: u64) -> i32;
     @indirect fn write_numbers(f: u64, to: u64, @ptr d: [u32], size: u64) -> i32;
+    @indirect fn move_bytes(f: u64, to: u64, from: u64, size: u64) -> i32;
+    @indirect fn fill(f: u64, at: u64, value: u32, count: u64) -> i32;
     @indirect fn read_floats(f: u64, @ptr mut d: [f32], from: u64, size: u64) -> i32;
     @indirect fn launch(f: u64, program: u64, x: u32, y: u32, z: u32, tx: u32, ty: u32, tz: u32, shared: u32, stream: u64, args: u64, extra: u64) -> i32;
     /// Timing events, so a program's GPU time can be read without a wait after every one.
@@ -53,6 +55,8 @@ pub struct Cuda {
     release: u64,
     write: u64,
     read: u64,
+    move_bytes: u64,
+    fill: u64,
     launch: u64,
     finish: u64,
     ev_create: u64,
@@ -106,6 +110,7 @@ pub fn Cuda.open(programs: str) -> Cuda needs { Driver } fails { blood_serve.gpu
         name: std.text.from_utf8_lossy(name[..std.bytes.find_byte(name, 0, name.len(), 0)]), memory, context, set_context,
         reserve: found(library, c"cuMemAlloc_v2", "cuMemAlloc")?, release: found(library, c"cuMemFree_v2", "cuMemFree")?,
         write: found(library, c"cuMemcpyHtoD_v2", "cuMemcpyHtoD")?, read: found(library, c"cuMemcpyDtoH_v2", "cuMemcpyDtoH")?,
+        move_bytes: found(library, c"cuMemcpyDtoD_v2", "cuMemcpyDtoD")?, fill: found(library, c"cuMemsetD32_v2", "cuMemsetD32")?,
         launch: found(library, c"cuLaunchKernel", "cuLaunchKernel")?,
         finish: found(library, c"cuCtxSynchronize", "cuCtxSynchronize")?,
         ev_create: found(library, c"cuEventCreate", "cuEventCreate")?,
@@ -196,6 +201,14 @@ pub layer Nvidia(c: Cuda): blood_serve.gpu.Accelerator needs { Driver } {
         check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
         check("writing ${d.len()} numbers", Driver.write_numbers(c.write, at, d, d.len() * 4))?
     }
+    fn copy(to: u64, from: u64, bytes: u64) -> () fails { blood_serve.gpu.GpuError } {
+        check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
+        check("copying $bytes bytes", Driver.move_bytes(c.move_bytes, to, from, bytes))?
+    }
+    fn zero(at: u64, bytes: u64) -> () fails { blood_serve.gpu.GpuError } {
+        check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
+        check("zeroing $bytes bytes", Driver.fill(c.fill, at, 0, bytes / 4))?
+    }
     fn read_floats(mut d: [f32], at: u64) -> () fails { blood_serve.gpu.GpuError } {
         check("cuCtxSetCurrent", Driver.number(c.set_context, c.context))?
         check("cuCtxSynchronize", Driver.nothing(c.finish))?
@@ -234,6 +247,8 @@ pub layer Watched(t: Timer, move log: std.sync.Mutex<Vec<(str, u64, u64)>>): blo
     fn write(at: u64, d: [u8]) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.write(at, d)? }
     fn write_floats(at: u64, d: [f32]) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.write_floats(at, d)? }
     fn write_numbers(at: u64, d: [u32]) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.write_numbers(at, d)? }
+    fn copy(to: u64, from: u64, bytes: u64) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.copy(to, from, bytes)? }
+    fn zero(at: u64, bytes: u64) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.zero(at, bytes)? }
     fn read_floats(mut d: [f32], at: u64) -> () fails { blood_serve.gpu.GpuError } { blood_serve.gpu.Accelerator.read_floats(mut d, at)? }
     fn start(name: str, groups: (u64, u64), threads: (u64, u64), args: [u64]) -> () fails { blood_serve.gpu.GpuError } {
         if name == "report" {

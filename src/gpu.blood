@@ -13,6 +13,9 @@ pub shareable service Accelerator {
     fn write(at: u64, d: [u8]) -> () fails { blood_serve.gpu.GpuError }
     fn write_floats(at: u64, d: [f32]) -> () fails { blood_serve.gpu.GpuError }
     fn write_numbers(at: u64, d: [u32]) -> () fails { blood_serve.gpu.GpuError }
+    /// Copies inside the GPU's memory, and fills with zeroes (`bytes` a multiple of 4), both in turn with the programs.
+    fn copy(to: u64, from: u64, bytes: u64) -> () fails { blood_serve.gpu.GpuError }
+    fn zero(at: u64, bytes: u64) -> () fails { blood_serve.gpu.GpuError }
     /// Waits until everything started before is done.
     fn read_floats(mut d: [f32], at: u64) -> () fails { blood_serve.gpu.GpuError }
     /// Starts a program after those started before. Threads in a group share what they load.
@@ -29,6 +32,8 @@ pub layer Absent(): Accelerator {
     fn write(_at: u64, _d: [u8]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
     fn write_floats(_at: u64, _d: [f32]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
     fn write_numbers(_at: u64, _d: [u32]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
+    fn copy(_to: u64, _from: u64, _bytes: u64) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
+    fn zero(_at: u64, _bytes: u64) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
     fn read_floats(mut _d: [f32], _at: u64) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
     fn start(_name: str, _groups: (u64, u64), _threads: (u64, u64), _args: [u64]) -> () fails { blood_serve.gpu.GpuError } { fail missing() }
     fn scattered(_map: [u8]) -> () {}

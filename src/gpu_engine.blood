@@ -81,7 +81,22 @@ pub struct Engine {
     /// The next round has no drafts.
     priv plain: bool,
     pub copiers: Vec<blood_serve.copying.Copier>,
+    /// The prompt cache: states to go back to, `saves_each` for a slot, from `saves_at` on.
+    priv saves: Vec<Save>,
+    priv saves_at: u64,
+    priv saves_each: u64,
 }
+
+/// The state of a slot after the first `len` tokens of its text. The attention caches are by
+/// position, so they still have those tokens; only the recurrent state and the PLE ring, which
+/// change in place, need a copy. 0 tokens: nothing is saved here.
+struct Save {
+    len: u64,
+    ple: blood_serve.ple.State,
+}
+
+/// The shortest text worth a save: it costs the prompt a pass more.
+pub const LEAST_SAVED: u64 = 256
 
 /// The draft layer (MTP) on the device: its input side, its block, and its head, which has the
 /// table and the scratch of the model's own.
@@ -248,6 +263,7 @@ pub fn open_with(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers:
         hd, n_layers, pool, pass_buf, lens, ple_states, ple_rings, peak, layers, nmax, ctx,
         turns: Vec.filled(slots * 4, 0u32), turns_at, kept, passes: 0, drafter, drafts: DRAFTS, copies: 0, plain: false,
         copiers: fresh_copiers(slots),
+        saves: [], saves_at: 0, saves_each: 0,
         draft_lens: Vec.filled(slots, 0u64), guesses: Vec.filled(slots * DRAFTS, 0u32),
     }
 }
@@ -261,6 +277,7 @@ pub fn close(eng: Engine) needs { blood_serve.gpu.Accelerator } {
         for p in d.steps { blood_serve.gpustate.pass_free(p) }
     }
     blood_serve.gpu.Accelerator.release(eng.turns_at)
+    if eng.saves_each > 0 { blood_serve.gpu.Accelerator.release(eng.saves_at) }
     // The first is the first layer's own.
     for i in 1..eng.kept.len() { blood_serve.ptxgdn.free_rows(eng.kept[i]) }
     for l in eng.layers { blood_serve.gpu_model.free(l) }
@@ -284,12 +301,94 @@ pub fn gdn_index(phys: u64) -> u64 {
 /// context, so a later request that takes it starts clean, like a fresh sequence.
 pub fn reset_slot(mut eng: Engine, slot: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     blood_serve.gpustate.zero_slot(eng.pool, slot)?
-    blood_serve.gpu.Accelerator.write_floats(eng.ple_rings + slot * PLE_RING, Vec.filled(PLE_HIST, 0.0f32))?
+    blood_serve.gpu.Accelerator.zero(eng.ple_rings + slot * PLE_RING, PLE_RING)?
     eng.lens[slot] = 0
     eng.draft_lens[slot] = 0
+    for i in 0..eng.saves_each { eng.saves[slot * eng.saves_each + i].len = 0 }
     for i in 0..4 { eng.turns[slot * 4 + i] = 0 }
     eng.copiers[slot] = blood_serve.copying.start()
     eng.ple_states[slot] = blood_serve.ple.State.new()
+}
+
+/// Turns the prompt cache on, with `each` saves for a slot.
+pub fn keep_saves(mut eng: Engine, each: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let bytes = eng.lens.len() * each * (eng.pool.gdn_stride + PLE_RING)
+    eng.saves_at = blood_serve.gpu.Accelerator.reserve(bytes)?
+    eng.peak += bytes
+    eng.saves_each = each
+    for _ in 0..eng.lens.len() * each { eng.saves.push(Save { len: 0, ple: blood_serve.ple.State.new() }) }
+}
+
+/// The save of `slot` that holds the most of the prompt `toks`, or none. The token after the saved
+/// ones must be the same too, for the draft layer has seen it, and it leaves the pass one to run.
+priv fn best_save(eng: Engine, slot: u64, toks: [u32]) -> Option<u64> {
+    let text = eng.copiers[slot].text.view_of()
+    let most = if text.len() < toks.len() { text.len() } else { toks.len() }
+    let same: u64 = 0
+    while same < most && text[same] == toks[same] { same += 1 }
+    let best: Option<u64> = .None
+    let len: u64 = 0
+    for i in slot * eng.saves_each..(slot + 1) * eng.saves_each {
+        if eng.saves[i].len > len && eng.saves[i].len < same { best = .Some(i); len = eng.saves[i].len }
+    }
+    best
+}
+
+/// How many tokens of the prompt `toks` need not run in `slot`.
+pub fn cached(eng: Engine, slot: u64, toks: [u32]) -> u64 {
+    if best_save(eng, slot, toks) is .Some(i) { eng.saves[i].len } else { 0 }
+}
+
+priv fn save_at(eng: Engine, i: u64) -> u64 { eng.saves_at + i * (eng.pool.gdn_stride + PLE_RING) }
+
+/// Gets `slot` ready for `feed` with the prompt `toks`: back to its best save, or else empty.
+pub fn rewind(mut eng: Engine, slot: u64, toks: [u32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let i = if best_save(eng, slot, toks) is .Some(i) { i } else { return reset_slot(mut eng, slot)? }
+    let len = eng.saves[i].len
+    let at = save_at(eng, i)
+    blood_serve.gpu.Accelerator.copy(eng.pool.at + slot * eng.pool.gdn_stride, at, eng.pool.gdn_stride)?
+    blood_serve.gpu.Accelerator.copy(eng.ple_rings + slot * PLE_RING, at + eng.pool.gdn_stride, PLE_RING)?
+    eng.ple_states[slot] = eng.saves[i].ple.clone()
+    eng.lens[slot] = len
+    eng.draft_lens[slot] = len + 1
+    for k in 0..4 { eng.turns[slot * 4 + k] = 0 }
+    eng.copiers[slot] = blood_serve.copying.start()
+    eng.copiers[slot].text = toks[0..len + 1].to_vec()
+    // What the later saves hold is no longer this text.
+    for k in slot * eng.saves_each..(slot + 1) * eng.saves_each { if eng.saves[k].len > len { eng.saves[k].len = 0 } }
+}
+
+/// The answer in `slot` is complete. Its text and its saves stay, for `rewind`, but it has no next pass.
+pub fn leave(mut eng: Engine, slot: u64) { for i in 0..4 { eng.turns[slot * 4 + i] = 0 } }
+
+/// Saves the state of `slot`, which has no rows to repeat. If no place is free, the save that is
+/// closest after another one makes room, so that the others stay spread over the text.
+priv fn save(mut eng: Engine, slot: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let first = slot * eng.saves_each
+    let place = first
+    let least: u64 = 18446744073709551615
+    for i in first..first + eng.saves_each {
+        let len = eng.saves[i].len
+        if len == 0 { place = i; break }
+        let before: u64 = 0
+        for k in first..first + eng.saves_each { if eng.saves[k].len < len && eng.saves[k].len > before { before = eng.saves[k].len } }
+        if len - before < least { least = len - before; place = i }
+    }
+    let at = save_at(eng, place)
+    blood_serve.gpu.Accelerator.copy(at, eng.pool.at + slot * eng.pool.gdn_stride, eng.pool.gdn_stride)?
+    blood_serve.gpu.Accelerator.copy(at + eng.pool.gdn_stride, eng.ple_rings + slot * PLE_RING, PLE_RING)?
+    eng.saves[place] = Save { len: eng.lens[slot], ple: eng.ple_states[slot].clone() }
+}
+
+/// Where the state of a prompt is worth a save, in order: after its first message, which other
+/// chats may share, and before the answer it asks for. Both are where a message starts.
+priv fn marks(toks: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in LEAST_SAVED..toks.len() {
+        if toks[i] != blood_serve.tokenizer.IM_START_ID { continue }
+        if out.len() == 2 { out[1] = i } else { out.push(i) }
+    }
+    out
 }
 
 /// Starts one loaded layer over the pass's rows: layer 1's PLE first, then the layer itself.
@@ -492,18 +591,22 @@ pub fn prefill(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.M
     out
 }
 
-/// `prefill` for one new sequence with a prompt of any length, in passes of up to `chunk` tokens.
+/// `prefill` for one sequence with a prompt of any length, in passes of up to `chunk` tokens. The slot
+/// is empty or, after `rewind`, has the start of the prompt.
 /// The draft layer's row for a token needs the pass's row before it, so each pass also gives the
 /// draft layer the first token of the next one.
 pub fn feed(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, slot: u32, toks: [u32], chunk: u64) -> u32
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
-    if eng.lens[slot] > 0 { fail blood_serve.gpu.GpuError { why: "the slot has a text already" } }
+    let at = eng.lens[slot]
     let n = toks.len()
-    let at: u64 = 0
+    if at > 0 && (at >= n || eng.copiers[slot].text.len() != at + 1) { fail blood_serve.gpu.GpuError { why: "the slot has another text" } }
+    let stops = if eng.saves_each > 0 { marks(toks) } else { [] }
     let next: u32 = 0
     while at < n {
         let to = if at + chunk < n { at + chunk } else { n }
+        let stop = false
+        for k in stops { if k > at && k <= to { to = k; stop = true; break } }
         let (ids, _, _) = pass_rows(mut eng, files, m, Vec.filled(to - at, slot), toks[at..to], [])?
         let last = to == n
         next = if last { ids[to - at - 1] } else { toks[to] }
@@ -517,6 +620,7 @@ pub fn feed(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Mode
             eng.copiers[slot].text.push(token)
         }
         draft(mut eng, Vec.filled(rows.len(), slot), rows, from, if last { eng.drafts } else { 1 })?
+        if stop { save(mut eng, slot.to_u64())? }
         at = to
     }
     next

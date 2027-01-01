@@ -5,12 +5,15 @@ namespace blood_serve.gpu_serve
 /// The prompt tokens of a pass, and the most copied drafts a user gets in one.
 const CHUNK: u64 = 1024
 const COPIES: u64 = 255
+/// The saves of a slot for the prompt cache, 66 MB each.
+const SAVES: u64 = 4
 const NOBODY: u32 = 4294967295
 
 fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { .. } => {} } }
 
-/// The engine's part of a turn. `owner` has the request of each slot, and `last` its last token.
-fn work(mut eng: blood_serve.gpu_engine.Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, mut owner: Vec<u32>, mut last: Vec<u32>)
+/// The engine's part of a turn. `owner` has the request of each slot, `last` its last token, and `used`
+/// when a request last got it. A slot keeps its text after the answer, for the next prompt that starts the same.
+fn work(mut eng: blood_serve.gpu_engine.Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, mut owner: Vec<u32>, mut last: Vec<u32>, mut used: Vec<u64>)
     needs { blood_serve.engine.Desk, blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
     let slots = owner.len()
@@ -28,17 +31,31 @@ fn work(mut eng: blood_serve.gpu_engine.Engine, files: blood_serve.st.Files, m: 
                 if new[i].len() == 0 { continue }
                 last[s] = new[i][new[i].len() - 1]
                 if !blood_serve.engine.Desk.give(owner[s], new[i]) {
-                    blood_serve.gpu_engine.reset_slot(mut eng, s)?
+                    blood_serve.gpu_engine.leave(mut eng, s)
                     owner[s] = NOBODY
                 }
             }
         }
         if start {
-            for s in 0..slots {
-                if owner[s] != NOBODY { continue }
+            while true {
+                let free = false
+                for id in owner { if id == NOBODY { free = true } }
+                if !free { break }
                 let .Some((job, prompt)) = blood_serve.engine.Desk.pick() else { break }
+                // The slot that knows most of the prompt, and among equals the one not used for longest.
+                let s = slots
+                let most: u64 = 0
+                for i in 0..slots {
+                    if owner[i] != NOBODY { continue }
+                    let known = blood_serve.gpu_engine.cached(eng, i, prompt)
+                    if s == slots || known > most || known == most && used[i] < used[s] { s = i; most = known }
+                }
+                let newest: u64 = 0
+                for t in used { if t > newest { newest = t } }
+                used[s] = newest + 1
+                blood_serve.gpu_engine.rewind(mut eng, s, prompt)?
                 last[s] = blood_serve.gpu_engine.feed(mut eng, files, m, s.to_u32(), prompt, CHUNK)?
-                if blood_serve.engine.Desk.give(job, [last[s]]) { owner[s] = job } else { blood_serve.gpu_engine.reset_slot(mut eng, s)? }
+                if blood_serve.engine.Desk.give(job, [last[s]]) { owner[s] = job } else { blood_serve.gpu_engine.leave(mut eng, s) }
             }
         }
     }
@@ -60,6 +77,8 @@ pub fn serve(dir: str, port: u16, slots: u64, ctx: u64, rows: u64) -> u8
         eng.drafts = if slots >= 16 { 1 } else { 2 }
         let owner = Vec.filled(slots, NOBODY)
         let last = Vec.filled(slots, 0u32)
+        let used = Vec.filled(slots, 0u64)
+        blood_serve.gpu_engine.keep_saves(mut eng, SAVES)?
         provide { blood_serve.engine.Jobs(std.sync.Mutex.new(Vec.new())), blood_serve.engine.CpuCodec(tok) } {
             provide { blood_serve.engine.GpuEngine(ctx - room) } {
                 let .Some(listener) = blood_serve.http.bind(port)? else { fail blood_serve.gpu.GpuError { why: "cannot listen" } }
@@ -73,7 +92,7 @@ pub fn serve(dir: str, port: u16, slots: u64, ctx: u64, rows: u64) -> u8
                     let busy = blood_serve.engine.Desk.waits()
                     for id in owner { if id != NOBODY { busy = true } }
                     blood_serve.http.turn(mut web, mut poll, listener, mut ready, if busy { .Some(0) } else { .None })?
-                    work(mut eng, files, m, mut owner, mut last)?
+                    work(mut eng, files, m, mut owner, mut last, mut used)?
                 }
             }
         }
