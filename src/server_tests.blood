@@ -130,12 +130,12 @@ test "wire parsers read the OpenAI fields and refuse broken bodies" {
     match chat_ok("{not json") { .None => {}, .Some(_) => assert false }
     match chat_ok("{}") { .None => {}, .Some(_) => assert false }
 
-    let d = blood_serve.openai.sse_chat_delta("chatcmpl-1", "m", "He\"l")
+    let d = blood_serve.openai.sse_chat_delta("chatcmpl-1", "m", "content", "He\"l")
     assert std.text.contains(d, "data: {")
     assert std.text.contains(d, "\"delta\":{\"content\":\"He\\\"l\"}")
     assert std.text.contains(d, "\"finish_reason\":null")
     assert blood_serve.openai.sse_done() == "data: [DONE]\n\n"
-    let j = blood_serve.openai.chat_response_json("chatcmpl-1", "m", "He", "stop", blood_serve.openai.usage_new(2, 5))
+    let j = blood_serve.openai.chat_response_json("chatcmpl-1", "m", "", "He", [], "stop", blood_serve.openai.usage_new(2, 5))
     assert std.text.contains(j, "\"content\":\"He\"")
     assert std.text.contains(j, "\"finish_reason\":\"stop\"")
     assert std.text.contains(j, "\"completion_tokens\":5")
@@ -147,11 +147,13 @@ test "fake engine emits Hello, is capped by max_tokens, refuses an empty prompt"
     provide { blood_serve.engine.FakeEngine, blood_serve.engine.FakeCodec } {
         let sess = blood_serve.engine.Engine.start(blood_serve.engine.GenRequest { prompt_ids: [72u32].to_vec(), max_tokens: 99, temperature: 0.0 }) ?
         let text = ""
+        // One decode state per request, exactly as the server's Conn carries it.
+        let dec = blood_serve.engine.DecodeState.new()
         loop {
             match blood_serve.engine.Engine.next(mut sess) ? {
-                blood_serve.engine.GenStep.Token { id } => text = "${text}${blood_serve.engine.Codec.decode(id)}",
+                blood_serve.engine.GenStep.Token { id } => text = "${text}${blood_serve.engine.Codec.decode(mut dec, id)}",
                 blood_serve.engine.GenStep.Eos => break,
-                blood_serve.engine.GenStep.Length => break,
+                blood_serve.engine.GenStep.Length | blood_serve.engine.GenStep.Wait => break,
             }
         }
         assert text == "Hello"

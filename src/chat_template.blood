@@ -80,13 +80,21 @@ pub fn resolve_effort(options: ChatOptions) -> ReasoningEffort fails { TemplateE
     }
 }
 
+const TOOLS_BEFORE: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+const TOOLS_AFTER: str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+const TOOLS_EXAMPLE: str = "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n"
+
 priv fn push_tools_block(mut out: std.bytes.Bytes, tools: [ToolSpec]) {
-    out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+    out.push_str("\n\n")
+    out.push_str(TOOLS_BEFORE)
     for i in 0u64..tools.len() {
         out.push_str(tools[i].raw_json)
         out.push_byte(10u8)
     }
-    out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>")
+    out.push_str(TOOLS_AFTER)
+    out.push_str("<tool_call>\n")
+    out.push_str(TOOLS_EXAMPLE)
+    out.push_str("</tool_call>")
 }
 
 priv fn push_tool_calls_text(mut out: std.bytes.Bytes, calls: [ToolCall]) {
@@ -277,10 +285,21 @@ pub fn encode_chat(
     sys_hdr.push_str("system\nReasoning effort is set to ")
     sys_hdr.push_str(effort.as_str())
     sys_hdr.push_str(".")
-    if tools.len() > 0u64 {
-        push_tools_block(mut sys_hdr, tools)
-    }
     tok.encode_into(sys_hdr.to_str() ?? "", false, mut ids)?
+    if tools.len() > 0u64 {
+        // In the pieces of the model's own encoder, because a token never spans two of them.
+        tok.encode_into("\n\n", false, mut ids)?
+        tok.encode_into(TOOLS_BEFORE, false, mut ids)?
+        for i in 0u64..tools.len() {
+            tok.encode_into(tools[i].raw_json, false, mut ids)?
+            tok.encode_into("\n", false, mut ids)?
+        }
+        tok.encode_into(TOOLS_AFTER, false, mut ids)?
+        ids.push(tc_open)
+        tok.encode_into("\n", false, mut ids)?
+        tok.encode_into(TOOLS_EXAMPLE, false, mut ids)?
+        ids.push(tc_close)
+    }
     ids.push(im_end)
     tok.encode_into("\n", false, mut ids)?
 
@@ -328,7 +347,8 @@ pub fn encode_chat(
                     let tc: view ToolCall = tcs[k]
                     ids.push(tc_open)
                     let call_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
-                    call_body.push_str("\n<function=")
+                    tok.encode_into("\n", false, mut ids)?
+                    call_body.push_str("<function=")
                     call_body.push_str(tc.name)
                     call_body.push_str(">\n")
                     for j in 0u64..tc.arguments.len() {

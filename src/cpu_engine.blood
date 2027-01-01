@@ -31,16 +31,36 @@ namespace blood_serve.engine
 
 /// One running generation: its decode cache plus bookkeeping. `feed` is the token the next
 /// decode pass feeds (after `start`, the first generated token); `first` is that first token,
-/// computed from the prefill logits and held until the first `next`; `done` is the
-/// cancel/completed tombstone (slots are never reused, so a session index stays valid for the
-/// server's lifetime).
+/// computed from the prefill logits and held until the first `next`. `state` is `.None` once
+/// the slot is released (generation done or cancelled): the cache memory is dropped then, and
+/// `start` reuses the slot for the next request, so a long-lived server does not grow the vec
+/// without bound. A session's index is only ever asked about while its generation is live —
+/// the server stops asking after a terminal step and cancels at most once — so a reused index
+/// can never be read by an older session.
 pub struct Running {
-    pub state: blood_serve.q4.State,
+    pub state: Option<blood_serve.q4.State>,
     pub feed: u32,
     pub first: u32,
     pub emitted: u64,
     pub limit: u64,
     pub done: bool,
+}
+
+/// Releases a slot: takes its cache out (dropped here, freeing the memory) and marks it done
+/// so `start` can reuse it. Idempotent — a second release sees `.None` and frees nothing.
+priv fn release(mut c: Vec<Running>, idx: u64) {
+    let taken: Option<blood_serve.q4.State> = std.mem.replace(mut c[idx].state, .None)
+    let _ = taken
+    c[idx].done = true
+}
+
+/// The index of the first released (done) slot, or none when every slot is live.
+priv fn first_done(mut c: Vec<Running>) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= c.len() { break .None }
+        if c[i].done { break .Some(i) }
+        continue(i + 1)
+    }
 }
 
 /// First-max argmax, same tie-break as qwen4's private `greedy`.
@@ -82,9 +102,13 @@ pub layer CpuEngine(move sessions: std.sync.Mutex<Vec<Running>>, move dir: str, 
                 let lg = Vec.filled(model.vocab, 0.0f32)
                 blood_serve.q4.logits(model, mut st, x[x.len() - wide..x.len()], mut lg, workers)
                 let first = argmax(lg.view_of())
-                c.push(Running { state: st, feed: first, first: first, emitted: 0, limit: req.max_tokens, done: blood_serve.tokenizer.is_stop_token(first) })
-                let idx = (c.len() - 1).to_u32()
-                Session { pending: [idx].to_vec(), limit: req.max_tokens, emitted: 0 }
+                // Reuse a released slot when there is one, so the vec stays about as long as
+                // the number of concurrent generations; otherwise append.
+                let live: Running = Running { state: .Some(st), feed: first, first: first, emitted: 0, limit: req.max_tokens, done: blood_serve.tokenizer.is_stop_token(first) }
+                let idx: u64 = first_done(mut c) ?? c.len()
+                if idx < c.len() { c[idx] = live } else { c.push(live) }
+                let slot = idx.to_u32()
+                Session { pending: [slot].to_vec(), limit: req.max_tokens, emitted: 0 }
             } }
             .Some(s)
         } catch { _ => .None }
@@ -114,11 +138,11 @@ pub layer CpuEngine(move sessions: std.sync.Mutex<Vec<Running>>, move dir: str, 
                     // no forward pass. `feed` already holds it for the next decode pass.
                     let id = c[idx].first
                     if blood_serve.tokenizer.is_stop_token(id) {
-                        c[idx].done = true
+                        release(mut c, idx)
                         .Some((.Eos, c[idx].emitted))
                     } else {
                         c[idx].emitted = 1
-                        if c[idx].limit <= 1 { c[idx].done = true }
+                        if c[idx].limit <= 1 { release(mut c, idx) }
                         .Some((.Token { id }, 1u64))
                     }
                 }
@@ -128,20 +152,31 @@ pub layer CpuEngine(move sessions: std.sync.Mutex<Vec<Running>>, move dir: str, 
                     let slots = model.blocks.len()
                     let wide = model.embed * model.streams
                     let cur: [u32] = [c[idx].feed]
-                    let xc = blood_serve.bind.start(files, cur, model.embd, model.embed, model.streams)?
-                    for i in 0..slots { blood_serve.q4.block(files, model, mut c[idx].state, i, i, cur, mut xc, workers)? }
-                    let lg = Vec.filled(model.vocab, 0.0f32)
-                    blood_serve.q4.logits(model, mut c[idx].state, xc[xc.len() - wide..xc.len()], mut lg, workers)
-                    let id = argmax(lg.view_of())
-                    c[idx].feed = id
-                    c[idx].emitted = c[idx].emitted + 1
-                    if blood_serve.tokenizer.is_stop_token(id) {
-                        c[idx].done = true
-                        .Some((.Eos, c[idx].emitted))
-                    } else {
-                        if c[idx].emitted >= c[idx].limit { c[idx].done = true }
-                        .Some((.Token { id }, c[idx].emitted))
+                    // Take the cache out of the slot for the pass. A pass that fails with `?`
+                    // drops it (the memory is freed) and leaves the slot `.None`; the session
+                    // is dead either way, and the `.None` arm below marks it for reuse.
+                    let moved: Option<blood_serve.q4.State> = std.mem.replace(mut c[idx].state, .None)
+                    let out: Option<(GenStep, u64)> = match move moved {
+                        .Some(st) => {
+                            let xc = blood_serve.bind.start(files, cur, model.embd, model.embed, model.streams)?
+                            for i in 0..slots { blood_serve.q4.block(files, model, mut st, i, i, cur, mut xc, workers)? }
+                            let lg = Vec.filled(model.vocab, 0.0f32)
+                            blood_serve.q4.logits(model, mut st, xc[xc.len() - wide..xc.len()], mut lg, workers)
+                            let id = argmax(lg.view_of())
+                            c[idx].feed = id
+                            c[idx].emitted = c[idx].emitted + 1
+                            if blood_serve.tokenizer.is_stop_token(id) {
+                                release(mut c, idx)
+                                .Some((.Eos, c[idx].emitted))
+                            } else {
+                                if c[idx].emitted >= c[idx].limit { release(mut c, idx) }
+                                else { c[idx].state = .Some(st) }
+                                .Some((.Token { id }, c[idx].emitted))
+                            }
+                        },
+                        .None => { c[idx].done = true; .None },
                     }
+                    out
                 }
             } }
         } catch { _ => .None }
@@ -150,23 +185,57 @@ pub layer CpuEngine(move sessions: std.sync.Mutex<Vec<Running>>, move dir: str, 
         step
     }
 
+    fn ready(session: Session) -> bool { false }
+
     fn cancel(session: Session) {
         if session.pending.len() == 0 { return }
         let idx: u64 = session.pending[0].to_u64()
-        sessions.with { mut c => { if idx < c.len() { c[idx].done = true } } }
+        // Release the slot: the cache memory is freed and `start` can reuse the index. The
+        // server cancels at most once per session and never asks again afterwards, so a later
+        // request reusing the index is never confused with this session.
+        sessions.with { mut c => { if idx < c.len() { release(mut c, idx) } } }
     }
 }
 
-/// The real codec: the checkpoint's own Qwen4 tokenizer. Encode is plain BPE over the raw text
-/// (no chat template: the server's `/v1/chat/completions` path runs `openai.chat_text`, which
-/// only concatenates message contents, before encoding). Decode is the incremental UTF-8
-/// decoder, so a token that splits a multi-byte character is held to the next one.
-pub layer CpuCodec(move tok: blood_serve.tokenizer.Tokenizer, move dec: std.sync.Mutex<blood_serve.tokenizer.StreamingDecoder>): Codec {
+/// The real codec: the checkpoint's own Qwen4 tokenizer. `encode` is plain BPE over the raw
+/// text. `encode_chat` applies the model's chat template in Blood (`chat_template.blood`,
+/// following the checkpoint's `tokenizer-compat/chat_template.jinja`): control tokens are
+/// emitted as special token ids and message text is encoded with specials off (anti-injection),
+/// so the ids equal the vLLM server's for the same messages. Decode carries one `DecodeState`
+/// per request (the server's `Conn` field), so half a character of one request can never leak
+/// into another's stream; `flush` answers the incomplete tail at end of stream.
+pub layer CpuCodec(move tok: blood_serve.tokenizer.Tokenizer): Codec {
     fn encode(text: str) -> Vec<u32> fails { EngineError } {
         blood_serve.tokenizer.Tokenizer.encode(tok, text, false) catch { _ => fail .Internal }
     }
 
-    fn decode(id: u32) -> str {
-        dec.with { mut d => blood_serve.tokenizer.StreamingDecoder.push(mut d, tok, id, false) }
+    fn encode_chat(messages: [blood_serve.openai.ChatMessage], tools: [blood_serve.tokenizer.ToolSpec], options: blood_serve.tokenizer.ChatOptions) -> Vec<u32> fails { EngineError } {
+        // `parse_chat` already rejected every role outside these five, so the fall-through
+        // can only be "tool". The content is cloned out of the element: a slice element's
+        // owned fields cannot move out (`messages[i].content` would be a move).
+        let tmsgs: Vec<blood_serve.tokenizer.ChatMessage> = Vec.new()
+        for i in 0..messages.len() {
+            let role: blood_serve.tokenizer.Role = if messages[i].role == "system" { .System }
+                else if messages[i].role == "developer" { .Developer }
+                else if messages[i].role == "user" { .User }
+                else if messages[i].role == "assistant" { .Assistant }
+                else { .Tool }
+            tmsgs.push(blood_serve.tokenizer.ChatMessage {
+                role,
+                content: messages[i].content.clone(),
+                reasoning: messages[i].reasoning.clone(),
+                tool_calls: messages[i].tool_calls.clone(),
+                tool_call_id: messages[i].tool_call_id.clone(),
+            })
+        }
+        blood_serve.tokenizer.encode_chat(tok, tmsgs.view_of(), tools, options) catch { _ => fail .BadInput }
+    }
+
+    fn decode(mut state: DecodeState, id: u32) -> str {
+        blood_serve.tokenizer.StreamingDecoder.push(mut state.inner, tok, id, false)
+    }
+
+    fn flush(mut state: DecodeState) -> str {
+        blood_serve.tokenizer.StreamingDecoder.flush(mut state.inner)
     }
 }

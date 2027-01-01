@@ -7,8 +7,9 @@ namespace blood_serve.openai
 /// Model id reported by /health, /v1/models and echoed when the client sends none.
 pub const DEFAULT_MODEL: str = "qwen4-35b-a3b"
 
-/// Default generation cap when the client sends no max_tokens / max_completion_tokens.
+/// The most tokens of a completion when the client sends no limit. A chat answer then has the rest of the context.
 pub const DEFAULT_MAX_TOKENS: u64 = 256
+const NO_LIMIT: u64 = 1099511627776
 
 @derive(Copy, std.Show)
 pub enum ParseError {
@@ -20,12 +21,18 @@ pub enum ParseError {
 
 pub struct ChatMessage {
     pub role: str,
-    pub content: str,
+    pub content: str = "",
+    pub reasoning: str = "",
+    pub tool_calls: Vec<blood_serve.tokenizer.ToolCall> = [],
+    pub tool_call_id: str = "",
 }
 
 pub struct ChatRequest {
     pub model: str,
     pub messages: Vec<ChatMessage>,
+    /// The tools the model may call; none if `tool_choice` is "none".
+    pub tools: Vec<blood_serve.tokenizer.ToolSpec>,
+    pub options: blood_serve.tokenizer.ChatOptions,
     pub stream: bool,
     pub max_tokens: u64,
     pub temperature: f64,
@@ -83,6 +90,10 @@ pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
             out.push_str("\\r")
         } else if b == 9 {
             out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
         } else if b < 32 {
             out.push_str("\\u00")
             out.push_byte(hex_digit((b >> 4) & 15))
@@ -108,10 +119,10 @@ fn push_usage(mut out: std.bytes.Bytes, u: Usage) {
 // Request parsers (std.json.Cursor)
 // ---------------------------------------------------------------------------
 
-fn parse_max_tokens(cur: std.json.Cursor) -> u64 fails { ParseError, std.json.Bad } {
+fn parse_max_tokens(cur: std.json.Cursor, other: u64) -> u64 fails { ParseError, std.json.Bad } {
     let a = cur.opt_u64("max_tokens")?
     let b = cur.opt_u64("max_completion_tokens")?
-    let n = b ?? (a ?? DEFAULT_MAX_TOKENS)
+    let n = b ?? (a ?? other)
     if n == 0 { fail .Malformed }
     n
 }
@@ -161,17 +172,110 @@ fn parse_role(move s: str) -> str fails { ParseError } {
     fail .Malformed
 }
 
+/// A message's `content`, or another field with text: a string, nothing, or a list of text parts.
+fn parse_text(m: std.json.Cursor, field: str) -> str fails { ParseError, std.json.Bad } {
+    let .Some(c) = m.opt_field(field)? else { return "" }
+    let kind = c.kind()?
+    if kind == .Str { return c.as_str()? }
+    if kind == .Null { return "" }
+    if kind != .Array { fail .Malformed }
+    let out = ""
+    loop {
+        let .Some(part) = c.next_elem()? else { break }
+        if part.kind()? != .Object || part.str_or("type", "")? != "text" { fail .Malformed }
+        out.push(part.str_or("text", "")?)
+    }
+    out
+}
+
+/// The thinking settings, in `chat_template_kwargs` as for vLLM, or beside `messages`.
+fn parse_options(cur: std.json.Cursor) -> blood_serve.tokenizer.ChatOptions fails { ParseError, std.json.Bad } {
+    let options = blood_serve.tokenizer.ChatOptions {}
+    read_options(cur, mut options)?
+    if cur.opt_field("chat_template_kwargs")? is .Some(c) { if c.kind()? == .Object { read_options(c, mut options)? } }
+    options
+}
+
+fn read_options(c: std.json.Cursor, mut options: blood_serve.tokenizer.ChatOptions) fails { ParseError, std.json.Bad } {
+    if c.opt_bool("enable_thinking")? is .Some(on) { options.enable_thinking = .Some(on) }
+    if c.opt_bool("thinking")? is .Some(on) { options.enable_thinking = .Some(on) }
+    if c.opt_str("reasoning_effort")? is .Some(e) {
+        options.reasoning_effort = .Some(
+            if e == "none" || e == "off" { .Off }
+            else if e == "minimal" || e == "low" { .Low }
+            else if e == "medium" || e == "high" { .High }
+            else if e == "xhigh" || e == "max" { .XHigh }
+            else { fail .Malformed })
+    }
+}
+
+/// The tools as the model reads them. A tool without the wrapper `{"type": "function", ..}` gets it.
+fn parse_tools(cur: std.json.Cursor) -> Vec<blood_serve.tokenizer.ToolSpec> fails { ParseError, std.json.Bad } {
+    let out: Vec<blood_serve.tokenizer.ToolSpec> = []
+    if cur.opt_field("tool_choice")? is .Some(choice) { if choice.kind()? == .Str { if choice.as_str()? == "none" { return out } } }
+    let .Some(tools) = cur.opt_field("tools")? else { return out }
+    if tools.kind()? == .Null { return out }
+    if tools.kind()? != .Array { fail .Malformed }
+    loop {
+        let .Some(t) = tools.next_elem()? else { break }
+        if t.kind()? != .Object { fail .Malformed }
+        let wrapped = t.opt_field("function")? is .Some(_)
+        let whole = wrapped && t.str_or("type", "")? == "function"
+        let f = if wrapped { t.field("function")? } else { t }
+        if f.str_or("name", "")? == "" { fail .Malformed }
+        let text = blood_serve.tool_calls.spaced(if whole { t } else { f })?
+        out.push(blood_serve.tokenizer.ToolSpec { raw_json: if whole { text } else { "{\"type\": \"function\", \"function\": $text}" } })
+    }
+    out
+}
+
+/// The calls of an earlier answer. `arguments` is an object, or the JSON text of one.
+fn parse_tool_calls(m: std.json.Cursor) -> Vec<blood_serve.tokenizer.ToolCall> fails { ParseError, std.json.Bad } {
+    let out: Vec<blood_serve.tokenizer.ToolCall> = []
+    let .Some(calls) = m.opt_field("tool_calls")? else { return out }
+    if calls.kind()? == .Null { return out }
+    if calls.kind()? != .Array { fail .Malformed }
+    loop {
+        let .Some(call) = calls.next_elem()? else { break }
+        let f = call.field("function")?
+        let arguments: Vec<(str, str)> = []
+        if f.opt_field("arguments")? is .Some(a) {
+            if a.kind()? == .Str {
+                let text = a.as_str()?.trim()
+                if text.len() > 0 { arguments = parse_arguments(text)? }
+            } else if a.kind()? == .Object { arguments = parse_arguments(blood_serve.tool_calls.spaced(a)?)? }
+        }
+        out.push(blood_serve.tokenizer.ToolCall { id: call.str_or("id", "")?, name: f.str_or("name", "")?, arguments })
+    }
+    out
+}
+
+/// The members of a JSON object, a string without its quotes and any other value as JSON.
+fn parse_arguments(text: str) -> Vec<(str, str)> fails { ParseError, std.json.Bad } {
+    let raw = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(raw.view_of())
+    if c.kind()? != .Object { fail .Malformed }
+    let out: Vec<(str, str)> = []
+    loop {
+        let .Some(f) = c.next_field()? else { break }
+        out.push((f.key_str()?, if f.value.kind()? == .Str { f.value.as_str()? } else { blood_serve.tool_calls.spaced(f.value)? }))
+    }
+    out
+}
+
 pub fn parse_chat(body: str) -> ChatRequest fails { ParseError, std.json.Bad } {
     let raw: Vec<u8> = std.bytes.of_str(body)
     let cur = std.json.Cursor.new(raw.view_of())
     if cur.kind()? != .Object { fail .Malformed }
     let model = cur.str_or("model", DEFAULT_MODEL)?
     let stream = cur.bool_or("stream", false)?
-    let max_tokens = parse_max_tokens(cur)?
+    let max_tokens = parse_max_tokens(cur, NO_LIMIT)?
     let temperature = parse_temperature(cur)?
     parse_n(cur)?
     let stop = parse_stop(cur)?
     let include_usage = parse_include_usage(cur)?
+    let options = parse_options(cur)?
+    let tools = parse_tools(cur)?
     let mc = cur.field("messages")?
     if mc.kind()? != .Array { fail .Malformed }
     let messages: Vec<ChatMessage> = Vec.new()
@@ -179,13 +283,16 @@ pub fn parse_chat(body: str) -> ChatRequest fails { ParseError, std.json.Bad } {
         let .Some(m) = mc.next_elem()? else { break }
         if m.kind()? != .Object { fail .Malformed }
         let role = parse_role(m.str_or("role", "")?)?
-        let content = m.str_or("content", "")?
-        messages.push(ChatMessage { role, content })
+        let reasoning = parse_text(m, "reasoning_content")?
+        if reasoning.len() == 0 { reasoning = parse_text(m, "reasoning")? }
+        messages.push(ChatMessage { role, content: parse_text(m, "content")?, reasoning, tool_calls: parse_tool_calls(m)?, tool_call_id: m.opt_str("tool_call_id")? ?? "" })
     }
     if messages.len() == 0 { fail .Missing }
     ChatRequest {
         model,
         messages,
+        tools,
+        options,
         stream,
         max_tokens,
         temperature,
@@ -200,7 +307,7 @@ pub fn parse_completion(body: str) -> CompletionRequest fails { ParseError, std.
     if cur.kind()? != .Object { fail .Malformed }
     let model = cur.str_or("model", DEFAULT_MODEL)?
     let stream = cur.bool_or("stream", false)?
-    let max_tokens = parse_max_tokens(cur)?
+    let max_tokens = parse_max_tokens(cur, DEFAULT_MAX_TOKENS)?
     let temperature = parse_temperature(cur)?
     parse_n(cur)?
     let stop = parse_stop(cur)?
@@ -240,15 +347,11 @@ pub fn parse_completion(body: str) -> CompletionRequest fails { ParseError, std.
     }
 }
 
-/// The prompt text of a chat request: message contents joined. v0.2 has no chat template;
-/// the tokenizer layer adds one when it lands.
-pub fn chat_text(msgs: [ChatMessage]) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..msgs.len() {
-        out.push_str(msgs[i].content)
-    }
-    out.into_str_lossy()
-}
+// The chat prompt of a chat request is NOT built here: `openai.chat_text` used to join the
+// message contents, which gave the model the wrong tokens. The chat path now calls
+// `Codec.encode_chat` (http.blood `start_generation`), which applies the model's chat
+// template in Blood (src/chat_template.blood) and encodes special tokens as special ids.
+// `blood_serve.openai.ChatMessage` is the message type that service takes.
 
 // ---------------------------------------------------------------------------
 // Response builders
@@ -280,14 +383,40 @@ pub fn models_json(model: str) -> str {
     out.into_str_lossy()
 }
 
-pub fn chat_response_json(id: str, model: str, content: str, finish: str, u: Usage) -> str {
+/// One call in `tool_calls`; a stream also numbers it. The ids are those of the answer and the number.
+fn push_tool_call(mut out: std.bytes.Bytes, id: str, number: u64, call: blood_serve.tool_calls.Call, stream: bool) {
+    out.push_str("{")
+    if stream { out.push_str("\"index\":$number,") }
+    out.push_str("\"id\":")
+    push_json_str(mut out, "call_${id}_$number")
+    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    push_json_str(mut out, call.name)
+    out.push_str(",\"arguments\":")
+    push_json_str(mut out, call.arguments)
+    out.push_str("}}")
+}
+
+/// `reasoning` is the text of the think block, empty if there is none.
+pub fn chat_response_json(id: str, model: str, reasoning: str, content: str, calls: [blood_serve.tool_calls.Call], finish: str, u: Usage) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"id\":")
     push_json_str(mut out, id)
     out.push_str(",\"object\":\"chat.completion\",\"model\":")
     push_json_str(mut out, model)
     out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
-    push_json_str(mut out, content)
+    if content.len() == 0 && calls.len() > 0 { out.push_str("null") } else { push_json_str(mut out, content) }
+    if reasoning.len() > 0 {
+        out.push_str(",\"reasoning_content\":")
+        push_json_str(mut out, reasoning)
+    }
+    if calls.len() > 0 {
+        out.push_str(",\"tool_calls\":[")
+        for i in 0..calls.len() {
+            if i > 0 { out.push_str(",") }
+            push_tool_call(mut out, id, i, calls[i], false)
+        }
+        out.push_str("]")
+    }
     out.push_str("},\"finish_reason\":")
     push_json_str(mut out, finish)
     out.push_str("}]")
@@ -340,14 +469,24 @@ pub fn sse_chat_role(id: str, model: str) -> str {
     sse_frame(out.into_str_lossy())
 }
 
-/// Chat stream: one content delta.
-pub fn sse_chat_delta(id: str, model: str, content: str) -> str {
+/// Chat stream: one piece of `field`, which is `content` or `reasoning_content`.
+pub fn sse_chat_delta(id: str, model: str, field: str, content: str) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     chunk_head(mut out, id, model, "chat.completion.chunk")
-    out.push_str("{\"index\":0,\"delta\":{\"content\":")
+    out.push_str("{\"index\":0,\"delta\":{\"$field\":")
     push_json_str(mut out, content)
     out.push_str("},\"finish_reason\":null}")
     out.push_str("]}")
+    sse_frame(out.into_str_lossy())
+}
+
+/// Chat stream: one whole tool call.
+pub fn sse_chat_call(id: str, model: str, number: u64, call: blood_serve.tool_calls.Call) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    chunk_head(mut out, id, model, "chat.completion.chunk")
+    out.push_str("{\"index\":0,\"delta\":{\"tool_calls\":[")
+    push_tool_call(mut out, id, number, call, true)
+    out.push_str("]},\"finish_reason\":null}]}")
     sse_frame(out.into_str_lossy())
 }
 

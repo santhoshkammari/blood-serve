@@ -33,6 +33,8 @@ pub enum GenStep {
     Eos,
     /// `max_tokens` was reached: OpenAI finish_reason "length".
     Length,
+    /// No token yet: ask again later.
+    Wait,
 }
 
 /// A running generation. The fields are the engine's own state; the server only passes the
@@ -54,14 +56,35 @@ pub service Engine {
     fn start(req: GenRequest) -> Session fails { EngineError }
     /// Receive the next token id. One call per token; `Length` when `max_tokens` is hit.
     fn next(mut session: Session) -> GenStep fails { EngineError }
+    /// If `next` has something at once. An engine that computes a token inside `next` says no.
+    fn ready(session: Session) -> bool
     /// Give up on a session (client gone or a stop sequence matched).
     fn cancel(session: Session)
 }
 
+/// Incremental UTF-8 decode state: bytes of a character split across tokens wait here until the
+/// rest arrives. ONE of these belongs to EACH running request (a `Conn` field), never to the
+/// codec layer: a process-wide decoder would leak half a character of one request into another.
+/// The codec service takes it by `mut`, fills it and answers with the text now complete.
+pub struct DecodeState {
+    pub inner: blood_serve.tokenizer.StreamingDecoder,
+}
+
+pub fn DecodeState.new() -> DecodeState {
+    DecodeState { inner: blood_serve.tokenizer.StreamingDecoder.new() }
+}
+
 /// Text <-> token ids. The server encodes the prompt text and decodes each generated token.
+/// `decode` carries one `DecodeState` per request; `flush` answers whatever incomplete
+/// character is left when the request ends.
 pub service Codec {
     fn encode(text: str) -> Vec<u32> fails { EngineError }
-    fn decode(id: u32) -> str
+    /// A chat request: the model's chat template applied in Blood, special tokens encoded as
+    /// special token ids, message text encoded with specials off (anti-injection), so the ids
+    /// equal the vLLM server's for the same messages. `tools` are those the model may call.
+    fn encode_chat(messages: [blood_serve.openai.ChatMessage], tools: [blood_serve.tokenizer.ToolSpec], options: blood_serve.tokenizer.ChatOptions) -> Vec<u32> fails { EngineError }
+    fn decode(mut state: DecodeState, id: u32) -> str
+    fn flush(mut state: DecodeState) -> str
 }
 
 /// Test fake: always emits "Hello" (ids 72 101 108 108 111), at most `max_tokens` of them.
@@ -86,11 +109,15 @@ pub layer FakeEngine: Engine {
         .Token { id }
     }
 
+    fn ready(session: Session) -> bool { false }
+
     fn cancel(session: Session) {}
 }
 
 /// Test-only codec: every ASCII byte of the text is one token id, and back again. Bytes
 /// outside printable ASCII are dropped by encode and decode to "" so nothing breaks.
+/// `encode_chat` has no template here: the test fake just joins the contents, so the server
+/// tests keep pinning wire behaviour, not the model's prompt shape.
 pub layer FakeCodec: Codec {
     fn encode(text: str) -> Vec<u32> fails { EngineError } {
         let out: Vec<u32> = Vec.new()
@@ -101,10 +128,24 @@ pub layer FakeCodec: Codec {
         out
     }
 
-    fn decode(id: u32) -> str {
+    fn encode_chat(messages: [blood_serve.openai.ChatMessage], tools: [blood_serve.tokenizer.ToolSpec], options: blood_serve.tokenizer.ChatOptions) -> Vec<u32> fails { EngineError } {
+        let out: Vec<u32> = Vec.new()
+        for i in 0..messages.len() {
+            let c = messages[i].content
+            for j in 0..c.len() {
+                let b = c.byte(j)
+                if b >= 32 && b < 127 { out.push(b.to_u32()) }
+            }
+        }
+        out
+    }
+
+    fn decode(mut state: DecodeState, id: u32) -> str {
         if id == 0 || id >= 127 { return "" }
         let b = std.bytes.Bytes.with_capacity(1)
         b.push_byte(id.to_u8())
         b.into_str_lossy()
     }
+
+    fn flush(mut state: DecodeState) -> str { "" }
 }

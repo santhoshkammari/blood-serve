@@ -1,0 +1,132 @@
+/// The requests between the web side and the GPU engine, which take turns on one thread: the web side
+/// adds a request and takes its tokens, and the engine's loop picks up waiting requests and gives tokens.
+namespace blood_serve.engine
+
+const WAITING: u8 = 0
+const RUNNING: u8 = 1
+/// All tokens are given, though the client may not have them yet.
+const ENDED: u8 = 2
+/// The client left while the engine had the request.
+const GONE: u8 = 3
+const FREE: u8 = 4
+
+pub struct Job {
+    prompt: Vec<u32>,
+    limit: u64,
+    out: Vec<u32>,
+    read: u64,
+    state: u8,
+    stopped: bool,
+    /// The order of arrival.
+    ticket: u64,
+}
+
+pub service Desk {
+    fn add(prompt: Vec<u32>, limit: u64) -> u32
+    fn take(job: u32) -> GenStep fails { EngineError }
+    fn more(job: u32) -> bool
+    fn leave(job: u32)
+    /// The request that waits longest, which then runs.
+    fn pick() -> Option<(u32, Vec<u32>)>
+    fn waits() -> bool
+    /// Adds tokens up to a stop token or the limit. False if the request needs no more.
+    fn give(job: u32, ids: [u32]) -> bool
+}
+
+pub layer Jobs(move all: std.sync.Mutex<Vec<Job>>): Desk {
+    fn add(prompt: Vec<u32>, limit: u64) -> u32 {
+        all.with { mut jobs => {
+            let at = jobs.len()
+            let ticket: u64 = 0
+            for i in 0..jobs.len() {
+                if jobs[i].state == FREE { at = i }
+                if jobs[i].ticket >= ticket { ticket = jobs[i].ticket + 1 }
+            }
+            let job = Job { prompt: prompt.clone(), limit, out: [], read: 0, state: WAITING, stopped: false, ticket }
+            if at < jobs.len() { jobs[at] = job } else { jobs.push(job) }
+            at.to_u32()
+        } }
+    }
+
+    fn take(job: u32) -> GenStep fails { EngineError } {
+        all.with { mut jobs => {
+            let i = job.to_u64()
+            if jobs[i].read < jobs[i].out.len() {
+                let id = jobs[i].out[jobs[i].read]
+                jobs[i].read += 1
+                GenStep.Token { id }
+            } else if jobs[i].state == ENDED {
+                jobs[i].state = FREE
+                if jobs[i].stopped { GenStep.Eos } else { GenStep.Length }
+            } else { GenStep.Wait }
+        } }
+    }
+
+    fn more(job: u32) -> bool {
+        all.with { mut jobs => jobs[job].read < jobs[job].out.len() || jobs[job].state == ENDED }
+    }
+
+    fn leave(job: u32) {
+        all.with { mut jobs => { jobs[job].state = if jobs[job].state == RUNNING { GONE } else { FREE } } }
+    }
+
+    fn pick() -> Option<(u32, Vec<u32>)> {
+        all.with { mut jobs => {
+            let first = jobs.len()
+            for i in 0..jobs.len() {
+                if jobs[i].state == WAITING && (first == jobs.len() || jobs[i].ticket < jobs[first].ticket) { first = i }
+            }
+            if first == jobs.len() { .None } else {
+                jobs[first].state = RUNNING
+                .Some((first.to_u32(), jobs[first].prompt.clone()))
+            }
+        } }
+    }
+
+    fn waits() -> bool {
+        all.with { mut jobs => {
+            let any = false
+            for i in 0..jobs.len() { if jobs[i].state == WAITING { any = true } }
+            any
+        } }
+    }
+
+    fn give(job: u32, ids: [u32]) -> bool {
+        all.with { mut jobs => {
+            let i = job.to_u64()
+            if jobs[i].state == GONE { jobs[i].state = FREE }
+            for id in ids {
+                if jobs[i].state == RUNNING {
+                    if blood_serve.tokenizer.is_stop_token(id) {
+                        jobs[i].stopped = true
+                        jobs[i].state = ENDED
+                    } else {
+                        jobs[i].out.push(id)
+                        if jobs[i].out.len() >= jobs[i].limit { jobs[i].state = ENDED }
+                    }
+                }
+            }
+            jobs[i].state == RUNNING
+        } }
+    }
+}
+
+/// The web side of the GPU engine. `room` is the most tokens a prompt and its answer may have; an
+/// answer that would go past it ends there, as by `max_tokens`. Every answer is greedy.
+pub layer GpuEngine(room: u64): Engine needs { Desk } {
+    fn model_id() -> str { "qwen4-35b-a3b" }
+
+    fn start(req: GenRequest) -> Session fails { EngineError } {
+        let n = req.prompt_ids.len()
+        if n == 0 || n >= room || req.max_tokens == 0 { fail .BadInput }
+        for id in req.prompt_ids { if id.to_u64() >= blood_serve.ptx_head.VOCAB { fail .BadInput } }
+        let limit = if req.max_tokens < room - n { req.max_tokens } else { room - n }
+        Session { pending: [Desk.add(req.prompt_ids, limit)], limit, emitted: 0 }
+    }
+
+    fn next(mut session: Session) -> GenStep fails { EngineError } { Desk.take(session.pending[0])? }
+
+    fn ready(session: Session) -> bool { Desk.more(session.pending[0]) }
+
+    fn cancel(session: Session) { if session.pending.len() > 0 { Desk.leave(session.pending[0]) } }
+}

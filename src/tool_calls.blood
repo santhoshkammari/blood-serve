@@ -1,0 +1,210 @@
+/// Tool calls: the JSON of the tools as the model was trained to read it, and the calls in its answer.
+/// The rules are those of vLLM's `qwen4` tool parser. The model writes a call as
+/// `<function=NAME>`, then `<parameter=KEY>`, the value and `</parameter>` for each argument, then `</function>`.
+namespace blood_serve.tool_calls
+
+pub struct Call {
+    pub name: str,
+    /// A JSON object.
+    pub arguments: str,
+}
+
+const NULL: u32 = 1
+const INTEGER: u32 = 2
+const NUMBER: u32 = 4
+const BOOLEAN: u32 = 8
+const NESTED: u32 = 16
+const STRING: u32 = 32
+
+fn blank(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+/// Adds the JSON value in `raw` as Python's `json.dumps(value, ensure_ascii=False)` writes it:
+/// one space after each comma and colon, and only the escapes that JSON needs.
+pub fn push_spaced(mut out: std.bytes.Bytes, raw: [u8]) fails { std.json.Bad } {
+    let at: u64 = 0
+    while at < raw.len() {
+        let b = raw[at]
+        if b == 34 {
+            let end = at + 1
+            while raw[end] != 34 { end += if raw[end] == 92 { 2 } else { 1 } }
+            blood_serve.openai.push_json_str(mut out, std.json.Cursor.new(raw[at..end + 1]).as_str()?)
+            at = end
+        } else if !blank(b) {
+            out.push_byte(b)
+            if b == 44 || b == 58 { out.push_byte(32) }
+        }
+        at += 1
+    }
+}
+
+/// `c`'s value as `push_spaced` writes it.
+pub fn spaced(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_spaced(mut out, c.raw()?)?
+    out.into_str_lossy()
+}
+
+/// The text as JSON, or none if it is not one JSON value. With `nested` only an object or a list counts.
+fn json_of(text: str, nested: bool) -> Option<str> {
+    let raw = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(raw.view_of())
+    try {
+        let kind = c.kind()?
+        let found = spaced(c)?
+        c.skip_value()?
+        if c.at_end() && (!nested || kind == .Object || kind == .Array) { .Some(found) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+fn type_bit(name: str) -> u32 {
+    if name == "null" { return NULL }
+    if name == "number" || name == "double" || name.starts_with("float") { return NUMBER }
+    if name == "bool" || name == "boolean" { return BOOLEAN }
+    if name == "object" || name == "dict" || name == "array" || name == "arr" || name == "list" || name == "sequence" { return NESTED }
+    if name.starts_with("int") || name.starts_with("uint") || name == "long" || name == "short" || name == "unsigned" { return INTEGER }
+    STRING
+}
+
+/// The types that a parameter's schema allows, one bit each; 0 if it names none.
+fn types_of(schema: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    if schema.kind()? != .Object { return 0 }
+    let bits: u32 = 0
+    if schema.opt_field("type")? is .Some(found) {
+        let t = found
+        if t.kind()? == .Str { bits = bits | type_bit(t.as_str()?) }
+        if t.kind()? == .Array {
+            loop {
+                let .Some(one) = t.next_elem()? else { break }
+                if one.kind()? == .Str { bits = bits | type_bit(one.as_str()?) }
+            }
+        }
+    }
+    if schema.opt_field("enum")? is .Some(found) {
+        let values = found
+        if values.kind()? == .Array {
+            loop {
+                let .Some(one) = values.next_elem()? else { break }
+                let bit = match one.kind()? {
+                    .Null => NULL,
+                    .Bool => BOOLEAN,
+                    .Number => if int_of(spaced(one)?) is .Some(_) { INTEGER } else { NUMBER },
+                    .Str => STRING,
+                    .Array | .Object => NESTED,
+                }
+                bits = bits | bit
+            }
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if schema.opt_field(key)? is .Some(found) {
+            let choices = found
+            if choices.kind()? != .Array { continue }
+            loop {
+                let .Some(one) = choices.next_elem()? else { break }
+                bits = bits | types_of(one)?
+            }
+        }
+    }
+    bits
+}
+
+/// The types of parameter `key` of the tool `name`.
+fn param_types(tools: [blood_serve.tokenizer.ToolSpec], name: str, key: str) -> u32 {
+    for i in 0..tools.len() {
+        let raw = std.bytes.of_str(tools[i].raw_json)
+        let bits: u32 = try {
+            let f = std.json.Cursor.new(raw.view_of()).field("function")?
+            if f.str_or("name", "")? != name { continue }
+            types_of(f.field("parameters")?.field("properties")?.field(key)?)?
+        } catch { std.json.Bad { .. } => 0 }
+        return if bits == 0 { STRING } else { bits }
+    }
+    STRING
+}
+
+/// A whole number as JSON, or none.
+fn int_of(text: str) -> Option<str> {
+    let at: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    if at == text.len() { return .None }
+    for i in at..text.len() { if text.byte(i) < 48 || text.byte(i) > 57 { return .None } }
+    while at + 1 < text.len() && text.byte(at) == 48 { at += 1 }
+    let digits = tail(text, at)
+    .Some(if text.starts_with("-") && digits != "0" { "-$digits" } else { digits })
+}
+
+fn number_of(text: str) -> Option<str> {
+    let x = std.num.parse_f64(text) catch { _ => return .None }
+    if x - x != 0.0 { return .None }
+    if x.abs() < 9.0e15 && x.to_i64().to_f64() == x { return .Some("${x.to_i64()}") }
+    .Some(json_of(text, false) ?? "$x")
+}
+
+/// Adds a parameter's value as JSON of the first type in `types` that it fits.
+fn push_value(mut out: std.bytes.Bytes, value: str, types: u32) {
+    let text = value.trim()
+    let low = std.text.ascii_lower_str(text)
+    if types & NULL != 0 && low == "null" { out.push_str("null"); return }
+    if types & INTEGER != 0 { if int_of(text) is .Some(n) { out.push_str(n); return } }
+    if types & NUMBER != 0 { if number_of(text) is .Some(n) { out.push_str(n); return } }
+    if types & BOOLEAN != 0 {
+        if low == "true" || low == "1" { out.push_str("true"); return }
+        if low == "false" || low == "0" { out.push_str("false"); return }
+    }
+    if types & NESTED != 0 { if json_of(text, true) is .Some(j) { out.push_str(j); return } }
+    if types & STRING == 0 { if json_of(text, false) is .Some(j) { out.push_str(j); return } }
+    blood_serve.openai.push_json_str(mut out, value)
+}
+
+fn part(s: str, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to { b.push_byte(s.byte(i)) }
+    b.into_str_lossy()
+}
+
+fn tail(s: str, from: u64) -> str { part(s, from, s.len()) }
+
+/// The place of `what` in `s` from `from` on, or the end of `s`.
+fn place(s: str, what: str, from: u64) -> u64 { std.text.find_from(s, what, from) catch { _ => s.len() } }
+
+/// The calls in the text after a `<tool_call>` token, up to `</tool_call>` or the end of the answer.
+pub fn read(text: str, tools: [blood_serve.tokenizer.ToolSpec]) -> Vec<Call> {
+    let calls: Vec<Call> = []
+    let at = place(text, "<function=", 0)
+    while at < text.len() {
+        let close = place(text, ">", at)
+        if close == text.len() { break }
+        let name = part(text, at + 10, close).trim()
+        let end = place(text, "</function>", close)
+        let next = place(text, "<function=", close)
+        if next < end { end = next }
+        calls.push(Call { arguments: arguments(part(text, close + 1, end), name, tools), name })
+        at = next
+    }
+    calls
+}
+
+/// The parameters in `body` as a JSON object. One without its end goes up to the next one.
+fn arguments(body: str, name: str, tools: [blood_serve.tokenizer.ToolSpec]) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16)
+    out.push_str("{")
+    let at = place(body, "<parameter=", 0)
+    while at < body.len() {
+        let close = place(body, ">", at)
+        if close == body.len() { break }
+        let key = part(body, at + 11, close).trim()
+        let from = close + 1
+        let end = place(body, "</parameter>", from)
+        let next = place(body, "<parameter=", from)
+        if next < end { end = next }
+        // The line breaks around a value are not part of it.
+        if from < end && body.byte(from) == 10 { from += 1 }
+        let to = if from < end && body.byte(end - 1) == 10 { end - 1 } else { end }
+        if out.len() > 1 { out.push_str(", ") }
+        blood_serve.openai.push_json_str(mut out, key)
+        out.push_str(": ")
+        push_value(mut out, part(body, from, to), param_types(tools, name, key))
+        at = next
+    }
+    out.push_str("}")
+    out.into_str_lossy()
+}

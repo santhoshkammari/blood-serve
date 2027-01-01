@@ -1,0 +1,132 @@
+/// Tool calls: reading them from an answer, the types of their arguments, and the HTTP answers.
+namespace blood_serve.http
+
+const WEATHER: str = "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"},\"far\":{\"type\":\"number\"},\"now\":{\"type\":\"boolean\"},\"tags\":{\"type\":[\"array\",\"null\"]},\"any\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"string\"}]},\"pick\":{\"enum\":[1,2]}},\"required\":[\"city\"]}}}"
+
+fn weather() -> Vec<blood_serve.tokenizer.ToolSpec> { [blood_serve.tokenizer.ToolSpec { raw_json: WEATHER }].to_vec() }
+
+fn argument(key: str, value: str) -> str {
+    let tools = weather()
+    let calls = blood_serve.tool_calls.read("\n<function=get_weather>\n<parameter=$key>\n$value\n</parameter>\n</function>\n", tools.view_of())
+    if calls.len() == 1 && calls[0].name == "get_weather" { calls[0].arguments.clone() } else { "no call" }
+}
+
+test "a tool argument gets the type of its schema" {
+    assert argument("city", "Paris") == "{\"city\": \"Paris\"}"
+    assert argument("city", "3") == "{\"city\": \"3\"}"
+    assert argument("city", " a\n\"b\"\n") == "{\"city\": \" a\\n\\\"b\\\"\\n\"}"
+    assert argument("days", "3") == "{\"days\": 3}"
+    assert argument("days", "-007") == "{\"days\": -7}"
+    assert argument("days", "three") == "{\"days\": \"three\"}"
+    assert argument("far", "2.50") == "{\"far\": 2.50}"
+    assert argument("far", "2.0") == "{\"far\": 2}"
+    assert argument("far", "nan") == "{\"far\": \"nan\"}"
+    assert argument("now", "True") == "{\"now\": true}"
+    assert argument("tags", "[\"a\",{\"b\":1}]") == "{\"tags\": [\"a\", {\"b\": 1}]}"
+    assert argument("tags", "[\"a\"") == "{\"tags\": \"[\\\"a\\\"\"}"
+    assert argument("tags", "null") == "{\"tags\": null}"
+    assert argument("any", "5") == "{\"any\": 5}"
+    assert argument("any", "five") == "{\"any\": \"five\"}"
+    assert argument("pick", "2") == "{\"pick\": 2}"
+    assert argument("unknown", "5") == "{\"unknown\": \"5\"}"
+}
+
+test "calls are read with missing ends, in numbers, and without arguments" {
+    let tools = weather()
+    let two = blood_serve.tool_calls.read("<function=a></function>\n<function=b>\n<parameter=x>\n1\n<parameter=y>\n2", tools.view_of())
+    assert two.len() == 2
+    assert two[0].name == "a" && two[0].arguments == "{}"
+    assert two[1].name == "b" && two[1].arguments == "{\"x\": \"1\", \"y\": \"2\"}"
+    assert blood_serve.tool_calls.read("no call <function=", tools.view_of()).len() == 0
+}
+
+test "a chat request brings tools, earlier calls and their results" {
+    let r = blood_serve.openai.parse_chat("{\"reasoning_effort\":\"low\",\"tools\":[$WEATHER,{\"name\":\"f\",\"x\":\"\\u00e9\\/\"}],\"messages\":[{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"think\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\",\\\"tags\\\":[1,2]}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"Sunny\"}]}]}")?
+    assert r.tools.len() == 2
+    assert r.tools[1].raw_json.starts_with("{\"type\": \"function\", \"function\": {\"name\": \"f\", \"x\": \"")
+    assert r.tools[1].raw_json.len() == 59
+    assert r.options.reasoning_effort is .Some(.Low)
+    assert r.messages[0].reasoning == "think"
+    assert r.messages[0].tool_calls[0].id == "c1"
+    let (key, value) = r.messages[0].tool_calls[0].arguments[1].clone()
+    assert key == "tags" && value == "[1, 2]"
+    assert r.messages[1].tool_call_id == "c1" && r.messages[1].content == "Sunny"
+    let none = blood_serve.openai.parse_chat("{\"tools\":[$WEATHER],\"tool_choice\":\"none\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?
+    assert none.tools.len() == 0
+    match chat_ok("{\"tools\":[3],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}") { .None => {}, .Some(_) => assert false }
+}
+
+/// An engine that gives the tokens of its text, where `{` and `}` are the tokens around a call and `~` ends the thinking.
+layer Says(text: str, whole: bool): blood_serve.engine.Engine {
+    fn model_id() -> str { "says" }
+    fn start(req: blood_serve.engine.GenRequest) -> blood_serve.engine.Session fails { blood_serve.engine.EngineError } {
+        blood_serve.engine.Session { pending: [], limit: req.max_tokens, emitted: 0 }
+    }
+    fn next(mut session: blood_serve.engine.Session) -> blood_serve.engine.GenStep fails { blood_serve.engine.EngineError } {
+        if session.emitted >= text.len() { return if whole { .Eos } else { .Length } }
+        let b = text.byte(session.emitted)
+        session.emitted += 1
+        .Token { id: if b == 123 { blood_serve.tokenizer.TOOL_CALL_OPEN_ID } else if b == 125 { blood_serve.tokenizer.TOOL_CALL_CLOSE_ID } else if b == 126 { blood_serve.tokenizer.THINK_CLOSE_ID } else { b.to_u32() } }
+    }
+    fn ready(session: blood_serve.engine.Session) -> bool { false }
+    fn cancel(session: blood_serve.engine.Session) {}
+}
+
+fn ask(text: str, whole: bool, more: str) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    provide { blood_serve.engine.FakeCodec, Says(text.clone(), whole) } {
+        let (listener, port, poll) = test_server()?
+        let client = client_open(port, http_post("/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[$WEATHER]$more}"))?
+        drive_until_idle(mut poll, listener)
+        std.sys.Poll.close(mut poll) ?? ()
+        client_read(client)
+    }
+}
+
+const CALL: str = "Ok.{<function=get_weather><parameter=days>3</parameter></function>}"
+
+test "an answer with a call says so, in one piece and in a stream" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let plain = ask(CALL, true, "")?
+        assert plain.contains("\"content\":\"Ok.\"")
+        assert plain.contains(",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"days\\\": 3}\"}}]")
+        assert plain.contains("\"finish_reason\":\"tool_calls\"")
+        let stream = ask(CALL, true, ",\"stream\":true")?
+        assert stream.contains("\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_chatcmpl-1_0\"")
+        assert stream.contains("\"finish_reason\":\"tool_calls\"")
+        assert !stream.contains("<function")
+        assert ask("{<function=f></function>}", true, "")?.contains("\"content\":null")
+    }
+}
+
+test "a call that the limit cuts is text and not a call" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let cut = ask("{<function=f><parameter=x>rm", false, "")?
+        assert cut.contains("\"content\":\"<tool_call><function=f><parameter=x>rm\"")
+        assert cut.contains("\"finish_reason\":\"length\"")
+        assert !cut.contains("tool_calls")
+    }
+}
+
+test "a stream never has the start of a stop text" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let got = ask("11, 1x, 12, 13", true, ",\"stream\":true,\"stop\":[\"12\"]")?
+        let text = ""
+        for piece in got.split("\"content\":\"") { if !piece.starts_with("HTTP") { for first in piece.split("\"") { text.push(first); break } } }
+        assert text == "11, 1x, "
+        assert ask("ab1", true, ",\"stop\":[\"12\"]")?.contains("\"content\":\"ab1\"")
+    }
+}
+
+test "tools, a call and its result get the ids of the model's own encoder" {
+    provide { std.sys.Host } {
+        let tok = blood_serve.tokenizer.Tokenizer.load_dir(blood_serve.engine.TEST_MODEL_DIR)?
+        provide { blood_serve.engine.CpuCodec(tok) } {
+            // From `apply_chat_template` of the checkpoint's `tokenization_qwen4.py`.
+            let want: [u32] = [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 271, 2, 13455, 271, 2523, 1189, 1562, 799, 466, 777, 5568, 310, 7543, 440, 279, 1156, 3134, 13, 271, 2523, 513, 3766, 440, 709, 31548, 2785, 361, 15449, 1419, 15449, 29, 11535, 9212, 25, 198, 27, 15449, 29, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628, 763, 5046, 591, 763, 328, 447, 67017, 487, 328, 4532, 763, 328, 1882, 279, 8831, 487, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763, 5046, 8656, 763, 5046, 1267, 763, 328, 889, 13933, 328, 13382, 763, 5046, 1267, 763, 328, 11326, 8934, 2069, 328, 6081, 763, 4241, 8656, 1293, 72964, 198, 510, 15449, 29, 271, 2592, 488, 4992, 310, 1562, 264, 709, 11, 958, 6681, 411, 3443, 25, 198, 248058, 198, 27, 1628, 1126, 1628, 11163, 13118, 198, 27, 15704, 1126, 15704, 11163, 13118, 198, 90, 15704, 18509, 92, 198, 510, 15704, 29, 198, 510, 1628, 29, 198, 248059, 248046, 198, 248045, 8678, 198, 3320, 9522, 13, 248046, 198, 248045, 846, 198, 28034, 303, 11751, 30, 248046, 198, 248045, 74455, 198, 248068, 22916, 279, 5224, 13, 248069, 248058, 198, 27, 1628, 27362, 67017, 29, 198, 27, 15704, 28, 8656, 29, 198, 57590, 198, 510, 15704, 29, 198, 27, 15704, 28, 13382, 29, 198, 18, 198, 510, 15704, 29, 198, 510, 1628, 29, 198, 248059, 248046, 198, 248045, 13766, 198, 50, 26415, 198, 248046, 198, 248045, 74455, 198, 248068]
+            let r = blood_serve.openai.parse_chat("{\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Weather in Paris?\"},{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"Need the tool.\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\",\\\"days\\\":3}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"Sunny\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"]}}}]}")?
+            let got = blood_serve.engine.Codec.encode_chat(r.messages.view_of(), r.tools.view_of(), r.options)?
+            assert got.len() == want.len()
+            for i in 0..want.len() { assert got[i] == want[i] }
+        }
+    }
+}

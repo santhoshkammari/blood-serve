@@ -78,6 +78,8 @@ pub struct Engine {
     /// The most tokens a round may draft for a sequence by copying from its own text: 0 is off. A
     /// copied draft goes in place of the draft layer's tokens.
     pub copies: u64,
+    /// The next round has no drafts.
+    priv plain: bool,
     pub copiers: Vec<blood_serve.copying.Copier>,
 }
 
@@ -244,7 +246,7 @@ pub fn open_with(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers:
     blood_serve.ptxple.scattered(files, m.ple.table)?
     Engine {
         hd, n_layers, pool, pass_buf, lens, ple_states, ple_rings, peak, layers, nmax, ctx,
-        turns: Vec.filled(slots * 4, 0u32), turns_at, kept, passes: 0, drafter, drafts: DRAFTS, copies: 0,
+        turns: Vec.filled(slots * 4, 0u32), turns_at, kept, passes: 0, drafter, drafts: DRAFTS, copies: 0, plain: false,
         copiers: fresh_copiers(slots),
         draft_lens: Vec.filled(slots, 0u64), guesses: Vec.filled(slots * DRAFTS, 0u32),
     }
@@ -545,7 +547,7 @@ pub fn round(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Mod
         seqs.push(who[i])
         toks.push(last[i])
         let copied = eng.copiers[s].draft.len()
-        let k = if copied > 0 { copied } else { eng.drafts }
+        let k = if eng.plain { 0 } else if copied > 0 { copied } else { eng.drafts }
         // After the round the draft layer needs room too.
         let free = eng.ctx - eng.lens[s] - 1 - eng.drafts
         if k > free { k = free }
@@ -584,6 +586,20 @@ pub fn round(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Mod
         out.push(ids[first..first + right + 1].to_vec())
     }
     draft(mut eng, new_seqs, new_toks, from, eng.drafts)?
+    out
+}
+
+/// Before a pass without some of the running slots: if any has right drafts that the next pass must
+/// repeat, a round without drafts for all of them, after which none has. Else nothing, and no tokens.
+pub fn settle(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, who: [u32], last: [u32]) -> Vec<Vec<u32>>
+    needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
+    fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
+    let open = false
+    for s in who { if eng.turns[s * 4 + 1] > 0 { open = true } }
+    if !open { return [] }
+    eng.plain = true
+    let out = round(mut eng, files, m, who, last)?
+    eng.plain = false
     out
 }
 

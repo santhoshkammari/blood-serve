@@ -35,6 +35,22 @@ pub struct Conn {
     gen_prompt_tokens: u64,
     gen_out_tokens: u64,
     gen_text: std.bytes.Bytes,
+    /// The text of the think block, if the prompt opened one, and if it is still open.
+    gen_reason: std.bytes.Bytes,
+    gen_thinking: bool,
+    /// The tools of the request, the text of an open call, if one is open, and the finished calls.
+    gen_tools: Vec<blood_serve.tokenizer.ToolSpec>,
+    gen_call: std.bytes.Bytes,
+    gen_calling: bool,
+    gen_calls: Vec<blood_serve.tool_calls.Call>,
+    /// How much of both texts a stream has sent.
+    sent_text: u64,
+    sent_reason: u64,
+    sent_calls: u64,
+    /// Per-request UTF-8 decode state: a character split across tokens waits here until the
+    /// rest arrives. One per connection, never shared — a process-wide decoder would leak
+    /// half a character of one request into another's stream.
+    gen_decode: blood_serve.engine.DecodeState,
 }
 
 pub fn Conn.new() -> Conn {
@@ -52,6 +68,16 @@ pub fn Conn.new() -> Conn {
         gen_prompt_tokens: 0,
         gen_out_tokens: 0,
         gen_text: std.bytes.Bytes.new(),
+        gen_reason: std.bytes.Bytes.new(),
+        gen_thinking: false,
+        gen_tools: Vec.new(),
+        gen_call: std.bytes.Bytes.new(),
+        gen_calling: false,
+        gen_calls: Vec.new(),
+        sent_text: 0,
+        sent_reason: 0,
+        sent_calls: 0,
+        gen_decode: blood_serve.engine.DecodeState.new(),
     }
 }
 
@@ -294,21 +320,85 @@ fn keep(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Conn, interest
 // Generation
 // ---------------------------------------------------------------------------
 
-fn suffix_match(text: std.bytes.Bytes, stop: str) -> bool {
-    let n = text.len()
-    let m = stop.len()
-    if m == 0 || m > n { return false }
-    loop (j: u64 = 0) {
-        if j == m { return true }
-        if text.byte(n - m + j) != stop.byte(j) { return false }
-        continue(j + 1)
+/// If the bytes of `text` from `at` on begin with `stop`, or end inside it when `open`.
+fn stop_at(text: std.bytes.Bytes, at: u64, stop: str, open: bool) -> bool {
+    for j in 0..stop.len() {
+        if at + j == text.len() { return open }
+        if text.byte(at + j) != stop.byte(j) { return false }
+    }
+    stop.len() > 0
+}
+
+/// Where the first stop text begins that ends after the byte `from`. With `open`, one that has only begun counts too.
+fn find_stop(text: std.bytes.Bytes, from: u64, stops: [str], open: bool) -> u64 {
+    let first = text.len()
+    for i in 0..stops.len() {
+        let back = stops[i].len()
+        for at in (if from > back { from - back } else { 0 })..first {
+            if stop_at(text, at, stops[i], open) { first = at; break }
+        }
+    }
+    first
+}
+
+/// Streams what the client does not have yet. The start of a possible stop text waits, unless this is the `last` time.
+fn send_new(mut c: Conn, last: bool) {
+    if !c.gen_stream { return }
+    let end = if last { c.gen_text.len() } else { find_stop(c.gen_text, c.gen_text.len(), c.gen_stop.view_of(), true) }
+    let thought = std.bytes.Bytes.to_str_range(c.gen_reason, c.sent_reason, c.gen_reason.len()) ?? ""
+    let text = std.bytes.Bytes.to_str_range(c.gen_text, c.sent_text, end) ?? ""
+    c.sent_reason = c.gen_reason.len()
+    c.sent_text = end
+    if thought.len() > 0 { append_str(mut c.outbox, blood_serve.openai.sse_chat_delta(c.gen_id, c.gen_model, "reasoning_content", thought)) }
+    if text.len() > 0 {
+        append_str(mut c.outbox, if c.gen_chat { blood_serve.openai.sse_chat_delta(c.gen_id, c.gen_model, "content", text) } else { blood_serve.openai.sse_completion_delta(c.gen_id, c.gen_model, text) })
+    }
+    while c.sent_calls < c.gen_calls.len() {
+        append_str(mut c.outbox, blood_serve.openai.sse_chat_call(c.gen_id, c.gen_model, c.sent_calls, c.gen_calls[c.sent_calls]))
+        c.sent_calls += 1
     }
 }
 
+/// Adds text to the open call, the think block or the answer.
+fn add_text(mut c: Conn, piece: str) {
+    if c.gen_calling { c.gen_call.push_str(piece) } else if c.gen_thinking { c.gen_reason.push_str(piece) } else { c.gen_text.push_str(piece) }
+}
+
+/// Ends the open call. Text without a call in it, or a call that was `cut` short, goes to the answer
+/// as it is, so that no client runs half a call.
+fn end_call(mut c: Conn, cut: bool) {
+    if !c.gen_calling { return }
+    c.gen_calling = false
+    let text = std.bytes.Bytes.to_str_range(c.gen_call, 0, c.gen_call.len()) ?? ""
+    c.gen_call = std.bytes.Bytes.new()
+    let calls = if cut { Vec.new() } else { blood_serve.tool_calls.read(text, c.gen_tools.view_of()) }
+    if calls.len() == 0 { c.gen_text.push_str("<tool_call>$text") }
+    for call in calls { c.gen_calls.push(call.clone()) }
+}
+
+/// Handles the tokens that divide a chat answer. False if `id` is not one here.
+fn divide(mut c: Conn, id: u32) -> bool needs { blood_serve.engine.Codec } {
+    let opens = id == blood_serve.tokenizer.TOOL_CALL_OPEN_ID && c.gen_tools.len() > 0
+    let closes = id == blood_serve.tokenizer.TOOL_CALL_CLOSE_ID && c.gen_tools.len() > 0
+    let thinks = !c.gen_calling && (id == blood_serve.tokenizer.THINK_CLOSE_ID || (c.gen_thinking && id == blood_serve.tokenizer.THINK_OPEN_ID))
+    if !c.gen_chat || !(opens || closes || thinks) { return false }
+    let rest = blood_serve.engine.Codec.flush(mut c.gen_decode)
+    add_text(mut c, rest)
+    if opens || closes { end_call(mut c, false) }
+    if opens { c.gen_calling = true }
+    if opens || id == blood_serve.tokenizer.THINK_CLOSE_ID { c.gen_thinking = false }
+    true
+}
+
 /// Builds the final answer (stream: last chunks + [DONE]; plain: the whole JSON) and
-/// switches the connection to WRITING.
-fn finalize(mut c: Conn, finish: str) {
-    let content = std.bytes.Bytes.to_str_range(c.gen_text, 0, c.gen_text.len()) ?? ""
+/// switches the connection to WRITING. The request's decode state is flushed first: an
+/// incomplete character left in it is emitted as U+FFFD, the lossy end-of-stream answer.
+fn finalize(mut c: Conn, why: str) needs { blood_serve.engine.Codec } {
+    let rest = blood_serve.engine.Codec.flush(mut c.gen_decode)
+    add_text(mut c, rest)
+    end_call(mut c, why == "length")
+    send_new(mut c, true)
+    let finish = if why == "stop" && c.gen_calls.len() > 0 { "tool_calls" } else { why }
     let u = blood_serve.openai.usage_new(c.gen_prompt_tokens, c.gen_out_tokens)
     if c.gen_stream {
         let usage: Option<blood_serve.openai.Usage> = if c.gen_include_usage { .Some(u) } else { .None }
@@ -320,59 +410,64 @@ fn finalize(mut c: Conn, finish: str) {
         append_str(mut c.outbox, chunk)
         append_str(mut c.outbox, blood_serve.openai.sse_done())
     } else {
+        let content = std.bytes.Bytes.to_str_range(c.gen_text, 0, c.gen_text.len()) ?? ""
         let body = if c.gen_chat {
-            blood_serve.openai.chat_response_json(c.gen_id, c.gen_model, content, finish, u)
+            let thought = std.bytes.Bytes.to_str_range(c.gen_reason, 0, c.gen_reason.len()) ?? ""
+            blood_serve.openai.chat_response_json(c.gen_id, c.gen_model, thought, content, c.gen_calls.view_of(), finish, u)
         } else {
             blood_serve.openai.completion_response_json(c.gen_id, c.gen_model, content, finish, u)
         }
-        let m = http_msg("200 OK", "application/json", body)
-        append_str(mut c.outbox, m)
+        append_str(mut c.outbox, http_msg("200 OK", "application/json", body))
     }
     c.state = ST_WRITING
 }
 
-/// One engine token per call, so many streams interleave on one thread.
+/// Gives up the connection's session, so that the engine can use its place.
+fn drop_session(mut c: Conn) needs { blood_serve.engine.Engine } {
+    blood_serve.engine.Engine.cancel(c.session)
+    c.session = blood_serve.engine.Session { pending: Vec.new(), limit: 0, emitted: 0 }
+}
+
+/// One engine token per call, and those that are ready after it, so many streams interleave on one thread.
 fn gen_tick(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Conn) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } {
-    let step: Option<blood_serve.engine.GenStep> = try {
-        .Some(blood_serve.engine.Engine.next(mut c.session)?)
-    } catch {
-        blood_serve.engine.EngineError.BadInput | blood_serve.engine.EngineError.Cancelled | blood_serve.engine.EngineError.Internal => .None,
-    }
-    match step {
-        .Some(blood_serve.engine.GenStep.Token { id }) => {
-            c.gen_out_tokens = c.gen_out_tokens + 1
-            let piece = blood_serve.engine.Codec.decode(id)
-            c.gen_text.push_str(piece)
-            let hit: u64 = 0
-            for i in 0..c.gen_stop.len() {
-                if suffix_match(c.gen_text, c.gen_stop[i]) {
-                    hit = c.gen_stop[i].len()
-                    break
+    while c.state == ST_GENERATING {
+        let step: Option<blood_serve.engine.GenStep> = try {
+            .Some(blood_serve.engine.Engine.next(mut c.session)?)
+        } catch {
+            blood_serve.engine.EngineError.BadInput | blood_serve.engine.EngineError.Cancelled | blood_serve.engine.EngineError.Internal => .None,
+        }
+        match step {
+            .Some(blood_serve.engine.GenStep.Token { id }) => {
+                c.gen_out_tokens = c.gen_out_tokens + 1
+                if !divide(mut c, id) {
+                    let before = c.gen_text.len()
+                    let piece = blood_serve.engine.Codec.decode(mut c.gen_decode, id)
+                    add_text(mut c, piece)
+                    let end = find_stop(c.gen_text, before, c.gen_stop.view_of(), false)
+                    if c.gen_text.len() > before && end < c.gen_text.len() {
+                        c.gen_text.truncate(end)
+                        drop_session(mut c)
+                        finalize(mut c, "stop")
+                    }
                 }
-            }
-            if hit > 0 {
-                c.gen_text.truncate(c.gen_text.len() - hit)
-                blood_serve.engine.Engine.cancel(c.session)
-                c.session = blood_serve.engine.Session { pending: Vec.new(), limit: 0, emitted: 0 }
+            },
+            .Some(blood_serve.engine.GenStep.Wait) => {},
+            .Some(blood_serve.engine.GenStep.Eos) => finalize(mut c, "stop"),
+            .Some(blood_serve.engine.GenStep.Length) => finalize(mut c, "length"),
+            .None => {
+                // The engine failed this session: cancel, so it can use the place again.
+                drop_session(mut c)
                 finalize(mut c, "stop")
-            } else if c.gen_stream {
-                let chunk = if c.gen_chat {
-                    blood_serve.openai.sse_chat_delta(c.gen_id, c.gen_model, piece)
-                } else {
-                    blood_serve.openai.sse_completion_delta(c.gen_id, c.gen_model, piece)
-                }
-                append_str(mut c.outbox, chunk)
-                let _ = flush(fd, mut c)
-            }
-        },
-        .Some(blood_serve.engine.GenStep.Eos) => finalize(mut c, "stop"),
-        .Some(blood_serve.engine.GenStep.Length) => finalize(mut c, "length"),
-        .None => finalize(mut c, "stop"),
+            },
+        }
+        if c.state == ST_GENERATING && !blood_serve.engine.Engine.ready(c.session) { break }
     }
     if c.state == ST_WRITING {
         finish_write(mut s, mut poll, fd, move c)
         return
     }
+    send_new(mut c, false)
+    let _ = flush(fd, mut c)
     keep(mut s, mut poll, fd, move c, std.sys.Interest.of(.Writable))
 }
 
@@ -389,13 +484,16 @@ struct ReqFields {
     stop: Vec<str>,
     include_usage: bool,
     prompt_ids: Vec<u32>,
+    tools: Vec<blood_serve.tokenizer.ToolSpec>,
 }
 
 fn start_generation(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Conn, body: str, chat: bool) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } {
     let fields: Option<ReqFields> = try {
         if chat {
             let r = blood_serve.openai.parse_chat(body)?
-            let text = blood_serve.openai.chat_text(r.messages)
+            // The chat template is applied by the codec (specials as special ids, message
+            // text anti-injection), not by joining contents: the ids must equal the vLLM
+            // server's for the same messages.
             .Some(ReqFields {
                 model: r.model,
                 stream: r.stream,
@@ -403,7 +501,8 @@ fn start_generation(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Co
                 temperature: r.temperature,
                 stop: r.stop,
                 include_usage: r.include_usage,
-                prompt_ids: blood_serve.engine.Codec.encode(text)?,
+                prompt_ids: blood_serve.engine.Codec.encode_chat(r.messages.view_of(), r.tools.view_of(), r.options)?,
+                tools: r.tools,
             })
         } else {
             let r = blood_serve.openai.parse_completion(body)?
@@ -419,6 +518,7 @@ fn start_generation(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Co
                 stop: r.stop,
                 include_usage: r.include_usage,
                 prompt_ids: ids,
+                tools: [],
             })
         }
     } catch {
@@ -458,6 +558,8 @@ fn start_generation(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Co
     c.gen_prompt_tokens = req.prompt_ids.len()
     c.gen_out_tokens = 0
     c.gen_text = std.bytes.Bytes.new()
+    c.gen_tools = f.tools
+    c.gen_thinking = chat && req.prompt_ids[req.prompt_ids.len() - 1] == blood_serve.tokenizer.THINK_OPEN_ID
     if f.stream {
         append_str(mut c.outbox, sse_headers())
         if chat {
@@ -547,6 +649,19 @@ fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, d
     }
 }
 
+/// Waits up to `wait` nanoseconds, or without end, and handles every socket that is ready.
+pub fn turn(mut s: Server, mut poll: std.sys.Poller, listener: i32, mut ready: Vec<std.sys.PollEvent>, wait: Option<u64>) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } fails { std.sys.IoError } {
+    let _ = std.sys.Poll.wait(mut poll, mut ready, wait)?
+    for i in 0..ready.len() {
+        let ev = ready[i]
+        if ev.token.raw == LISTENER {
+            accept_all(mut s, mut poll, listener)
+        } else {
+            on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
+        }
+    }
+}
+
 /// Serves on raw `listener` from `poll` until waiting fails, and returns that failure.
 pub fn run(listener: i32, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } {
     let s = Server { conns: Map.new(), next_id: 0 }
@@ -557,15 +672,7 @@ pub fn run(listener: i32, mut poll: std.sys.Poller) -> std.sys.IoError needs { s
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         let failed: Option<std.sys.IoError> = try {
-            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
-            for i in 0..ready.len() {
-                let ev = ready[i]
-                if ev.token.raw == LISTENER {
-                    accept_all(mut s, mut poll, listener)
-                } else {
-                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error)
-                }
-            }
+            turn(mut s, mut poll, listener, mut ready, .None)?
             .None
         } catch {
             err => .Some(err),

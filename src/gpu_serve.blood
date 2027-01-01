@@ -1,0 +1,87 @@
+/// `blood-serve serve`: the web server and the GPU engine, in turns on one thread. Each turn answers the
+/// sockets that are ready, starts waiting requests in free slots, and runs one round for all users.
+namespace blood_serve.gpu_serve
+
+/// The prompt tokens of a pass, and the most copied drafts a user gets in one.
+const CHUNK: u64 = 1024
+const COPIES: u64 = 255
+const NOBODY: u32 = 4294967295
+
+fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { .. } => {} } }
+
+/// The engine's part of a turn. `owner` has the request of each slot, and `last` its last token.
+fn work(mut eng: blood_serve.gpu_engine.Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, mut owner: Vec<u32>, mut last: Vec<u32>)
+    needs { blood_serve.engine.Desk, blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
+    fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
+    let slots = owner.len()
+    // A new prompt runs in passes of its own, so the others must have nothing left to repeat.
+    for start in [true, false] {
+        if start && !blood_serve.engine.Desk.waits() { continue }
+        let who: Vec<u32> = []
+        let ends: Vec<u32> = []
+        for s in 0..slots { if owner[s] != NOBODY { who.push(s.to_u32()); ends.push(last[s]) } }
+        if start && who.len() == slots { continue }
+        if who.len() > 0 {
+            let new = if start { blood_serve.gpu_engine.settle(mut eng, files, m, who, ends)? } else { blood_serve.gpu_engine.round(mut eng, files, m, who, ends)? }
+            for i in 0..new.len() {
+                let s: u64 = who[i].to_u64()
+                if new[i].len() == 0 { continue }
+                last[s] = new[i][new[i].len() - 1]
+                if !blood_serve.engine.Desk.give(owner[s], new[i]) {
+                    blood_serve.gpu_engine.reset_slot(mut eng, s)?
+                    owner[s] = NOBODY
+                }
+            }
+        }
+        if start {
+            for s in 0..slots {
+                if owner[s] != NOBODY { continue }
+                let .Some((job, prompt)) = blood_serve.engine.Desk.pick() else { break }
+                last[s] = blood_serve.gpu_engine.feed(mut eng, files, m, s.to_u32(), prompt, CHUNK)?
+                if blood_serve.engine.Desk.give(job, [last[s]]) { owner[s] = job } else { blood_serve.gpu_engine.reset_slot(mut eng, s)? }
+            }
+        }
+    }
+}
+
+/// Serves up to `slots` users at the same time, with `ctx` tokens each, until the process is stopped;
+/// more requests wait for a free slot. A pass has up to `rows` tokens.
+pub fn serve(dir: str, port: u16, slots: u64, ctx: u64, rows: u64) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator } {
+    let room = 2 * blood_serve.gpu_engine.DRAFTS + 1
+    if slots == 0 || rows < CHUNK || rows / slots < 1 + blood_serve.gpu_engine.DRAFTS || ctx <= room + 1 { say("serve: bad --users, --context or --rows\n"); return 1 }
+    let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("serve: $why\n"); return 1 } }
+    defer { files.close() }
+    let tok = blood_serve.tokenizer.Tokenizer.load_dir(dir) catch { _ => { say("serve: cannot load the tokenizer in $dir\n"); return 1 } }
+    try {
+        let m = blood_serve.q4.bind_model(files, 40)?
+        let eng = blood_serve.gpu_engine.open_with(files, m, 40, slots, ctx, rows, true, true)?
+        eng.copies = COPIES
+        eng.drafts = if slots >= 16 { 1 } else { 2 }
+        let owner = Vec.filled(slots, NOBODY)
+        let last = Vec.filled(slots, 0u32)
+        provide { blood_serve.engine.Jobs(std.sync.Mutex.new(Vec.new())), blood_serve.engine.CpuCodec(tok) } {
+            provide { blood_serve.engine.GpuEngine(ctx - room) } {
+                let .Some(listener) = blood_serve.http.bind(port)? else { fail blood_serve.gpu.GpuError { why: "cannot listen" } }
+                let poll = std.sys.Poll.open()?
+                // The ids go on from the clock, so that a client never sees one twice after a restart.
+                let web = blood_serve.http.Server { conns: Map.new(), next_id: std.sys.Clock.now() / 1000000 }
+                let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+                let _ = blood_serve.http.watch_token(mut poll, listener, blood_serve.http.LISTENER, std.sys.Interest.of(.Readable))
+                say("serving on http://127.0.0.1:$port for $slots users with $ctx tokens each, ${eng.peak / 1048576} MiB\n")
+                while true {
+                    let busy = blood_serve.engine.Desk.waits()
+                    for id in owner { if id != NOBODY { busy = true } }
+                    blood_serve.http.turn(mut web, mut poll, listener, mut ready, if busy { .Some(0) } else { .None })?
+                    work(mut eng, files, m, mut owner, mut last)?
+                }
+            }
+        }
+    } catch {
+        blood_serve.gpu.GpuError { why } => say("serve: $why\n"),
+        blood_serve.st.Err { why } => say("serve: $why\n"),
+        std.sys.IoError { .. } => say("serve: cannot use port $port\n"),
+        _ => say("serve: a layer failed\n"),
+    }
+    1
+}

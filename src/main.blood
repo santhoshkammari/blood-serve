@@ -36,6 +36,22 @@ fn hello_gpu() -> bool needs { blood_serve.gpu.Accelerator } fails { blood_serve
     true
 }
 
+fn has(args: [str], name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+/// The argument after `name`, or `other`.
+fn text_option(args: [str], name: str, other: str) -> str {
+    for i in 1..args.len() { if args[i - 1] == name { return args[i].clone() } }
+    other.clone()
+}
+
+fn option(args: [str], name: str, other: u64) -> u64 {
+    let given = text_option(args, name, "")
+    if given.len() > 0 { parse_num(given) } else { other }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "loadcheck" {
@@ -87,8 +103,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
         let ids = if args.len() > 2 { args[2] } else { "760,6511,314,9338,369" }
         return provide { std.tasks.PoolTasks } { seqcheck(dir, ids) }
     }
-    if args.len() > 0 && (args[0] == "gpugen" || args[0] == "gpubench" || args[0] == "gpuprofile" || args[0] == "gputext") {
-        let dir = if args.len() > 1 { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
+    if args.len() > 0 && (args[0] == "gpugen" || args[0] == "gpubench" || args[0] == "gpuprofile" || args[0] == "gputext" || (args[0] == "serve" && !has(args, "--cpu"))) {
+        let dir = if args.len() > 1 && args[0] != "serve" { args[1] } else { "/disk1/models/Qwen4-35B-A3B" }
         let ids_arg = if args.len() > 2 { args[2] } else { "760,6511,314,9338,369" }
         let n_new: u64 = if args.len() > 3 { parse_num(args[3]) } else { 8 }
         return provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
@@ -103,7 +119,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
             }
             let drafts: u64 = if args.len() > 5 { parse_num(args[5]) } else { 0 }
             provide { blood_serve.cuda.Nvidia(cuda) } {
-                if args[0] == "gpubench" {
+                if args[0] == "serve" {
+                    // serve [--model DIR] [--port N] [--users N] [--context N] [--rows N]
+                    let port = option(args, "--port", 18200)
+                    if port > 65535 { say("serve: port out of range\n"); return 1 }
+                    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+                        blood_serve.gpu_serve.serve(text_option(args, "--model", dir), port.to_u16(), option(args, "--users", 4), option(args, "--context", 8192), option(args, "--rows", 1024))
+                    }
+                } else if args[0] == "gpubench" {
                     // gpubench DIR USERS NEW_TOKENS CONTEXT [DRAFTS]
                     let users: u64 = if args.len() > 2 { parse_num(args[2]) } else { 1 }
                     blood_serve.gpu_engine.gpubench(dir, users, n_new, if args.len() > 4 { parse_num(args[4]) } else { 256 }, false, drafts)

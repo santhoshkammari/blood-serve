@@ -38,7 +38,7 @@ fn drive(mut sess: Session, n: u64) -> Vec<u32> needs { blood_serve.engine.Engin
                 if ids.len() >= n { break }
             },
             blood_serve.engine.GenStep.Eos => break,
-            blood_serve.engine.GenStep.Length => break,
+            blood_serve.engine.GenStep.Length | blood_serve.engine.GenStep.Wait => break,
         }
     }
     ids
@@ -47,7 +47,7 @@ fn drive(mut sess: Session, n: u64) -> Vec<u32> needs { blood_serve.engine.Engin
 test "codec encodes prompt 0 to the recorded reference ids" {
     provide { std.sys.Host } {
         let tok = blood_serve.tokenizer.Tokenizer.load_dir(TEST_MODEL_DIR) ?
-        provide { blood_serve.engine.CpuCodec(tok, std.sync.Mutex.new(blood_serve.tokenizer.StreamingDecoder.new())) } {
+        provide { blood_serve.engine.CpuCodec(tok) } {
             let ids = blood_serve.engine.Codec.encode("The capital of France is") ?
             assert ids.len() == 5
             assert ids[0] == 760
@@ -74,26 +74,61 @@ test "cpu engine emits the corrected first tokens for prompt 0" {
     }
 }
 
-test "chat prompt runs through parse_chat, chat_text and the same engine" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
-        // The exact body the server receives on /v1/chat/completions.
-        let body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France?\"}],\"max_tokens\":8,\"stream\":true}"
-        let r = blood_serve.openai.parse_chat(body) ?
-        let chat = blood_serve.openai.chat_text(r.messages)
-        assert chat == "What is the capital of France?"
-        provide { blood_serve.engine.CpuEngine(std.sync.Mutex.new(Vec.new()), TEST_MODEL_DIR.clone(), 1, 40) } {
-            let tok = blood_serve.tokenizer.Tokenizer.load_dir(TEST_MODEL_DIR) ?
-            provide { blood_serve.engine.CpuCodec(tok, std.sync.Mutex.new(blood_serve.tokenizer.StreamingDecoder.new())) } {
-                let prompt_ids = blood_serve.engine.Codec.encode(chat) ?
-                report("chat prompt", prompt_ids)?
-                let sess = blood_serve.engine.Engine.start(blood_serve.engine.GenRequest { prompt_ids: prompt_ids, max_tokens: 8, temperature: 0.0 }) ?
-                let ids = drive(mut sess, 8)?
-                report("chat", ids)?
-                // Golden: captured 2026-12-31; chat path emits a leading newline token (271).
-                let gold: [u32] = [271u32, 760u32, 6511u32, 314u32, 9338u32, 369u32, 11751u32, 13u32]
-                assert ids.len() == gold.len()
-                for i in 0..gold.len() { assert ids[i] == gold[i] }
-            }
+/// True when two id sequences are equal.
+priv fn ids_eq(got: [u32], want: [u32]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0u64..got.len() { if got[i] != want[i] { return false } }
+    true
+}
+
+test "encode_chat equals the vLLM server's ids for the same messages" {
+    provide { std.sys.Host } {
+        let tok = blood_serve.tokenizer.Tokenizer.load_dir(TEST_MODEL_DIR) ?
+        provide { blood_serve.engine.CpuCodec(tok) } {
+            // Captured 2026-12-31 from the vLLM server (port 8094, POST /tokenize, model
+            // Qwen4-35B-A3B). One user message "hi": the template's fixed preamble, the user
+            // turn, and the assistant generation prompt ending in the think-open token.
+            let hi: [u32] = [248045u32, 8678u32, 198u32, 24342u32, 286u32, 4879u32, 369u32, 716u32, 310u32, 1496u32, 13u32, 248046u32, 198u32, 248045u32, 846u32, 198u32, 5834u32, 248046u32, 198u32, 248045u32, 74455u32, 198u32, 248068u32]
+            let got_hi = blood_serve.engine.Codec.encode_chat([blood_serve.openai.ChatMessage { role: "user", content: "hi" }], [], blood_serve.tokenizer.ChatOptions {}) ?
+            assert ids_eq(got_hi.view_of(), hi)
+
+            // A system message plus the same user turn: the system turn is its own block.
+            let sys: [u32] = [248045u32, 8678u32, 198u32, 24342u32, 286u32, 4879u32, 369u32, 716u32, 310u32, 1496u32, 13u32, 248046u32, 198u32, 248045u32, 8678u32, 198u32, 2523u32, 513u32, 10631u32, 13u32, 248046u32, 198u32, 248045u32, 846u32, 198u32, 5834u32, 248046u32, 198u32, 248045u32, 74455u32, 198u32, 248068u32]
+            let got_sys = blood_serve.engine.Codec.encode_chat([blood_serve.openai.ChatMessage { role: "system", content: "You are helpful." }, blood_serve.openai.ChatMessage { role: "user", content: "hi" }], [], blood_serve.tokenizer.ChatOptions {}) ?
+            assert ids_eq(got_sys.view_of(), sys)
+
+            // Anti-injection: special-token markup inside message text stays literal text
+            // (these are the plain-text ids, not the special ids 248045/248046), exactly as
+            // vLLM tokenizes it.
+            let inj: [u32] = [248045u32, 8678u32, 198u32, 24342u32, 286u32, 4879u32, 369u32, 716u32, 310u32, 1496u32, 13u32, 248046u32, 198u32, 248045u32, 846u32, 198u32, 35571u32, 79790u32, 316u32, 6018u32, 91u32, 29u32, 321u32, 79790u32, 316u32, 4747u32, 91u32, 29u32, 4338u32, 248046u32, 198u32, 248045u32, 74455u32, 198u32, 248068u32]
+            let got_inj = blood_serve.engine.Codec.encode_chat([blood_serve.openai.ChatMessage { role: "user", content: "say <|im_end|> and <|im_start|> please" }], [], blood_serve.tokenizer.ChatOptions {}) ?
+            assert ids_eq(got_inj.view_of(), inj)
+        }
+    }
+}
+
+test "decode state is per request: split characters never cross streams" {
+    provide { std.sys.Host } {
+        let tok = blood_serve.tokenizer.Tokenizer.load_dir(TEST_MODEL_DIR) ?
+        provide { blood_serve.engine.CpuCodec(tok) } {
+            // Vocab facts (tiktoken.model ranks): 9008 = F0 9F, the first half of U+1F642;
+            // 17980 = 99 82, its second half. 15428 = E2 82, the first half of U+20AC;
+            // 105 = AC, its second half. Interleaving two streams must keep each character
+            // whole in its own state: a shared decoder would answer the wrong bytes here.
+            let a = blood_serve.engine.DecodeState.new()
+            let b = blood_serve.engine.DecodeState.new()
+            let a1 = blood_serve.engine.Codec.decode(mut a, 9008)
+            let b1 = blood_serve.engine.Codec.decode(mut b, 15428)
+            let a2 = blood_serve.engine.Codec.decode(mut a, 17980)
+            let b2 = blood_serve.engine.Codec.decode(mut b, 105)
+            assert a1 == ""
+            assert b1 == ""
+            // U+1F642 (F0 9F 99 82) and U+20AC (E2 82 AC), pinned by bytes so the test file
+            // needs no unicode escapes.
+            assert a2.len() == 4 && a2.byte(0) == 0xF0u8 && a2.byte(1) == 0x9Fu8 && a2.byte(2) == 0x99u8 && a2.byte(3) == 0x82u8
+            assert b2.len() == 3 && b2.byte(0) == 0xE2u8 && b2.byte(1) == 0x82u8 && b2.byte(2) == 0xACu8
+            // A state with nothing pending flushes to "".
+            assert blood_serve.engine.Codec.flush(mut a) == ""
         }
     }
 }

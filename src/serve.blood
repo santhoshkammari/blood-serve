@@ -12,7 +12,7 @@ namespace blood_serve
 pub fn serve(dir: str, port: u16, workers: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
     fails { blood_serve.tokenizer.Error, std.sys.IoError } {
     let tok = blood_serve.tokenizer.Tokenizer.load_dir(dir)?
-    provide { blood_serve.engine.CpuCodec(tok, std.sync.Mutex.new(blood_serve.tokenizer.StreamingDecoder.new())) } {
+    provide { blood_serve.engine.CpuCodec(tok) } {
         provide { blood_serve.engine.CpuEngine(std.sync.Mutex.new(Vec.new()), dir.clone(), workers, 40) } {
             blood_serve.http.serve(port)?
         }
