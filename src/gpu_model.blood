@@ -76,6 +76,7 @@ pub fn programs() -> str fails { blood_serve.gpu.GpuError } {
     out.push(blood_serve.ptx_split.programs("gmu_up", RANK, false))
     out.push(out_program())
     out.push(inject_program())
+    out.push(blood_serve.ptx_mix.programs())
     out.push(blood_serve.ptxdraft.programs())
     out
 }
@@ -379,6 +380,11 @@ priv fn mix_go(l: Layer, w: MixerDev, n: u64) needs { blood_serve.gpu.Accelerato
     blood_serve.gpu.Accelerator.start("gmo_out", (8, n), (256, 1), [l.U, l.gate, l.mixed, n])?
 }
 
+/// `mix_go` for a long pass, with the roots of the streams in `l.U`.
+pub fn mix_long(l: Layer, w: MixerDev, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.ptx_mix.mix(l.x, l.U, w.down, w.up, w.norm, l.sbuf, l.mixed, l.logits, n)?
+}
+
 /// The full-attention branch on the device: `blood_serve.ptx_attn.launch` over the `n` rows of
 /// `D` f32 at `x_at`, writing `n * D` floats to `out_at`, with the block's weights, cache and
 /// rope table and the layer's scratch. The mixed rows stay where the mixer wrote them and the
@@ -493,7 +499,9 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
     fails { blood_serve.gpu.GpuError, attention.Error } {
     let parts: Vec<(str, u64)> = []
     let t0 = std.time.wall_ns().to_u64()
-    mix_go(l, l.attn_mix, n)?
+    // A long pass has no normed copy of the residual: `l.U` has the roots instead.
+    let long = n >= blood_serve.ptx_mix.LONG
+    if long { blood_serve.ptx_mix.roots(l.x, l.U, n)?; mix_long(l, l.attn_mix, n)? } else { mix_go(l, l.attn_mix, n)? }
     if l.gdn is .Some(d) {
         blood_serve.ptxgdn.run_seqs_at(d, l.mixed, l.branch, n, seqs_at, pool.seq_bytes, turns, blood_serve.ptx_attn.many_near(poss, n))?
     } else if l.attn_w is .Some(w) {
@@ -506,8 +514,13 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
                 pool.seq_bytes, seqs_at, poss_at, 0, maxp, l.mixed, l.branch, n, 1, blood_serve.ptx_attn.many_near(poss, n)) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         } }
     }
-    blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?
-    mix_go(l, l.ffn_mix, n)?
+    if long {
+        blood_serve.ptx_mix.add(l.x, l.U, l.branch, l.logits, n)?
+        mix_long(l, l.ffn_mix, n)?
+    } else {
+        blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?
+        mix_go(l, l.ffn_mix, n)?
+    }
     blood_serve.ptx_moe.launch_all(l.moe, l.mixed, l.branch, l.moe_bufs, n)?
     blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?
     if wait { wait_one(l.x)? }

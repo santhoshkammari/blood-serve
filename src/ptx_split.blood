@@ -69,8 +69,9 @@ priv const BUSY: u64 = 60
 pub fn programs(name: str, cols: u64, silu: bool) -> str {
     let out = tiles(name, cols, silu, false)
     if cols >= 2048 && !silu {
-        for t in STAGED { out.push(staged(name, cols, t, 8, true)); out.push(staged(name, cols, t, 8, false)) }
-        out.push(staged(name, cols, STAGED[0], 4, true))
+        for t in STAGED { out.push(staged(name, cols, t, 8, true, false)); out.push(staged(name, cols, t, 8, false, false)) }
+        out.push(staged(name, cols, STAGED[0], 4, true, false))
+        out.push(staged(name, cols, LARGE, 8, true, false))
     }
     out
 }
@@ -88,7 +89,12 @@ fn tiles(name: str, cols: u64, silu: bool, fine: bool) -> str {
 /// The tiles of the programs that keep their inputs in shared memory.
 priv const STAGED: [u64; 3] = [32, 64, 128]
 
+/// A tile for matrices that are too large for the GPU's cache, where every tile reads all the weights
+/// from memory. Half of a thread's registers hold sums.
+priv const LARGE: u64 = 256
+
 /// Steps of 32 columns in a round of a staged program, and sets of eight tokens that take turns.
+/// A program of the tile `LARGE` has registers for one step.
 priv const STEPS: u64 = 2
 priv const TOGETHER: u64 = 4
 
@@ -103,6 +109,8 @@ priv fn stage(rows: u64, n: u64) -> (u64, u64) {
     if rows < 8192 { return if n > 128 { (STAGED[0], 4) } else { (0, 0) } }
     let best = STAGED[0]
     for t in STAGED { if t < n * 2 { best = t } }
+    // Its groups take twice as long, so the GPU must be as full with them.
+    if n > LARGE / 2 && waves(rows, n, LARGE, 8) * 20 <= waves(rows, n, best, 8) * 11 { return (LARGE, 8) }
     // Groups run in waves, and a last one of a few groups takes as long as a full one. Nine warps
     // have no registers left to load inputs ahead, so they must save more than an eighth.
     (best, if waves(rows, n, best, 9) * 8 < waves(rows, n, best, 8) * 7 { 9 } else { 8 })
@@ -133,6 +141,25 @@ pub fn start(name: str, x: u64, x_stride: u64, w: u64, rows: u64, n: u64, o: To)
 priv fn args(x: u64, x_stride: u64, w: u64, rows: u64, n: u64, o: To) -> Vec<u64> {
     [x, w, o.out, n, rows, x_stride, o.out_stride, o.off, o.seqs, o.poss, o.slot_stride, o.mode, o.split, o.out2, o.out2_stride]
 }
+
+/// The programs of `start_mixer`.
+pub fn mixer_programs(name: str, cols: u64) -> str { "${staged(name, cols, STAGED[0], 4, true, true)}${staged(name, cols, STAGED[0], 8, false, true)}" }
+
+/// `start` for a mixer's down rows, with the residual itself as `x`: every group normalises what it
+/// reads, so the normed streams need no memory. For passes of more than 128 tokens.
+pub fn start_mixer(name: str, x: u64, x_stride: u64, w: u64, rows: u64, n: u64, o: To, roots: u64, gains: u64)
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let s = STAGED[0]
+    // Groups of nine warps read the inputs half as often, but are too few for a short pass.
+    let warps: u64 = if n > MANY { 9 } else { 4 }
+    let high = warps * 16
+    let a = args(x, x_stride, w, rows, n, o)
+    a.push(roots)
+    a.push(gains)
+    blood_serve.gpu.Accelerator.start("${name}_staged_${s}_$warps", ((rows + high - 1) / high, (n + s - 1) / s), (warps * 32, 1), a)?
+}
+
+priv const MANY: u64 = 1536
 
 // `%d20` the row's weights for this lane, `%d21` the token's inputs for it, `%f0` the sum, `%r20` row, `%r21` lane.
 fn single(name: str, cols: u64, silu: bool, fine: bool) -> str {
@@ -213,9 +240,13 @@ fn tiled(name: str, cols: u64, silu: bool, tokens: u64, fine: bool) -> str {
 // shared memory, in blocks of 512 bytes, one for eight tokens `s` and 32 columns `c`, 16 bytes a
 // lane. Then each warp multiplies all of them with its rows. So the inputs are read once a group and
 // not once a warp.
-fn staged(name: str, cols: u64, tokens: u64, fill: u64, ahead: bool) -> str {
+//
+// With `mixer` the inputs are the residual's streams, `%d15` has one over the root of each and `%d16`
+// the norm's gains, and an input is the product of the three; the rows below `split` go through
+// `silu`, as in `programs`.
+fn staged(name: str, cols: u64, tokens: u64, fill: u64, ahead: bool, mixer: bool) -> str {
     let sets = tokens / 8
-    let steps = STEPS
+    let steps: u64 = if tokens == LARGE { 1 } else { STEPS }
     let wide = steps * 32
     let each = sets * steps / fill
     let b = ".shared .align 16 .b8 sh[${sets * steps * 512}];\nmov.u32 %r28, %tid.x;\nshr.u32 %r24, %r28, 5;\nand.b32 %r21, %r28, 31;\nshr.u32 %r22, %r21, 2;\nand.b32 %r23, %r21, 3;\nmov.u32 %r20, %ctaid.x;\n"
@@ -228,6 +259,7 @@ fn staged(name: str, cols: u64, tokens: u64, fill: u64, ahead: bool) -> str {
     for i in 0..each {
         b.push("add.u32 %r34, %r33, $i;\ndiv.u32 %r30, %r34, $steps;\nrem.u32 %r34, %r34, $steps;\nshl.b32 %r30, %r30, 3;\nadd.u32 %r30, %r30, %r22;\nadd.u32 %r30, %r30, %r29;\nmin.u32 %r30, %r30, %r26;\n")
         b.push("mul.wide.u32 %d${40 + i}, %r30, %r5;\nmul.wide.u32 %d24, %r34, 128;\nadd.u64 %d${40 + i}, %d${40 + i}, %d24;\nadd.u64 %d${40 + i}, %d${40 + i}, %d23;\nadd.u64 %d${40 + i}, %d${40 + i}, %d0;\n")
+        if mixer { b.push("add.u64 %d${50 + i}, %d24, %d23;\nadd.u64 %d${50 + i}, %d${50 + i}, %d16;\nmul.wide.u32 %d${54 + i}, %r30, 16;\nadd.u64 %d${54 + i}, %d${54 + i}, %d15;\n") }
     }
     // The loads of a round, with `ahead` those of the inputs too, start before the products of the
     // round before it, so that memory and tensor cores work at the same time.
@@ -235,17 +267,25 @@ fn staged(name: str, cols: u64, tokens: u64, fill: u64, ahead: bool) -> str {
     for u in 0..steps { for r in 0..2u64 { loads.push(blood_serve.ptx.load4("b32", "%r", 60 + u * 8 + r * 4, "%d${20 + r}", u * 64)) } }
     let fills = ""
     for i in 0..each { fills.push(blood_serve.ptx.load_floats(130 + i * 8, 8, "%d${40 + i}", 0)) }
+    if mixer {
+        // `%r46` counts the columns loaded, 2048 a stream.
+        b.push("mov.u32 %r46, 0;\n")
+        fills.push("shr.u32 %r47, %r46, 11;\nshl.b32 %r47, %r47, 2;\ncvt.u64.u32 %d58, %r47;\nadd.u32 %r46, %r46, $wide;\n")
+        for i in 0..each { fills.push("add.u64 %d59, %d${54 + i}, %d58;\nld.global.f32 %f${240 + i}, [%d59];\n${blood_serve.ptx.load_floats(200 + i * 8, 8, "%d${50 + i}", 0)}") }
+    }
     b.push("${blood_serve.ptx.clear_floats(0, sets * 4)}mov.u32 %r27, ${cols / wide};\n${loads}${if ahead { "@%p7 bra rounds;\n$fills" } else { "" }}rounds:\n")
     for i in 0..steps * 8 { b.push("mov.b32 %r${200 + i}, %r${60 + i};\n") }
     b.push("@%p7 bra filled;\n")
     if !ahead { b.push(fills) }
     for i in 0..each {
+        if mixer { for j in i * 8..i * 8 + 8 { b.push("mul.rn.f32 %f${130 + j}, %f${130 + j}, %f${240 + i};\nmul.rn.f32 %f${130 + j}, %f${130 + j}, %f${200 + j};\n") } }
         b.push(blood_serve.ptx.packed(130 + i * 8, 190))
         b.push("st.shared.v4.b32 [%r32+${i * 512}], {%r190, %r191, %r192, %r193};\n")
     }
     b.push("filled:\n")
     for r in 0..2u64 { b.push("add.u64 %d${20 + r}, %d${20 + r}, ${steps * 64};\n") }
     for i in 0..each { b.push("add.u64 %d${40 + i}, %d${40 + i}, ${steps * 128};\n") }
+    if mixer { for i in 0..each { b.push("add.u64 %d${50 + i}, %d${50 + i}, ${steps * 128};\n") } }
     b.push("sub.u32 %r27, %r27, 1;\nsetp.ne.u32 %p1, %r27, 0;\n@!%p1 bra loaded;\n${loads}${if ahead { "@%p7 bra loaded;\n$fills" } else { "" }}loaded:\nbar.sync 0;\n")
     // Products that follow each other add to different sums, for one waits for the last on its own.
     for first in 0..sets / TOGETHER {
@@ -255,8 +295,8 @@ fn staged(name: str, cols: u64, tokens: u64, fill: u64, ahead: bool) -> str {
         }
     }
     b.push("bar.sync 0;\n@%p1 bra rounds;\nsetp.ge.u32 %p0, %r20, %r4;\n@%p0 ret;\n")
-    for s in 0..sets { b.push(stores(s * 4, s * 8, false)) }
-    blood_serve.ptx.kernel("${name}_staged_${tokens}_${if ahead { fill } else { 9 }}", 15, b)
+    for s in 0..sets { b.push(stores(s * 4, s * 8, mixer)) }
+    blood_serve.ptx.kernel("${name}_staged_${tokens}_${if ahead { fill } else { 9 }}", if mixer { 17 } else { 15 }, b)
 }
 
 /// Writes the four sums of `ptx.tensor` from `%f<first>` on, for the eight tokens from `%r29 + token` on.

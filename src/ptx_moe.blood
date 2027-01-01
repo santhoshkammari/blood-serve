@@ -25,6 +25,10 @@ pub const PICKS: u64 = TOP + 1
 /// The most pairs in a tile, `2^TILE_LOG`. A single token has no pairs to share.
 priv const TILE: u64 = 32
 priv const TILE_LOG: u64 = 5
+/// The same for passes of more than `MANY` tokens, where most experts have that many pairs.
+priv const LARGE: u64 = 64
+priv const LARGE_LOG: u64 = 6
+priv const MANY: u64 = 512
 
 /// The bytes of one expert: gate and up, and down.
 priv const GATE_UP_BYTES: u64 = 2 * FF * D * 2
@@ -179,6 +183,56 @@ fn tiles(gate_up: bool) -> str {
     blood_serve.ptx.kernel("${if gate_up { "moe_gate_up" } else { "moe_down" }}_$TILE", 5, b)
 }
 
+/// `tiles` for up to `LARGE` pairs. Each warp rounds the inputs of eight pairs to FP16 and leaves them in
+/// shared memory, 64 columns at a time, and multiplies those of all pairs with its rows, as
+/// `ptx_split.staged` does. The results of the gate and up rows are left as the FP16 numbers that the
+/// down rows would round them to.
+fn large(gate_up: bool) -> str {
+    let cols = if gate_up { D } else { FF }
+    let mats: u64 = if gate_up { 2 } else { 1 }
+    let sets = LARGE / 8
+    let steps: u64 = 2
+    let size: u64 = if gate_up { 4 } else { 2 }
+    let b = ".shared .align 16 .b8 sh[${sets * steps * 512}];\n${blood_serve.ptx.warps()}shl.b32 %r20, %r20, 4;\nshr.u32 %r22, %r21, 2;\nand.b32 %r23, %r21, 3;\nmov.u32 %r35, %tid.x;\nshr.u32 %r35, %r35, 5;\n"
+    b.push("mov.u32 %r25, %ctaid.y;\nmul.wide.u32 %d20, %r25, 16;\nadd.u64 %d20, %d20, %d0;\nld.global.v4.u32 {%r26, %r27, %r28, %r29}, [%d20];\nsetp.eq.u32 %p0, %r27, 0;\n@%p0 ret;\n")
+    b.push("mul.wide.u32 %d23, %r28, ${if gate_up { GATE_UP_BYTES } else { DOWN_BYTES }};\nadd.u64 %d23, %d23, %d3;\nadd.u32 %r30, %r20, %r22;\nmul.wide.u32 %d24, %r30, ${cols * 2};\nadd.u64 %d23, %d23, %d24;\n")
+    b.push("mul.wide.u32 %d24, %r23, 16;\nadd.u64 %d20, %d23, %d24;\nadd.u64 %d21, %d20, ${cols * 16};\nsub.u32 %r31, %r27, 1;\n")
+    // `%p(10 + s)`: the tile has no pairs in set `s`; `%p9`: nor in the one of this warp, whose inputs are at `%d30`.
+    for s in 0..sets { b.push("setp.le.u32 %p${10 + s}, %r27, ${s * 8};\n") }
+    b.push("shl.b32 %r30, %r35, 3;\nsetp.le.u32 %p9, %r27, %r30;\nadd.u32 %r30, %r30, %r22;\nmin.u32 %r30, %r31, %r30;\nadd.u32 %r30, %r30, %r26;\n")
+    if gate_up { b.push("mul.wide.u32 %d23, %r30, 4;\nadd.u64 %d23, %d23, %d2;\nld.global.u32 %r30, [%d23];\n") }
+    b.push("mul.wide.u32 %d30, %r30, ${cols * size};\nadd.u64 %d30, %d30, %d1;\nmul.wide.u32 %d24, %r23, ${8 * size};\nadd.u64 %d30, %d30, %d24;\n")
+    b.push("mov.u32 %r32, sh;\nshl.b32 %r33, %r21, 4;\nadd.u32 %r32, %r32, %r33;\nmul.lo.u32 %r33, %r35, ${steps * 512};\nadd.u32 %r33, %r33, %r32;\n")
+    let weights = ""
+    for m in 0..mats { for u in 0..steps { for r in 0..2u64 { weights.push(blood_serve.ptx.load4("b32", "%r", 60 + (m * steps + u) * 8 + r * 4, "%d${20 + r}", m * FF * D * 2 + u * 64)) } } }
+    let inputs = ""
+    for u in 0..steps { inputs.push(if gate_up { blood_serve.ptx.load_floats(130 + u * 8, 8, "%d30", u * 128) } else { blood_serve.ptx.load4("b32", "%r", 190 + u * 4, "%d30", u * 64) }) }
+    b.push("${blood_serve.ptx.clear_floats(0, sets * mats * 4)}mov.u32 %r25, ${cols / 32 / steps};\n${weights}@%p9 bra rounds;\n${inputs}rounds:\n")
+    for i in 0..mats * steps * 8 { b.push("mov.b32 %r${100 + i}, %r${60 + i};\n") }
+    b.push("@%p9 bra filled;\n")
+    for u in 0..steps { b.push("${if gate_up { blood_serve.ptx.packed(130 + u * 8, 190 + u * 4) } else { "" }}st.shared.v4.b32 [%r33+${u * 512}], {%r${190 + u * 4}, %r${191 + u * 4}, %r${192 + u * 4}, %r${193 + u * 4}};\n") }
+    b.push("filled:\nadd.u64 %d20, %d20, ${steps * 64};\nadd.u64 %d21, %d21, ${steps * 64};\nadd.u64 %d30, %d30, ${steps * 32 * size};\nsub.u32 %r25, %r25, 1;\nsetp.ne.u32 %p1, %r25, 0;\n@!%p1 bra loaded;\n${weights}@%p9 bra loaded;\n${inputs}loaded:\nbar.sync 0;\n")
+    for s in 0..sets {
+        b.push("@%p${10 + s} bra multiplied;\n")
+        for u in 0..steps { b.push("ld.shared.v4.b32 {%r${200 + u * 4}, %r${201 + u * 4}, %r${202 + u * 4}, %r${203 + u * 4}}, [%r32+${(s * steps + u) * 512}];\n") }
+        for u in 0..steps { for part in 0..2u64 { for m in 0..mats { b.push(blood_serve.ptx.tensor_part((s * mats + m) * 4, 100 + (m * steps + u) * 8, 200 + u * 4, part)) } } }
+    }
+    b.push("multiplied:\nbar.sync 0;\n@%p1 bra rounds;\n")
+    for s in 0..sets {
+        b.push("@%p${10 + s} ret;\n")
+        for i in 0..4u64 {
+            let f = s * mats * 4 + i
+            b.push(unscale(f))
+            if gate_up { b.push("${unscale(f + 4)}${blood_serve.ptx.silu(f, 136)}mul.rn.f32 %f$f, %f$f, %f${f + 4};\ncvt.rn.f16.f32 %h0, %f$f;\n") }
+            let out: u64 = if gate_up { 2 } else { 4 }
+            b.push("shl.b32 %r30, %r23, 1;\nadd.u32 %r30, %r30, ${s * 8 + i % 2};\nsetp.lt.u32 %p2, %r30, %r27;\nadd.u32 %r30, %r30, %r26;\nmul.wide.u32 %d25, %r30, ${(if gate_up { FF } else { D }) * out};\nadd.u64 %d25, %d25, %d4;\n")
+            b.push("add.u32 %r31, %r20, %r22;\nmul.wide.u32 %d26, %r31, $out;\nadd.u64 %d25, %d25, %d26;\n")
+            b.push(if gate_up { "@%p2 st.global.b16 [%d25+${i / 2 * 16}], %h0;\n" } else { "@%p2 st.global.f32 [%d25+${i / 2 * 32}], %f$f;\n" })
+        }
+    }
+    blood_serve.ptx.kernel("${if gate_up { "moe_gate_up" } else { "moe_down" }}_$LARGE", 5, b)
+}
+
 /// The weighted sum, a thread a channel: `%d0` the place of each pair, `%d1` its weight, `%d2` the
 /// experts' results by place, `%d3` out, `%r4` tokens.
 fn blend() -> str {
@@ -193,7 +247,7 @@ fn blend() -> str {
 /// Every program of this file, with the usual header.
 pub fn programs() -> str {
     let out = "${blood_serve.ptx.HEAD}${blood_serve.ptx_split.fine_programs("moe_router", D)}${route()}${sort()}${blend()}"
-    out.push("${single(true)}${single(false)}${tiles(true)}${tiles(false)}")
+    out.push("${single(true)}${single(false)}${tiles(true)}${tiles(false)}${large(true)}${large(false)}")
     out
 }
 
@@ -299,7 +353,7 @@ pub fn run(dev: Dev, x: [f32], tokens: u64) -> Result needs { blood_serve.gpu.Ac
 pub fn launch_all(dev: Dev, x_at: u64, out_at: u64, bufs: Bufs, tokens: u64)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     let pairs = tokens * PICKS
-    let (most, log): (u64, u64) = if tokens == 1 { (1, 0) } else { (TILE, TILE_LOG) }
+    let (most, log): (u64, u64) = if tokens == 1 { (1, 0) } else if tokens > MANY { (LARGE, LARGE_LOG) } else { (TILE, TILE_LOG) }
     // Rows that a group works on.
     let high: u64 = if most == 1 { 8 } else { 128 }
     // No more tiles than this: each expert has at most one that is not full.

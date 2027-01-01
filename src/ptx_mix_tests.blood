@@ -1,0 +1,95 @@
+/// The programs of a long pass against the plain ones of `gpu_model`, on made-up weights: 300 tokens,
+/// not a multiple of any tile. Needs a GPU but no model.
+namespace blood_serve.ptx_mix
+
+const N: u64 = 300
+
+/// Numbers that look random, the same every time.
+fn noise(mut state: u64) -> u64 {
+    state = (state * 1103515245 + 12345) % 2147483648
+    state / 65536
+}
+
+fn floats(mut state: u64, count: u64, scale: f32, base: f32) -> Vec<f32> {
+    let out = Vec.filled(count, 0.0f32)
+    for i in 0..count { out[i] = base + scale * (noise(mut state).to_f32() / 16384.0 - 1.0) }
+    out
+}
+
+/// FP16 weights as `ptx.to_half` leaves them: a sign, a size from 8 to 256, and seven bits after the point.
+fn halves(mut state: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        let bits = (noise(mut state) % 2) * 32768 + (18 + noise(mut state) % 5) * 1024 + (noise(mut state) % 128) * 8
+        out.push((bits % 256).to_u8())
+        out.push((bits / 256).to_u8())
+    }
+    out
+}
+
+fn off(a: [f32], b: [f32]) -> f32 {
+    let num: f32 = 0.0
+    let den: f32 = 0.0
+    for i in 0..a.len() { num += (a[i] - b[i]) * (a[i] - b[i]); den += b[i] * b[i] }
+    num.sqrt() / den.sqrt()
+}
+
+test "mixer of a long pass" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let text = "${blood_serve.gpu_model.programs()?}"
+        let cuda = blood_serve.cuda.Cuda.open(text) catch { blood_serve.gpu.GpuError { why } => { dbg("open: $why"); fail blood_serve.gpu.GpuError { why } } }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let seed: u64 = 7
+            let x = blood_serve.gpu.Accelerator.reserve(N * WIDE * 4)?
+            let u = blood_serve.gpu.Accelerator.reserve(N * WIDE * 4)?
+            let gate = blood_serve.gpu.Accelerator.reserve(N * WIDE * 4)?
+            let root = blood_serve.gpu.Accelerator.reserve(N * 16)?
+            let low = blood_serve.gpu.Accelerator.reserve(N * 1024)?
+            let mixed = blood_serve.gpu.Accelerator.reserve(N * 8192)?
+            let logits = blood_serve.gpu.Accelerator.reserve(N * 16)?
+            let branch = blood_serve.gpu.Accelerator.reserve(N * 8192)?
+            let down = blood_serve.gpu.Accelerator.reserve(DOWN_ROWS * WIDE * 2)?
+            let up = blood_serve.gpu.Accelerator.reserve(WIDE * 512)?
+            let norm = blood_serve.gpu.Accelerator.reserve(WIDE * 4)?
+            let xs = floats(mut seed, N * WIDE, 3.0, 0.1)
+            blood_serve.gpu.Accelerator.write_floats(branch, floats(mut seed, N * 2048, 2.0, 0.0))?
+            blood_serve.gpu.Accelerator.write_floats(norm, floats(mut seed, WIDE, 0.5, 1.0))?
+            blood_serve.gpu.Accelerator.write(down, halves(mut seed, DOWN_ROWS * WIDE))?
+            blood_serve.gpu.Accelerator.write(up, halves(mut seed, WIDE * 256))?
+            let got: Vec<Vec<f32>> = []
+            for long in [false, true] {
+                blood_serve.gpu.Accelerator.write_floats(x, xs)?
+                // Two mixers with an injection between them, as in a layer.
+                for turn in 0..2u64 {
+                    if long {
+                        if turn == 0 { roots(x, root, N)? } else { add(x, root, branch, logits, N)? }
+                        mix(x, root, down, up, norm, low, mixed, logits, N)?
+                    } else {
+                        if turn == 1 { blood_serve.gpu.Accelerator.start("gmi_inject", (8, N), (256, 1), [x, branch, logits, N])? }
+                        blood_serve.gpu.Accelerator.start("gm_norm", (STREAMS, N), (256, 1), [x, norm, u])?
+                        let o = blood_serve.ptx_split.to(low, 1024)
+                        o.split = 256
+                        o.out2 = logits
+                        o.out2_stride = 16
+                        blood_serve.ptx_split.start("gmd_down", u, WIDE * 4, down, DOWN_ROWS, N, o)?
+                        let short = blood_serve.ptx_split.to(gate, WIDE * 4)
+                        short.short = true
+                        blood_serve.ptx_split.start("gmu_up", low, 1024, up, WIDE, N, short)?
+                        blood_serve.gpu.Accelerator.start("gmo_out", (8, N), (256, 1), [u, gate, mixed, N])?
+                    }
+                    for (at, count) in [(mixed, N * 2048), (logits, N * 4), (low, N * 256), (x, N * WIDE)] {
+                        let v = Vec.filled(count, 0.0f32)
+                        blood_serve.gpu.Accelerator.read_floats(mut v, at)?
+                        got.push(v)
+                    }
+                }
+            }
+            for i in 0..8 {
+                let d = off(got[8 + i], got[i])
+                dbg("part $i: $d")
+                // Another order of additions, and after the injection other roundings of the inputs to FP16.
+                assert d < 1.0e-4
+            }
+        }
+    }
+}

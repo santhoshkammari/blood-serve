@@ -1,0 +1,104 @@
+/// The hyper-connection mixers of a long pass. The residual is the largest thing a pass reads and
+/// writes, 32 KiB a token, and the plain programs (`gpu_model.mix_go`) cross it seven times for one
+/// mixer and its injection. These cross it four times: the injection also leaves one over the root of
+/// each new stream, the down product and the output normalise what they read on their own, and the
+/// gate goes from the up product to the output in shared memory. The maths is that of `q4moe.mix`.
+namespace blood_serve.ptx_mix
+
+const WIDE: u64 = 8192
+const DOWN_ROWS: u64 = 260
+const STREAMS: u64 = 4
+/// Tokens and channels of a group of `gmx_up`.
+const TOKENS: u64 = 64
+const CHANNELS: u64 = 32
+
+/// The shortest pass these programs are for.
+pub const LONG: u64 = 256
+
+/// One group a stream (`ctaid.x`) of a token (`ctaid.y`), eight channels a thread. `%d0` the residual,
+/// `%d1` one over the roots, four a token. With `add`, first `x[k] += branch * 2 * sigmoid(logits[k])`:
+/// `%d2` the branch, `%d3` the logits.
+fn roots_program(name: str, add: bool) -> str {
+    let b = ".shared .align 16 .b8 sh[32];\nmov.u32 %r20, %tid.x;\nmov.u32 %r21, %ctaid.x;\nmov.u32 %r22, %ctaid.y;\nmov.u32 %r23, sh;\n"
+    b.push("mul.wide.u32 %d20, %r21, 8192;\nmul.wide.u32 %d21, %r20, 32;\nadd.u64 %d20, %d20, %d21;\nmul.wide.u32 %d22, %r22, 32768;\nadd.u64 %d20, %d20, %d22;\nadd.u64 %d0, %d0, %d20;\n")
+    b.push("mul.wide.u32 %d23, %r22, 16;\nmul.wide.u32 %d24, %r21, 4;\nadd.u64 %d23, %d23, %d24;\nadd.u64 %d1, %d1, %d23;\n${blood_serve.ptx.load_floats(10, 8, "%d0", 0)}")
+    if add {
+        b.push("mul.wide.u32 %d22, %r22, 8192;\nadd.u64 %d22, %d22, %d21;\nadd.u64 %d2, %d2, %d22;\nadd.u64 %d3, %d3, %d23;\n${blood_serve.ptx.load_floats(20, 8, "%d2", 0)}ld.global.f32 %f30, [%d3];\n${blood_serve.ptx.sigmoid(30, 30)}add.rn.f32 %f30, %f30, %f30;\n")
+        for i in 0..8u64 { b.push("fma.rn.f32 %f${10 + i}, %f${20 + i}, %f30, %f${10 + i};\n") }
+        b.push("${blood_serve.ptx.store4(10, "%d0", 0)}${blood_serve.ptx.store4(14, "%d0", 16)}")
+    }
+    b.push("mov.f32 %f0, 0f00000000;\n")
+    for i in 0..8u64 { b.push("fma.rn.f32 %f0, %f${10 + i}, %f${10 + i}, %f0;\n") }
+    b.push("${blood_serve.ptx.sum_lanes([0], 1)}and.b32 %r24, %r20, 31;\nsetp.eq.u32 %p1, %r24, 0;\nshr.u32 %r25, %r20, 3;\nadd.u32 %r25, %r25, %r23;\n@%p1 st.shared.f32 [%r25], %f0;\nbar.sync 0;\nsetp.ne.u32 %p1, %r20, 0;\n@%p1 ret;\n")
+    b.push("ld.shared.v4.f32 {%f2, %f3, %f4, %f5}, [%r23];\nld.shared.v4.f32 {%f6, %f7, %f8, %f9}, [%r23+16];\n${blood_serve.ptx.sum8(2)}")
+    b.push("mul.rn.f32 %f2, %f2, ${blood_serve.ptx.float(1.0f32 / 2048.0f32)};\nadd.rn.f32 %f2, %f2, ${blood_serve.ptx.float(1.0e-6f32)};\n${blood_serve.ptx.inverse_root(2, 2)}st.global.f32 [%d1], %f2;\n")
+    blood_serve.ptx.kernel(name, 4, b)
+}
+
+/// The up product and the mean over the streams: `mixed = sum_k x[k] * root[k] * gain[k] * sigmoid(gate[k]) / 4`.
+/// A group has 32 channels of 64 tokens: warp `w` the gate of stream `w % 4` for 16 of the channels, in
+/// the layout of `ptx.tensor`. Then it adds the streams of its 16 channels for a quarter of the tokens.
+/// `%d0` the low rank rows, `%d1` the up weights, `%d2` the residual, `%d3` the roots, `%d4` the gains,
+/// `%d5` mixed, `%r6` tokens.
+fn up_program() -> str {
+    let sets = TOKENS / 8
+    let b = ".shared .align 16 .b8 sh[${sets * 4096}];\nmov.u32 %r28, %tid.x;\nshr.u32 %r24, %r28, 5;\nand.b32 %r21, %r28, 31;\nshr.u32 %r22, %r21, 2;\nand.b32 %r23, %r21, 3;\nsub.u32 %r26, %r6, 1;\n"
+    // `%r20` the warp's first channel, `%r25` its stream, `%r29` the group's first token.
+    b.push("mov.u32 %r20, %ctaid.x;\nshl.b32 %r20, %r20, 5;\nshr.u32 %r27, %r24, 2;\nshl.b32 %r30, %r27, 4;\nadd.u32 %r20, %r20, %r30;\nand.b32 %r25, %r24, 3;\nmov.u32 %r29, %ctaid.y;\nmul.lo.u32 %r29, %r29, $TOKENS;\nmul.wide.u32 %d22, %r23, 16;\nmul.wide.u32 %d23, %r23, 32;\n")
+    for r in 0..2u64 { b.push("shl.b32 %r30, %r25, 11;\nadd.u32 %r30, %r30, %r20;\nadd.u32 %r30, %r30, %r22;\nadd.u32 %r30, %r30, ${r * 8};\nmul.wide.u32 %d${20 + r}, %r30, 512;\nadd.u64 %d${20 + r}, %d${20 + r}, %d22;\nadd.u64 %d${20 + r}, %d${20 + r}, %d1;\n") }
+    for s in 0..sets { b.push("add.u32 %r30, %r29, %r22;\nadd.u32 %r30, %r30, ${s * 8};\nmin.u32 %r30, %r30, %r26;\nmul.wide.u32 %d${30 + s}, %r30, 1024;\nadd.u64 %d${30 + s}, %d${30 + s}, %d23;\nadd.u64 %d${30 + s}, %d${30 + s}, %d0;\n") }
+    b.push("${blood_serve.ptx.clear_floats(0, sets * 4)}mov.u32 %r31, 4;\nrounds:\n")
+    for u in 0..2u64 { for r in 0..2u64 { b.push(blood_serve.ptx.load4("b32", "%r", 60 + u * 8 + r * 4, "%d${20 + r}", u * 64)) } }
+    for u in 0..2u64 { for s in 0..sets { b.push(blood_serve.ptx.load_floats(40 + (u * sets + s) * 8, 8, "%d${30 + s}", u * 128)) } }
+    for u in 0..2u64 { for s in 0..sets { b.push("${blood_serve.ptx.packed(40 + (u * sets + s) * 8, 150)}${blood_serve.ptx.tensor(s * 4, 60 + u * 8, 150)}") } }
+    for r in 0..2u64 { b.push("add.u64 %d${20 + r}, %d${20 + r}, 128;\n") }
+    for s in 0..sets { b.push("add.u64 %d${30 + s}, %d${30 + s}, 256;\n") }
+    b.push("sub.u32 %r31, %r31, 1;\nsetp.ne.u32 %p1, %r31, 0;\n@%p1 bra rounds;\n")
+    b.push("mov.u32 %r32, sh;\nshl.b32 %r33, %r21, 4;\nadd.u32 %r32, %r32, %r33;\nmul.lo.u32 %r33, %r24, ${sets * 512};\nadd.u32 %r33, %r33, %r32;\n")
+    for s in 0..sets { b.push("st.shared.v4.f32 [%r33+${s * 512}], {%f${s * 4}, %f${s * 4 + 1}, %f${s * 4 + 2}, %f${s * 4 + 3}};\n") }
+    // From here `%r25` is the quarter of the tokens, and `%r33` where its gates are, 16 KiB for 16 channels.
+    b.push("bar.sync 0;\nmul.lo.u32 %r33, %r27, ${sets * 2048};\nadd.u32 %r33, %r33, %r32;\nmul.lo.u32 %r34, %r25, ${sets / 4 * 512};\nadd.u32 %r33, %r33, %r34;\nmul.lo.u32 %r34, %r25, ${TOKENS / 4};\nadd.u32 %r29, %r29, %r34;\nshl.b32 %r34, %r23, 1;\nadd.u32 %r29, %r29, %r34;\nadd.u32 %r20, %r20, %r22;\n")
+    for s in 0..sets / 4 {
+        for k in 0..STREAMS { b.push("ld.shared.v4.f32 {%f${40 + k * 4}, %f${41 + k * 4}, %f${42 + k * 4}, %f${43 + k * 4}}, [%r33+${k * sets * 512 + s * 512}];\n") }
+        // `%f(60 + ..)` the residual, `%f(80 + ..)` the roots, `%f(100 + ..)` the gains.
+        for i in 0..4u64 {
+            b.push("add.u32 %r40, %r20, ${i / 2 * 8};\nadd.u32 %r41, %r29, ${s * 8 + i % 2};\nmin.u32 %r42, %r41, %r26;\nmul.wide.u32 %d25, %r40, 4;\nmul.wide.u32 %d26, %r42, 32768;\nadd.u64 %d26, %d26, %d25;\nadd.u64 %d26, %d26, %d2;\nadd.u64 %d27, %d25, %d4;\nmul.wide.u32 %d28, %r42, 16;\nadd.u64 %d28, %d28, %d3;\n")
+            for k in 0..STREAMS { b.push("ld.global.f32 %f${60 + i * 4 + k}, [%d26+${k * 8192}];\n") }
+            for k in 0..STREAMS { b.push("ld.global.f32 %f${100 + i * 4 + k}, [%d27+${k * 8192}];\n") }
+            b.push("ld.global.v4.f32 {%f${80 + i * 4}, %f${81 + i * 4}, %f${82 + i * 4}, %f${83 + i * 4}}, [%d28];\n")
+        }
+        for i in 0..4u64 {
+            b.push("mov.f32 %f120, 0f00000000;\n")
+            for k in 0..STREAMS {
+                let v = i * 4 + k
+                b.push("mul.rn.f32 %f121, %f${40 + k * 4 + i}, ${blood_serve.ptx.float(1.0f32 / blood_serve.ptx.HALF_SCALE)};\n${blood_serve.ptx.sigmoid(121, 121)}mul.rn.f32 %f${60 + v}, %f${60 + v}, %f${80 + v};\nmul.rn.f32 %f${60 + v}, %f${60 + v}, %f${100 + v};\nfma.rn.f32 %f120, %f${60 + v}, %f121, %f120;\n")
+            }
+            b.push("mul.rn.f32 %f120, %f120, ${blood_serve.ptx.float(0.25f32)};\nadd.u32 %r40, %r20, ${i / 2 * 8};\nadd.u32 %r41, %r29, ${s * 8 + i % 2};\nsetp.lt.u32 %p2, %r41, %r6;\nmul.wide.u32 %d25, %r40, 4;\nmul.wide.u32 %d26, %r41, 8192;\nadd.u64 %d26, %d26, %d25;\nadd.u64 %d26, %d26, %d5;\n@%p2 st.global.f32 [%d26], %f120;\n")
+        }
+    }
+    blood_serve.ptx.kernel("gmx_up", 7, b)
+}
+
+pub fn programs() -> str { "${roots_program("gmx_roots", false)}${roots_program("gmx_add", true)}${blood_serve.ptx_split.mixer_programs("gmx_down", WIDE)}${up_program()}" }
+
+/// One over the root of each stream of `x`, to `roots`: for a residual that `add` did not write last.
+pub fn roots(x: u64, roots: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.gpu.Accelerator.start("gmx_roots", (STREAMS, n), (256, 1), [x, roots, 0, 0])?
+}
+
+/// Adds the branch to the residual, and leaves the new roots.
+pub fn add(x: u64, roots: u64, branch: u64, logits: u64, n: u64) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    blood_serve.gpu.Accelerator.start("gmx_add", (STREAMS, n), (256, 1), [x, roots, branch, logits])?
+}
+
+/// The mixer with the weights `down`, `up` and `norm`, from `x` and its `roots` to `mixed` and
+/// `logits`. `low` is scratch, 256 F32 a token.
+pub fn mix(x: u64, roots: u64, down: u64, up: u64, norm: u64, low: u64, mixed: u64, logits: u64, n: u64)
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let o = blood_serve.ptx_split.to(low, 1024)
+    o.split = 256
+    o.out2 = logits
+    o.out2_stride = STREAMS * 4
+    blood_serve.ptx_split.start_mixer("gmx_down", x, WIDE * 4, down, DOWN_ROWS, n, o, roots, norm)?
+    blood_serve.gpu.Accelerator.start("gmx_up", (2048 / CHANNELS, (n + TOKENS - 1) / TOKENS), (256, 1), [low, up, x, roots, norm, mixed, n])?
+}

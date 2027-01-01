@@ -10,8 +10,8 @@ namespace blood_serve.copying
 const SAME: u64 = 3
 pub const SURE: u64 = 8
 /// The shortest limit of a draft, and how many times longer it gets when all of a draft was right.
-const REACH: u64 = 8
-const GROWTH: u64 = 4
+const REACH: u64 = 32
+const GROWTH: u64 = 8
 /// The longest piece an edit may take out or put in, and the drafts without a right token after
 /// which another place is looked for.
 const LONGEST: u64 = 16

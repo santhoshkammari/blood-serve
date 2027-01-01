@@ -736,6 +736,33 @@ pub fn gpubench(dir: str, users: u64, n_new: u64, ctx: u64, watched: bool, draft
 /// The prompt tokens of a pass in `gputext`.
 priv const CHUNK: u64 = 1024
 
+/// Where two runs of `gputext` first differ for a user, and how near a tie that was: the text up to
+/// there is read again, in large and in small passes, and the logits of both tokens are printed.
+/// A difference as small as that between the two readings is rounding.
+priv fn split(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q4.Model, u: u64, prompt: [u32], a: [u32], b: [u32], n: u64)
+    needs { std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator }
+    fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
+    let at: u64 = 0
+    while at < n && a[at] == b[at] { at += 1 }
+    if at == n { return () }
+    let text = prompt.to_vec()
+    for i in 0..at { text.push(a[i]) }
+    for chunk in [CHUNK, 200u64] {
+        reset_slot(mut eng, u)?
+        let from: u64 = 0
+        while from < text.len() {
+            let to = if from + chunk < text.len() { from + chunk } else { text.len() }
+            let _ = pass_rows(mut eng, files, m, Vec.filled(to - from, u.to_u32()), text[from..to], [])?
+            if to == text.len() {
+                let all = Vec.filled(blood_serve.ptx_head.VOCAB, 0.0f32)
+                blood_serve.gpu.Accelerator.read_floats(mut all, eng.hd.logits + (to - from - 1) * blood_serve.ptx_head.VOCAB * 4)?
+                say("user $u differs from token $at: ${a[at]} without copies, ${b[at]} with; logits in passes of $chunk: ${all[a[at]]} and ${all[b[at]]}\n")
+            }
+            from = to
+        }
+    }
+}
+
 /// Speed on a real text: `users` sequences that continue the text of a file, `n_new` tokens each,
 /// first without copied drafts and then with up to `copies` of them. Prints both speeds, how many
 /// of the tokens are the same, and the text of the first user.
@@ -785,6 +812,7 @@ pub fn gputext(dir: str, path: str, users: u64, n_new: u64, copies: u64) -> u8
             say("copies=$most rounds=$rounds total_tok_s=${users * (n_new - 1) * 1000000000 / ns}")
             if most > 0 {
                 say(" same_tokens=$same of ${users * n_new}\n${blood_serve.tokenizer.Tokenizer.decode(tok, got[0], false)}\n")
+                for u in 0..users { split(mut eng, files, m, u, prompts[u], before[u], got[u], n_new)? }
             } else { say("\n") }
             before = got
         }

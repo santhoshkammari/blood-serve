@@ -34,7 +34,22 @@ priv fn gpu_matches_cpu() needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, 
     // The GPU: the same block through the PTX programs.
     let dev = upload(experts)?
     let res = run(dev, x, tokens)?
+    // The same tokens 30 times over take the programs of a long pass.
+    let many: Vec<f32> = []
+    for _ in 0..30 { for v in x { many.push(v) } }
+    let long = run(dev, many, tokens * 30)?
     free(dev)
+    for t in 0..tokens * 30 {
+        let num: f32 = 0.0
+        let den: f32 = 0.0
+        for j in 0..D {
+            let want = res.out[t % tokens * D + j]
+            num += (long.out[t * D + j] - want) * (long.out[t * D + j] - want)
+            den += want * want
+        }
+        assert num.sqrt() / den.sqrt() < 0.001
+        for k in 0..TOP { assert long.order[t * TOP + k] == res.order[t % tokens * TOP + k] }
+    }
     let worst: f32 = 0.0
     let worst_abs: f32 = 0.0
     let same = true
