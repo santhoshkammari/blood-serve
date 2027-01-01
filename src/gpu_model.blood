@@ -260,7 +260,7 @@ pub fn load_block(files: blood_serve.st.Files, b: blood_serve.q4.Block, base: st
         router: b.router, gate: b.gate, up: b.up, down: b.down,
         shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
     }
-    let moe = blood_serve.ptx_moe.upload(experts)?
+    let moe = if b.four.len() > 0 { blood_serve.ptx_moe.upload_four(files, b.four, experts)? } else { blood_serve.ptx_moe.upload(experts)? }
     let bufs = if before.len() > 0 { before[0].moe_bufs } else { blood_serve.ptx_moe.buffers(nmax)? }
     let attn_mix = MixerDev {
         down: take(mut allocs, DOWN_ROOM * WIDE * 2)?,

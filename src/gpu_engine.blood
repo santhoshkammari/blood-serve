@@ -137,12 +137,12 @@ priv fn state_bytes(n_layers: u64, slots: u64, nmax: u64, ctx: u64) -> u64 {
 
 /// One layer's reservations, the same formulas `gpu_model.load` and its sub-uploads use: the
 /// weights, the scratch and the MoE buffers. Weights dominate; the ledger is exact for what
-/// `load` reserves today. With `shared` the scratch is that of the layers before.
-priv fn layer_bytes(phys: u64, rows: u64, ctx: u64, shared: bool) -> u64 {
+/// `load` reserves today. With `shared` the scratch is that of the layers before, and with `four` the experts are in 4 bits.
+priv fn layer_bytes(phys: u64, rows: u64, ctx: u64, shared: bool, four: bool) -> u64 {
     let rec = phys % 4 != 3
     let b: u64 = 0
     let nmax = if shared && phys > 0 { 0 } else { rows }
-    b += blood_serve.ptx_moe.WEIGHT_BYTES + nmax * blood_serve.ptx_moe.TOKEN_BYTES
+    b += blood_serve.ptx_moe.weight_bytes(four) + nmax * blood_serve.ptx_moe.TOKEN_BYTES
     // The two hyper-connection mixers.
     b += 2 * (RANK * WIDE * 2 + STREAMS * WIDE * 2 + WIDE * RANK * 2 + WIDE * 4)
     // The layer's activation buffers.
@@ -234,7 +234,7 @@ pub fn open_with(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers:
     let base = head_bytes(nmax) + state_bytes(n_layers, slots, nmax, ctx)
     let peak = base
     for phys in 0..n_layers {
-        let lb = layer_bytes(phys, rows, ctx, keep)
+        let lb = layer_bytes(phys, rows, ctx, keep, m.blocks[phys].four.len() > 0)
         if keep { peak += lb } else if lb > peak - base { peak = base + lb }
     }
     let layers: Vec<blood_serve.gpu_model.Layer> = []
@@ -269,7 +269,7 @@ pub fn open_with(files: blood_serve.st.Files, m: blood_serve.q4.Model, n_layers:
         let steps: Vec<blood_serve.gpustate.Pass> = []
         for i in 0..LAYER_DRAFTS { steps.push(blood_serve.gpustate.pass_new(if i == 0 { rows } else { slots })?) }
         drafter = .Some(Drafter { input, layer: l, hd: blood_serve.ptx_head.second(files, hd, "mtp.hyper_connection_mixer", input.last, DRAFT_PARTS)?, steps })
-        peak += layer_bytes(43, rows, ctx, true) + rows * (blood_serve.ptxdraft.ROW_BYTES + 8) + slots * (WIDE * 4 + 36 + blood_serve.gpustate.attn_seq_bytes(ctx))
+        peak += layer_bytes(43, rows, ctx, true, false) + rows * (blood_serve.ptxdraft.ROW_BYTES + 8) + slots * (WIDE * 4 + 36 + blood_serve.gpustate.attn_seq_bytes(ctx))
     }
     let turns_at = blood_serve.gpu.Accelerator.reserve(slots * 16)?
     blood_serve.gpu.Accelerator.write_numbers(turns_at, Vec.filled(slots * 4, 0u32))?

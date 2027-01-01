@@ -1,0 +1,189 @@
+/// The 4-bit experts of NVIDIA's NVFP4 checkpoint. Only the experts are in 4 bits; the shared expert
+/// and the rest of a layer are BF16 as in the original model.
+///
+/// A weight is `E2M1 * E4M3 * unit`: a 4-bit number, a scale for 16 columns of a row, and an F32
+/// for the whole matrix. The programs make FP16 numbers of the first two and multiply the sum with
+/// the unit. Both steps to FP16 are exact: the bits of a number of the small format, moved to
+/// the same fields of an FP16 number, are that number times a power of two.
+///
+/// On the device one reservation has, for gate and up or for down: the 4-bit weights of the 256
+/// experts, their scales, the shared expert as FP16, and the units (F32, a row an expert).
+namespace blood_serve.ptx_four
+
+priv const D: u64 = blood_serve.ptx_moe.D
+priv const FF: u64 = blood_serve.ptx_moe.FF
+priv const EXPERTS: u64 = blood_serve.ptx_moe.EXPERTS
+
+/// One matrix of one expert in the checkpoint: where its weights and scales are, and its unit.
+@derive(Copy)
+pub struct Part {
+    pub shard: u32,
+    pub weights: u64,
+    pub scales: u64,
+    pub unit: f32,
+}
+
+/// Finds the gate, up and down matrices of every expert of the block `mlp`, in that order. Empty if its experts are not in 4 bits.
+pub fn find(files: blood_serve.st.Files, mlp: str) -> Vec<Part> fails { blood_serve.st.Err } {
+    let out: Vec<Part> = []
+    if !files.tens.contains("$mlp.experts.0.gate_proj.weight_scale") { return out }
+    for e in 0..EXPERTS {
+        for name in ["gate", "up", "down"] {
+            let at = "$mlp.experts.$e.${name}_proj"
+            let (rows, cols) = if name == "down" { (D, FF) } else { (FF, D) }
+            let w = blood_serve.st.loc(files, "$at.weight")?
+            let s = blood_serve.st.loc(files, "$at.weight_scale")?
+            let u = blood_serve.st.loc(files, "$at.weight_scale_2")?
+            if w.len != rows * cols / 2 || s.len != rows * cols / 16 || u.len != 4 || w.shard != s.shard { fail blood_serve.st.Err { why: "$at is not an NVFP4 matrix" } }
+            let data = blood_serve.st.bytes(files, u.shard)?
+            let bits: u32 = 0
+            for b in 0..4u64 { bits |= data[u.at + b].to_u32() << (8 * b).to_u32() }
+            out.push(Part { shard: w.shard, weights: w.at, scales: s.at, unit: std.f32.from_bits(bits) })
+        }
+    }
+    out
+}
+
+/// The bytes of one reservation, for `mats` matrices an expert.
+pub fn bytes(mats: u64) -> u64 { units(mats) + (EXPERTS + 1) * mats * 4 }
+
+/// Where the scales, the shared expert and the units start.
+priv fn scales(mats: u64) -> u64 { EXPERTS * mats * FF * D / 2 }
+priv fn shared(mats: u64) -> u64 { scales(mats) + EXPERTS * mats * FF * D / 16 }
+priv fn units(mats: u64) -> u64 { shared(mats) + mats * FF * D * 2 }
+
+/// The sums of the 4-bit programs are this much too small, see `scale` and `pair`.
+priv const SUM_SCALE: f32 = 128.0
+
+/// Uploads matrices `first` to `first + mats - 1` of every expert of `parts`, and the shared expert's BF16 bytes `own`.
+pub fn upload(files: blood_serve.st.Files, parts: [Part], first: u64, own: [[u8]]) -> u64
+    needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError, blood_serve.st.Err } {
+    let mats = own.len()
+    let at = blood_serve.gpu.Accelerator.reserve(bytes(mats))?
+    let size = FF * D
+    let list: Vec<f32> = []
+    for e in 0..EXPERTS {
+        for m in 0..mats {
+            let p = parts[e * 3 + first + m]
+            let data = blood_serve.st.bytes(files, p.shard)?
+            let i = e * mats + m
+            blood_serve.gpu.Accelerator.write(at + i * size / 2, data[p.weights..p.weights + size / 2])?
+            blood_serve.gpu.Accelerator.write(at + scales(mats) + i * size / 16, data[p.scales..p.scales + size / 16])?
+            list.push(p.unit * SUM_SCALE)
+        }
+    }
+    for m in 0..mats {
+        blood_serve.gpu.Accelerator.write(at + shared(mats) + m * size * 2, own[m])?
+        list.push(1.0f32 / blood_serve.ptx.HALF_SCALE)
+    }
+    blood_serve.gpu.Accelerator.write_floats(at + units(mats), list)?
+    blood_serve.ptx.to_half(at + shared(mats), mats * size * 2)?
+    blood_serve.gpu.Accelerator.start("moe_nibbles", (scales(mats) / 4096, 1), (256, 1), [at])?
+    at
+}
+
+/// Changes the order of the eight weights in each word at `%d0`, 16 bytes a thread: the even ones to the low half and the odd
+/// ones to the high half, so that `pair` finds two neighbours at the same place of both halves.
+pub fn nibbles() -> str {
+    let b = "mov.u32 %r20, %ctaid.x;\nmov.u32 %r21, %tid.x;\nmul.wide.u32 %d1, %r20, 4096;\nadd.u64 %d0, %d0, %d1;\nmul.wide.u32 %d1, %r21, 16;\nadd.u64 %d0, %d0, %d1;\n${blood_serve.ptx.load4("b32", "%r", 30, "%d0", 0)}"
+    for r in 30..34u64 {
+        for (far, mask) in [(4u64, "15728880"), (8, "65280")] {
+            b.push("shr.u32 %r22, %r$r, $far;\nxor.b32 %r22, %r22, %r$r;\nand.b32 %r22, %r22, $mask;\nshl.b32 %r23, %r22, $far;\nxor.b32 %r$r, %r$r, %r22;\nxor.b32 %r$r, %r$r, %r23;\n")
+        }
+    }
+    b.push("st.global.v4.b32 [%d0], {%r30, %r31, %r32, %r33};\n")
+    blood_serve.ptx.kernel("moe_nibbles", 1, b)
+}
+
+/// Pair `j` of the word `%r<word>` as two FP16 numbers in `%r<out>`, 2^14 times too small. Uses `%r340` and `%r341`.
+fn pair(word: u64, j: u64, out: u64) -> str {
+    let value = if j < 3 { "shl.b32 %r341, %r$word, ${9 - 4 * j};\n" } else { "shr.u32 %r341, %r$word, 3;\n" }
+    "shl.b32 %r340, %r$word, ${12 - 4 * j};\nand.b32 %r340, %r340, 0x80008000;\n${value}and.b32 %r341, %r341, 0x0E000E00;\nor.b32 %r$out, %r340, %r341;\n"
+}
+
+/// The E4M3 scale in the low byte of `%r<from>` as FP16 in `%h0`, times 2^7: 448, the largest, still fits. No scale of the
+/// checkpoint is below 0. Uses `%r340` and `%h1`.
+fn scale(from: u64) -> str { "shl.b32 %r340, %r$from, 7;\ncvt.u16.u32 %h0, %r340;\nmov.b16 %h1, 0x7800;\nmul.rn.f16 %h0, %h0, %h1;\n" }
+
+/// Finds the weights of row `row` of the expert `%r28`, `per` columns a lane, for the lane `lane`. `%p8`: it is the shared expert.
+/// `%d20` its weights and `%d50` its scales, `%d21` and `%d51` those of eight rows further on, `%d52` the bytes to
+/// the next `4 * per` columns. `%f290` and `%f291` the units of its matrices. Uses `%d53` and `%d54`.
+pub fn find_rows(gate_up: bool, row: str, lane: str, per: u64) -> str {
+    let (cols, mats): (u64, u64) = if gate_up { (D, 2) } else { (FF, 1) }
+    let all = mats * FF * D
+    let b = "setp.eq.u32 %p8, %r28, $EXPERTS;\nmul.wide.u32 %d54, %r28, ${mats * 4};\nadd.u64 %d54, %d54, %d3;\n"
+    for m in 0..mats { b.push("ld.global.f32 %f${290 + m}, [%d54+${units(mats) + m * 4}];\n") }
+    // The start, the bytes of an expert, of a row and of a lane.
+    for (to, start, expert, line, part) in [(20u64, 0u64, all / 2, cols / 2, per / 2), (50, scales(mats), all / 16, cols / 16, per / 16)] {
+        b.push("mul.wide.u32 %d$to, %r28, $expert;\nadd.u64 %d$to, %d$to, %d3;\nmul.wide.u32 %d53, $row, $line;\nadd.u64 %d$to, %d$to, %d53;\nmul.wide.u32 %d53, $lane, $part;\nadd.u64 %d$to, %d$to, %d53;\nadd.u64 %d$to, %d$to, $start;\nadd.u64 %d${to + 1}, %d$to, ${line * 8};\n")
+    }
+    b.push("mov.u64 %d52, ${per * 2};\n@!%p8 bra.uni found;\nmul.wide.u32 %d20, $row, ${cols * 2};\nadd.u64 %d20, %d20, %d3;\nmul.wide.u32 %d53, $lane, ${per * 2};\nadd.u64 %d20, %d20, %d53;\nadd.u64 %d20, %d20, ${shared(mats)};\nadd.u64 %d21, %d20, ${cols * 16};\nmov.u64 %d52, ${per * 8};\nfound:\n")
+    b
+}
+
+/// To the next columns.
+pub fn step(steps: u64) -> str { "add.u64 %d20, %d20, %d52;\nadd.u64 %d21, %d21, %d52;\nadd.u64 %d50, %d50, ${steps * 2};\nadd.u64 %d51, %d51, ${steps * 2};\n" }
+
+/// Starts the loads of `8 * steps` columns of both rows of a lane: FP16 weights to `%r<to>` and on, in the order of
+/// `ptx.tensor`, and 4-bit ones to `%r300` and on with their scales in `%r330` and on. `tag` makes the labels unique.
+pub fn fetch(mats: u64, steps: u64, to: u64, tag: str) -> str {
+    let b = "@%p8 bra.uni plain$tag;\n"
+    for m in 0..mats { for r in 0..2u64 {
+        let i = m * 2 + r
+        let at = 300 + i * steps
+        b.push(if steps == 4 { blood_serve.ptx.load4("b32", "%r", at, "%d${20 + r}", m * FF * D / 2) } else { "ld.global.v2.b32 {%r$at, %r${at + 1}}, [%d${20 + r}+${m * FF * D / 2}];\n" })
+        for h in 0..steps / 2 { b.push("ld.global.u8 %r${330 + i * 2 + h}, [%d${50 + r}+${m * FF * D / 16 + h}];\n") }
+    } }
+    b.push("bra.uni fetched$tag;\nplain$tag:\n")
+    for m in 0..mats { for u in 0..steps { for r in 0..2u64 { b.push(blood_serve.ptx.load4("b32", "%r", to + (m * steps + u) * 8 + r * 4, "%d${20 + r}", m * FF * D * 2 + u * 16)) } } }
+    b.push("fetched$tag:\n")
+    b
+}
+
+/// Makes FP16 weights in `%r<to>` and on of what `fetch` loaded to `%r<from>`. They can be the same.
+pub fn unpack(mats: u64, steps: u64, from: u64, to: u64) -> str {
+    let b = "@%p8 bra.uni ready;\n"
+    for m in 0..mats { for r in 0..2u64 {
+        let i = m * 2 + r
+        for u in 0..steps {
+            if u % 2 == 0 { b.push("${scale(330 + i * 2 + u / 2)}mov.b32 %r342, {%h0, %h0};\n") }
+            for j in 0..4u64 { b.push("${pair(300 + i * steps + u, j, 343)}mul.rn.f16x2 %r${to + (m * steps + u) * 8 + r * 4 + j}, %r343, %r342;\n") }
+        }
+    } }
+    b.push(if from == to { "ready:\n" } else { "bra.uni unpacked;\nready:\n" })
+    if from != to {
+        for i in 0..mats * steps * 8 { b.push("mov.b32 %r${to + i}, %r${from + i};\n") }
+        b.push("unpacked:\n")
+    }
+    b
+}
+
+/// The product of one row with one token's input at `%d30`, `per` columns a lane, in `%f0` and for the up row in `%f8`.
+/// The sums have the same scale as in `unpack`.
+pub fn one_row(mats: u64, per: u64) -> str {
+    let b = "@%p8 bra.uni plain;\n"
+    for m in 0..mats {
+        b.push(if per == 64 { "${blood_serve.ptx.load4("b32", "%r", 300 + m * 8, "%d20", m * FF * D / 2)}${blood_serve.ptx.load4("b32", "%r", 304 + m * 8, "%d20", m * FF * D / 2 + 16)}" } else { "ld.global.v2.b32 {%r300, %r301}, [%d20];\n" })
+        for h in 0..per / 16 { b.push("ld.global.u8 %r${330 + m * 4 + h}, [%d50+${m * FF * D / 16 + h}];\n") }
+    }
+    b.push("bra.uni fetched;\nplain:\n")
+    for m in 0..mats { for i in 0..per / 8 { b.push(blood_serve.ptx.load4("b32", "%r", 60 + m * 32 + i * 4, "%d20", m * FF * D * 2 + i * 16)) } }
+    b.push("fetched:\n${blood_serve.ptx.load_floats(160, per, "%d30", 0)}${blood_serve.ptx.rounded(160, per)}@%p8 bra.uni ready;\n")
+    for m in 0..mats {
+        for h in 0..per / 16 {
+            b.push("mov.f32 %f40, 0f00000000;\n")
+            for i in 0..8u64 {
+                b.push("${pair(300 + m * 8 + h * 2 + i / 4, i % 4, 343)}${blood_serve.ptx.two_weights(343, 30)}")
+                for k in 0..2u64 { b.push("fma.rn.f32 %f40, %f${30 + k}, %f${160 + h * 16 + i * 2 + k}, %f40;\n") }
+            }
+            b.push("${scale(330 + m * 4 + h)}cvt.f32.f16 %f41, %h0;\nfma.rn.f32 %f${m * 8}, %f40, %f41, %f${m * 8};\n")
+        }
+    }
+    b.push("bra.uni unpacked;\nready:\n")
+    for m in 0..mats { for i in 0..per / 2 {
+        b.push(blood_serve.ptx.two_weights(60 + m * 32 + i, 30))
+        for k in 0..2u64 { b.push("fma.rn.f32 %f${m * 8}, %f${30 + k}, %f${160 + i * 2 + k}, %f${m * 8};\n") }
+    } }
+    b.push("unpacked:\n")
+    b
+}

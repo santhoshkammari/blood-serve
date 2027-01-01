@@ -26,7 +26,7 @@ pub linear struct Files {
 }
 
 priv fn dtype_bytes(t: str) -> u64 {
-    if t == "BF16" { 2 } else if t == "F32" { 4 } else if t == "I64" { 8 } else if t == "U8" { 1 } else { 0 }
+    if t == "BF16" { 2 } else if t == "F32" { 4 } else if t == "I64" { 8 } else if t == "U8" || t == "F8_E4M3" { 1 } else { 0 }
 }
 
 /// Parses one shard's header bytes; `data` is the file size. Returns name -> Loc.

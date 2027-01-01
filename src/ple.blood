@@ -18,6 +18,8 @@ pub struct Table {
     pub fidx: Vec<u32>,
     pub bases: Vec<u64>,
     pub rows: u64,
+    /// What the E4M3 numbers of the table are multiplied with, or `None` if they are BF16.
+    pub unit: Option<f32>,
 }
 
 /// Layer-1 PLE weights. The three norms carry the (1+w) gain; conv1d is raw.
@@ -60,6 +62,14 @@ pub fn indices(w: Weights, mut st: State, token: u32, mut rows: [u64]) {
     st.last = .Some(token)
 }
 
+/// The value of an E4M3 number: a sign, four exponent bits and three more.
+pub fn e4m3(b: u8) -> f32 {
+    let bits = b.to_u32()
+    // The same fields in an F32, whose exponent is 120 too small.
+    let near = if bits & 127 < 8 { (bits & 7).to_f32() / 512.0f32 } else { std.f32.from_bits(((bits & 127) << 20) + (120u32 << 23)) }
+    if bits > 127 { -near } else { near }
+}
+
 /// Gather `rows.len()` table rows (each `out.len() / rows.len()` wide) from the mapped shards.
 pub fn gather(files: blood_serve.st.Files, t: Table, rows: [u64], mut out: [f32]) fails { Error, blood_serve.st.Err } {
     let n = out.len() / rows.len()
@@ -69,6 +79,11 @@ pub fn gather(files: blood_serve.st.Files, t: Table, rows: [u64], mut out: [f32]
         if shard >= t.fidx.len() { fail .Row { index: r } }
         let local = r % t.rows
         let data = blood_serve.st.bytes(files, t.fidx[shard])?
+        if t.unit is .Some(unit) {
+            let at = t.bases[shard] + local * n
+            for j in 0..n { out[h * n + j] = e4m3(data[at + j]) * unit }
+            continue
+        }
         let at = t.bases[shard] + local * n * 2
         for j in 0..n { out[h * n + j] = blood_serve.st.bf16(data, at + j * 2) }
     }

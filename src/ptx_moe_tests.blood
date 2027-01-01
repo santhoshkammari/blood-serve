@@ -4,12 +4,46 @@
 /// those tokens, the first stream of each.
 namespace blood_serve.ptx_moe
 
+/// A matrix as the CPU maths reads it: one of the checkpoint, or one of the three of all experts in 4 bits.
+@derive(Copy)
+enum Reference { Given(blood_serve.mats.AnyMat), Four(Decoded) }
+
+/// The gate (`mat` 0), up (1) or down (2) matrices of the experts under each other, decoded number by number.
+@derive(Copy)
+struct Decoded { shards: [[u8]], parts: [blood_serve.ptx_four.Part], mat: u64 }
+
+impl forward.Mat for Reference {
+    fn inputs(w: Reference) -> u64 { match w { .Given(m) => m.inputs(), .Four(m) => if m.mat == 2 { FF } else { D } } }
+    fn outputs(w: Reference) -> u64 { match w { .Given(m) => m.outputs(), .Four(m) => EXPERTS * (if m.mat == 2 { D } else { FF }) } }
+    fn rows(w: Reference, x: [f32], first: u64, mut out: [f32]) {
+        match w {
+            .Given(m) => m.rows(x, first, mut out),
+            .Four(m) => {
+                let values: [f32] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+                let (rows, cols) = if m.mat == 2 { (D, FF) } else { (FF, D) }
+                for j in 0..out.len() {
+                    let part = m.parts[(first + j) / rows * 3 + m.mat]
+                    let data = m.shards[part.shard.to_u64()]
+                    let at = (first + j) % rows * cols
+                    let sum: f32 = 0.0
+                    for i in 0..cols {
+                        let both = data[part.weights + (at + i) / 2].to_u64()
+                        let bits = if i % 2 == 0 { both % 16 } else { both / 16 }
+                        let size = values[bits % 8] * blood_serve.ple.e4m3(data[part.scales + (at + i) / 16]) * part.unit
+                        sum += (if bits > 7 { -size } else { size }) * x[i]
+                    }
+                    out[j] = sum
+                }
+            },
+        }
+    }
+}
+
 fn say(s: str) needs { std.os.Libc } { try { std.os.print(s)? } catch { std.os.Errno { .. } => {} } }
 
 /// The comparison itself, so the test can hold the `Fs` and `Tasks` needs. The GPU is provided
 /// by the caller.
-priv fn gpu_matches_cpu() needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Fs, std.os.Libc } fails { blood_serve.st.Err, blood_serve.gpu.GpuError } {
-    let dir = "/disk1/models/Qwen4-35B-A3B"
+priv fn gpu_matches_cpu(dir: str) needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Fs, std.os.Libc } fails { blood_serve.st.Err, blood_serve.gpu.GpuError } {
     let files = blood_serve.st.open(dir)?
     defer { files.close() }
     let ids: [u32] = [760, 6511, 314, 9338, 369, 727, 884, 2784, 11, 292, 1590, 198, 262, 460, 264, 478, 292, 271, 1302, 25078, 7, 17, 11, 220]
@@ -23,22 +57,47 @@ priv fn gpu_matches_cpu() needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, 
         router: b.router, gate: b.gate, up: b.up, down: b.down,
         shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
     }
+    let shards: Vec<[u8]> = []
+    for i in 0..files.maps.len() { shards.push(blood_serve.st.bytes(files, i.to_u32())?) }
+    let four = b.four.len() > 0
+    let reference = q4moe.Moe {
+        router: Reference.Given(b.router),
+        gate: if four { .Four(Decoded { shards, parts: b.four, mat: 0 }) } else { .Given(b.gate) },
+        up: if four { .Four(Decoded { shards, parts: b.four, mat: 1 }) } else { .Given(b.up) },
+        down: if four { .Four(Decoded { shards, parts: b.four, mat: 2 }) } else { .Given(b.down) },
+        shared_router: b.shared_router, shared_gate: Reference.Given(b.shared_gate), shared_up: Reference.Given(b.shared_up), shared_down: Reference.Given(b.shared_down),
+    }
     // The CPU: one token a call, likeliest expert first, keeping each token's route.
     let scratch = q4moe.Scratch.new()
     let out_cpu = Vec.filled(tokens * D, 0.0f32)
     let cpu_order = Vec.filled(tokens * TOP, 0u32)
     for t in 0..tokens {
-        q4moe.moe(experts, TOP, x[t * D..(t + 1) * D], mut scratch, mut out_cpu[t * D..(t + 1) * D], 1)
+        q4moe.moe(reference, TOP, x[t * D..(t + 1) * D], mut scratch, mut out_cpu[t * D..(t + 1) * D], 1)
         for k in 0..TOP { cpu_order[t * TOP + k] = scratch.order[k] }
     }
     // The GPU: the same block through the PTX programs.
-    let dev = upload(experts)?
+    let dev = if four { upload_four(files, b.four, experts)? } else { upload(experts)? }
     let res = run(dev, x, tokens)?
     // The same tokens 30 times over take the programs of a long pass.
     let many: Vec<f32> = []
     for _ in 0..30 { for v in x { many.push(v) } }
     let long = run(dev, many, tokens * 30)?
+    // One token alone takes the programs of a pass of one row.
+    let alone: Vec<f32> = []
+    for t in 0..tokens {
+        let one = run(dev, x[t * D..(t + 1) * D], 1)?
+        for v in one.out { alone.push(v) }
+    }
     free(dev)
+    for t in 0..tokens {
+        let num: f32 = 0.0
+        let den: f32 = 0.0
+        for j in t * D..(t + 1) * D {
+            num += (alone[j] - out_cpu[j]) * (alone[j] - out_cpu[j])
+            den += out_cpu[j] * out_cpu[j]
+        }
+        assert num.sqrt() / den.sqrt() < 0.001
+    }
     for t in 0..tokens * 30 {
         let num: f32 = 0.0
         let den: f32 = 0.0
@@ -94,16 +153,44 @@ priv fn gpu_matches_cpu() needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, 
     assert worst < 0.001
 }
 
-test "moe block 0 on the GPU matches the CPU" {
+test "moe block 0 on the GPU matches the CPU, with BF16 and with 4-bit experts" {
     provide { std.Unsafe, std.tasks.PoolTasks, blood_serve.cuda.Driver, std.os.Libc, std.sys.Host } {
         let cuda = try { blood_serve.cuda.Cuda.open(programs())? } catch {
             blood_serve.gpu.GpuError { why } => { say("open: $why\n"); fail blood_serve.gpu.GpuError { why } },
         }
         provide { blood_serve.cuda.Nvidia(cuda) } {
-            try { gpu_matches_cpu()? } catch {
-                blood_serve.gpu.GpuError { why } => { say("run: $why\n"); fail blood_serve.gpu.GpuError { why } },
-                blood_serve.st.Err { why } => { say("load: $why\n"); fail blood_serve.st.Err { why } },
+            for dir in ["/disk1/models/Qwen4-35B-A3B", "/disk1/models/Qwen4-35B-A3B-NVFP4"] {
+                say("$dir\n")
+                try { gpu_matches_cpu(dir)? } catch {
+                    blood_serve.gpu.GpuError { why } => { say("run: $why\n"); fail blood_serve.gpu.GpuError { why } },
+                    blood_serve.st.Err { why } => { say("load: $why\n"); fail blood_serve.st.Err { why } },
+                }
             }
+        }
+    }
+}
+
+test "the n-gram table in 8 bits has about the numbers of the one in BF16" {
+    provide { std.Unsafe, std.sys.Host } {
+        let rows: [u64] = [0, 5, 1250027, 1250028, 77777777, 160003583]
+        let tables: Vec<Vec<f32>> = []
+        for dir in ["/disk1/models/Qwen4-35B-A3B", "/disk1/models/Qwen4-35B-A3B-NVFP4"] {
+            let files = blood_serve.st.open(dir)?
+            defer { files.close() }
+            let m = blood_serve.q4.bind_model(files, 1)?
+            let out = Vec.filled(rows.len() * 128, 0.0f32)
+            blood_serve.ple.gather(files, m.ple.table, rows, mut out)?
+            tables.push(out)
+        }
+        for r in 0..rows.len() {
+            let num: f32 = 0.0
+            let den: f32 = 0.0
+            for j in r * 128..(r + 1) * 128 {
+                num += (tables[1][j] - tables[0][j]) * (tables[1][j] - tables[0][j])
+                den += tables[0][j] * tables[0][j]
+            }
+            assert den > 0.0
+            assert num.sqrt() / den.sqrt() < 0.05
         }
     }
 }

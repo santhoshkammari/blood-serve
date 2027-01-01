@@ -84,6 +84,7 @@ pub fn bind_mtp(files: blood_serve.st.Files) -> MtpModel from { files } fails { 
             shared_gate: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.gate_proj.weight")?, 2048, 512)?),
             shared_up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.up_proj.weight")?, 2048, 512)?),
             shared_down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.down_proj.weight")?, 512, 2048)?),
+            four: [],
         },
         indexed: Indexed {
             q: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.q_proj.weight")?, 2048, 8192)?),

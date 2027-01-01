@@ -133,6 +133,8 @@ pub struct Block {
     pub shared_gate: blood_serve.mats.AnyMat,
     pub shared_up: blood_serve.mats.AnyMat,
     pub shared_down: blood_serve.mats.AnyMat,
+    /// The experts if they are in 4 bits, and then `gate`, `up` and `down` are empty.
+    pub four: Vec<blood_serve.ptx_four.Part>,
 }
 
 /// The bound model: embedding name, stream/layer counts and every block. Borrows the mappings.
@@ -221,6 +223,7 @@ pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { file
                 out: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$la.out_proj.weight")?, 4096, 2048)?),
             })
         }
+        let four = blood_serve.ptx_four.find(files, mlp)?
         blocks.push(Block {
             attn: Mix {
                 norm: floats_gain(files, "$lp.hc_norm.weight", 8192)?,
@@ -241,21 +244,30 @@ pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { file
             recurrent: recurs,
             at: at,
             router: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.gate.weight")?, 2048, 256)?),
-            gate: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 0, 131072)?),
-            up: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 512, 131072)?),
-            down: blood_serve.mats.AnyMat.Dense(bf16_flat(files, blood_serve.st.loc(files, "$mlp.experts.down_proj")?, 512, 524288)?),
+            gate: if four.len() > 0 { blood_serve.mats.AnyMat.Dense(blood_serve.mats.BF16 { data: [], inputs: 0, outputs: 0 }) } else { blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 0, 131072)?) },
+            up: if four.len() > 0 { blood_serve.mats.AnyMat.Dense(blood_serve.mats.BF16 { data: [], inputs: 0, outputs: 0 }) } else { blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 512, 131072)?) },
+            down: if four.len() > 0 { blood_serve.mats.AnyMat.Dense(blood_serve.mats.BF16 { data: [], inputs: 0, outputs: 0 }) } else { blood_serve.mats.AnyMat.Dense(bf16_flat(files, blood_serve.st.loc(files, "$mlp.experts.down_proj")?, 512, 524288)?) },
             shared_router: floats(files, "$mlp.shared_expert_gate.weight", 2048)?,
             shared_gate: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.gate_proj.weight")?, 2048, 512)?),
             shared_up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.up_proj.weight")?, 2048, 512)?),
             shared_down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.down_proj.weight")?, 512, 2048)?),
+            four,
         })
     }
     let pb = "model.language_model.layers.1.ple"
     let fidx: Vec<u32> = []
     let bases: Vec<u64> = []
+    // One number for the whole table, if it is in E4M3.
+    let unit: Option<f32> = .None
+    if files.tens.lookup("$pb.ple_embedding.ngram_embedding.weight_scale") is .Some(l) {
+        let data = blood_serve.st.bytes(files, l.shard)?
+        let bits: u32 = 0
+        for b in 0..4u64 { bits |= data[l.at + b].to_u32() << (8 * b).to_u32() }
+        unit = .Some(std.f32.from_bits(bits))
+    }
     for k in 0..128 {
         let sl = blood_serve.st.loc(files, "$pb.ple_embedding.ngram_embedding.shard_$k.weight")?
-        if sl.shape.len() != 2 || sl.shape[0] != 1250028 || sl.shape[1] != 128 { fail blood_serve.st.Err { why: "ngram shard $k has a bad shape" } }
+        if sl.shape.len() != 2 || sl.shape[0] != 1250028 || sl.shape[1] != 128 || (sl.len != 1250028 * 128) != (unit is .None) { fail blood_serve.st.Err { why: "ngram shard $k has a bad shape" } }
         fidx.push(sl.shard)
         bases.push(sl.at)
     }
@@ -282,7 +294,7 @@ pub fn bind_model(files: blood_serve.st.Files, layers: u64) -> Model from { file
             eos: 248044,
             norm_eps: 1.0e-6,
         },
-        table: blood_serve.ple.Table { fidx: fidx, bases: bases, rows: 1250028 },
+        table: blood_serve.ple.Table { fidx: fidx, bases: bases, rows: 1250028, unit },
     }
     Model {
         embed: 2048, streams: 4, vocab: 248320, used: 8, eps: 1.0e-6,
@@ -309,6 +321,7 @@ pub fn block(files: blood_serve.st.Files, m: Model, mut st: State, phys: u64, sl
     needs { std.tasks.Tasks } fails { Error, blood_serve.ple.Error, blood_serve.st.Err } {
     let n = tokens.len()
     let b = m.blocks[phys]
+    if b.four.len() > 0 { fail blood_serve.st.Err { why: "4-bit experts run only on the GPU" } }
     let d = m.embed
     if phys == m.ple_at {
         blood_serve.ple.apply(files, m.ple.weights, m.ple.table, mut st.ple, tokens, mut x, workers)?
