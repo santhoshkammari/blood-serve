@@ -514,7 +514,7 @@ pub fn pass_batch(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q
 }
 
 /// `draft` with the block drafter: it learns the rows that stay, and drafts for the sequences without a
-/// copied draft, or with one that is not sure.
+/// copied draft, or with one that is not proven. Such a one stays only if the drafter begins the same way.
 priv fn draft_block(mut eng: Engine, f: blood_serve.ptx_flash.Dev, seqs: [u32], toks: [u32], from: [u32], most: u64)
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     let n = toks.len()
@@ -544,7 +544,7 @@ priv fn draft_block(mut eng: Engine, f: blood_serve.ptx_flash.Dev, seqs: [u32], 
         sure += 1
         if eng.copies > 0 { blood_serve.copying.next(mut eng.copiers[s], eng.copies) }
         let copied = eng.copiers[s].draft.len()
-        if copied > 0 && !eng.copiers[s].unsure { sure += copied; continue }
+        if copied > 0 && eng.copiers[s].proven { sure += copied; continue }
         users.push(s)
         last.push(toks[r])
         at.push(eng.lens[s].to_u32())
@@ -555,8 +555,13 @@ priv fn draft_block(mut eng: Engine, f: blood_serve.ptx_flash.Dev, seqs: [u32], 
     for u in 0..users.len() {
         let s: u64 = users[u].to_u64()
         for i in 0..most { eng.guesses[s * DRAFTS + i] = drafts[u].ids[i] }
-        if eng.copiers[s].unsure && eng.copiers[s].draft.len() > 0 && eng.copiers[s].draft[0] != eng.guesses[s * DRAFTS] { blood_serve.copying.drop(mut eng.copiers[s]) }
         let copied = eng.copiers[s].draft.len()
+        let agree: u64 = 0
+        while agree < copied && agree < most && eng.copiers[s].draft[agree] == eng.guesses[s * DRAFTS + agree] { agree += 1 }
+        if agree < copied && agree < most {
+            if agree == 0 && eng.copiers[s].unsure { blood_serve.copying.drop(mut eng.copiers[s]) } else { blood_serve.copying.hold(mut eng.copiers[s]) }
+            copied = 0
+        }
         sure += copied
         chances.push(if copied > 0 { [] } else { drafts[u].sure.clone() })
     }

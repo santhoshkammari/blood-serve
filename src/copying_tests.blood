@@ -35,3 +35,31 @@ test "copying: a repeated text takes few rounds, and an edit made before is made
     assert changed <= 24
     assert new == 400
 }
+
+test "a copy is proven by a draft that was right for long, and one that is held keeps its place" {
+    let c = blood_serve.copying.start()
+    let piece: Vec<u32> = []
+    for i in 0..40u32 { piece.push(100 + i) }
+    for id in piece { c.text.push(id) }
+    for i in 0..3u32 { c.text.push(100 + i) }
+    blood_serve.copying.next(mut c, 255)
+    assert c.draft.len() == 32 && !c.proven
+    assert c.unsure
+    // Held: the next draft goes on from the same place, which is not looked for again.
+    blood_serve.copying.hold(mut c)
+    assert c.draft.len() == 0
+    blood_serve.copying.took(mut c, 0, [103])
+    blood_serve.copying.next(mut c, 255)
+    assert c.draft[0] == 104 && !c.proven && !c.unsure
+    // Eight right, then a wrong one.
+    blood_serve.copying.took(mut c, 32, [104, 105, 106, 107, 108, 109, 110, 111, 7])
+    assert c.proven
+    blood_serve.copying.next(mut c, 255)
+    assert c.draft.len() == 0
+    // The text is back after the one changed token.
+    blood_serve.copying.took(mut c, 0, [113])
+    blood_serve.copying.next(mut c, 255)
+    assert c.draft.len() > 0 && c.draft[0] == 114
+    blood_serve.copying.took(mut c, c.draft.len(), [9])
+    assert !c.proven
+}

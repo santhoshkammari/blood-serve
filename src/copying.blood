@@ -46,10 +46,12 @@ pub struct Copier {
     steps: Vec<Step>,
     reach: u64,
     misses: u64,
+    /// The last draft was right for `SURE` tokens or to its end, so the next one needs no second opinion.
+    pub proven: bool,
 }
 
 pub fn start() -> Copier {
-    Copier { text: [], draft: [], unsure: false, edits: [], from: 0, done: 0, steps: [], reach: REACH, misses: 0 }
+    Copier { text: [], draft: [], unsure: false, edits: [], from: 0, done: 0, steps: [], reach: REACH, misses: 0, proven: false }
 }
 
 /// Where the end of `text` was before, as the place after it, and how many tokens are the same, up
@@ -168,6 +170,12 @@ pub fn next(mut c: Copier, most: u64) {
     while c.draft.len() > most { let _ = c.draft.pop() ?? 0 }
 }
 
+/// Leaves out the next draft, but keeps the place it is from.
+pub fn hold(mut c: Copier) {
+    c.draft = []
+    c.steps = []
+}
+
 /// Leaves the place the draft is from.
 pub fn drop(mut c: Copier) {
     c.draft = []
@@ -193,6 +201,7 @@ pub fn took(mut c: Copier, tried: u64, new: [u32]) {
     }
     let reach = if right == tried { c.reach * GROWTH } else { REACH }
     c.reach = if reach < REACH { REACH } else if reach > 4096 { 4096 } else { reach }
+    c.proven = right == tried || right >= SURE
     c.misses = if right > 0 { 0 } else { c.misses + 1 }
     if c.misses == MISSES { c.from = 0; c.misses = 0 }
 }
