@@ -77,6 +77,7 @@ pub fn programs() -> str fails { blood_serve.gpu.GpuError } {
     out.push(out_program())
     out.push(inject_program())
     out.push(blood_serve.ptx_mix.programs())
+    out.push(blood_serve.ptx_short.programs())
     out.push(blood_serve.ptxdraft.programs())
     out
 }
@@ -497,15 +498,23 @@ pub fn run(mut l: Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, t
 /// per row and carry no state, so they run over all `n` rows as in `run`. Layer 1's PLE is
 /// NOT run here: the engine runs `ptxple.run_seqs` before this call, since its state is
 /// per sequence. `turns` is that of `ptxgdn.run_seqs_at`. `l.attn_len` is left alone; the engine tracks the lengths. With `wait` false the
-/// programs are only started, so the next layer can be started behind them.
-pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turns: u64, pool: blood_serve.gpustate.SeqPool, wait: bool) -> Run
+/// programs are only started, so the next layer can be started behind them. With `owed` the layer before
+/// left its last branch for this one to add to the residual, and with `owe` this layer leaves its own;
+/// only for passes that `can_owe`.
+pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turns: u64, pool: blood_serve.gpustate.SeqPool, wait: bool, owed: bool, owe: bool) -> Run
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, attention.Error } {
     let parts: Vec<(str, u64)> = []
     let t0 = std.time.wall_ns().to_u64()
     // A long pass has no normed copy of the residual: `l.U` has the roots instead.
     let long = n >= blood_serve.ptx_mix.LONG
-    if long { blood_serve.ptx_mix.roots(l.x, l.U, n)?; mix_long(l, l.attn_mix, n)? } else { mix_go(l, l.attn_mix, n)? }
+    // A short pass has the residual between its two branches in `l.U`, and the logits behind the roots in `l.gate`.
+    let short = can_owe(n)
+    let room = blood_serve.ptx_short.Room { branch: l.branch, low: l.sbuf, roots: l.gate, mixed: l.mixed }
+    let between = l.gate + 4096
+    if short {
+        blood_serve.ptx_short.mix(l.x, l.logits, owed, l.U, between, l.attn_mix.down, l.attn_mix.up, l.attn_mix.norm, room, n)?
+    } else if long { blood_serve.ptx_mix.roots(l.x, l.U, n)?; mix_long(l, l.attn_mix, n)? } else { mix_go(l, l.attn_mix, n)? }
     if l.gdn is .Some(d) {
         blood_serve.ptxgdn.run_seqs_at(d, l.mixed, l.branch, n, seqs_at, pool.gdn_stride, turns, blood_serve.ptx_attn.many_near(poss, n))?
     } else if l.attn_w is .Some(w) {
@@ -518,7 +527,9 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
                 pool.attn_stride, seqs_at, poss_at, 0, maxp, l.mixed, l.branch, n, 1, blood_serve.ptx_attn.many_near(poss, n)) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         } }
     }
-    if long {
+    if short {
+        blood_serve.ptx_short.mix(l.U, between, true, l.x, l.logits, l.ffn_mix.down, l.ffn_mix.up, l.ffn_mix.norm, room, n)?
+    } else if long {
         blood_serve.ptx_mix.add(l.x, l.U, l.branch, l.logits, n)?
         mix_long(l, l.ffn_mix, n)?
     } else {
@@ -526,10 +537,13 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
         mix_go(l, l.ffn_mix, n)?
     }
     blood_serve.ptx_moe.launch_all(l.moe, l.mixed, l.branch, l.moe_bufs, n)?
-    blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])?
+    if !(short && owe) { blood_serve.gpu.Accelerator.start("gmi_inject", (8, n), (256, 1), [l.x, l.branch, l.logits, n])? }
     if wait { wait_one(l.x)? }
     Run { total_ns: std.time.wall_ns().to_u64() - t0, parts }
 }
+
+/// Whether a layer may leave its last branch for the next one in a pass of `n` rows.
+pub fn can_owe(n: u64) -> bool { n <= blood_serve.ptx_short.MOST }
 
 /// Reads the layer's residual back: `n * WIDE` floats from the device address `at`.
 pub fn read(at: u64, mut out: [f32]) needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {

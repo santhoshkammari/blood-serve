@@ -392,7 +392,7 @@ priv fn marks(toks: [u32]) -> Vec<u64> {
 }
 
 /// Starts one loaded layer over the pass's rows: layer 1's PLE first, then the layer itself.
-priv fn run_layer(mut eng: Engine, l: blood_serve.gpu_model.Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, seqs: [u32], toks: [u32], poss: [u32], wait: bool)
+priv fn run_layer(mut eng: Engine, l: blood_serve.gpu_model.Layer, files: blood_serve.st.Files, m: blood_serve.q4.Model, seqs: [u32], toks: [u32], poss: [u32], wait: bool, owed: bool, owe: bool)
     needs { blood_serve.gpu.Accelerator, std.tasks.Tasks, std.sys.Clock }
     fails { blood_serve.gpu.GpuError, blood_serve.ple.Error, blood_serve.st.Err, attention.Error } {
     if l.phys == m.ple_at {
@@ -406,7 +406,7 @@ priv fn run_layer(mut eng: Engine, l: blood_serve.gpu_model.Layer, files: blood_
         let now = gdn_index(l.phys) + sets - eng.passes % sets
         here.gdn = .Some(blood_serve.ptxgdn.on_rows(d, eng.kept[now % sets], eng.kept[(now + 1) % sets]))
     } }
-    let _ = blood_serve.gpu_model.run_batch(here, poss, toks.len(), blood_serve.gpustate.seqs_at(eng.pass_buf), blood_serve.gpustate.pos_at(eng.pass_buf), eng.turns_at, eng.pool, wait)?
+    let _ = blood_serve.gpu_model.run_batch(here, poss, toks.len(), blood_serve.gpustate.seqs_at(eng.pass_buf), blood_serve.gpustate.pos_at(eng.pass_buf), eng.turns_at, eng.pool, wait, owed, owe)?
 }
 
 /// One pass over many sequences: `seqs[r]` is the slot of token row `r` and `toks[r]` its id,
@@ -456,16 +456,20 @@ priv fn pass_rows(mut eng: Engine, files: blood_serve.st.Files, m: blood_serve.q
     let load_ns: u64 = 0
     let comp_ns: u64 = 0
     let kept = eng.layers.len() > 0
+    let owed = false
     for phys in 0..eng.n_layers {
         let tl = std.time.wall_ns().to_u64()
         let fresh: Option<blood_serve.gpu_model.Layer> = if kept { .None } else { .Some(load_layer(files, m, phys, eng.pool, eng.nmax, eng.ctx, [])?) }
         load_ns = load_ns + (std.time.wall_ns().to_u64() - tl)
         if fresh is .Some(l) {
             l.x = eng.hd.x
-            run_layer(mut eng, l, files, m, seqs, toks, poss.view_of(), true)?
+            run_layer(mut eng, l, files, m, seqs, toks, poss.view_of(), true, false, false)?
             blood_serve.gpu_model.free(l)
         } else {
-            run_layer(mut eng, eng.layers[phys].clone(), files, m, seqs, toks, poss.view_of(), false)?
+            // The PLE reads the residual before its layer, so no branch may be missing there.
+            let owe = blood_serve.gpu_model.can_owe(n) && phys + 1 < eng.n_layers && phys + 1 != m.ple_at
+            run_layer(mut eng, eng.layers[phys].clone(), files, m, seqs, toks, poss.view_of(), false, owed, owe)?
+            owed = owe
         }
         comp_ns = comp_ns + (std.time.wall_ns().to_u64() - tl)
     }
@@ -540,7 +544,7 @@ priv fn draft(mut eng: Engine, seqs: [u32], toks: [u32], from: [u32], most: u64)
         let step_ids = d.input.ids + i * users * 4
         if i == 0 { blood_serve.ptxdraft.start(d.input, eng.hd.emb, d.input.toks, eng.hd.x, d.input.from, rows)? }
         else { blood_serve.ptxdraft.start(d.input, eng.hd.emb, step_ids - users * 4, d.input.last, d.input.each, rows)? }
-        let _ = blood_serve.gpu_model.run_batch(d.layer, places[i].view_of(), rows, blood_serve.gpustate.seqs_at(d.steps[i]), blood_serve.gpustate.pos_at(d.steps[i]), eng.turns_at, eng.pool, false)?
+        let _ = blood_serve.gpu_model.run_batch(d.layer, places[i].view_of(), rows, blood_serve.gpustate.seqs_at(d.steps[i]), blood_serve.gpustate.pos_at(d.steps[i]), eng.turns_at, eng.pool, false, false, false)?
         // After the first step the rows are the sequences.
         let hd = d.hd.clone()
         hd.ids = step_ids

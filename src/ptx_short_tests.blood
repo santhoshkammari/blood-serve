@@ -1,0 +1,93 @@
+/// The programs for short passes against the ones they replace.
+namespace blood_serve.ptx_short_tests
+
+priv const WIDE: u64 = 8192
+
+/// Numbers between -1 and 1 that look random, as bits of F32 or, for weights, of BF16.
+priv fn noise(count: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(count)
+    let x = seed * 7919 + 12345
+    for _ in 0..count {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push((x / 65536).to_f32() / 16384.0 - 1.0)
+    }
+    out
+}
+
+/// `count` BF16 weights on the device, as FP16.
+priv fn weights(count: u64, seed: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(count * 2)
+    for v in noise(count, seed) {
+        let bits = (v * 0.05).to_bits() >> 16
+        bytes.push((bits & 255).to_u8())
+        bytes.push((bits >> 8).to_u8())
+    }
+    let at = blood_serve.gpu.Accelerator.reserve(count * 2)?
+    blood_serve.gpu.Accelerator.write(at, bytes)?
+    blood_serve.ptx.to_half(at, count * 2)?
+    at
+}
+
+priv fn floats(v: [f32]) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let at = blood_serve.gpu.Accelerator.reserve(v.len() * 4)?
+    blood_serve.gpu.Accelerator.write_floats(at, v)?
+    at
+}
+
+priv fn read(at: u64, count: u64) -> Vec<f32> needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let out = Vec.filled(count, 0.0f32)
+    blood_serve.gpu.Accelerator.read_floats(mut out, at)?
+    out
+}
+
+test "short mixers give the bits of the programs they join" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let programs: str = blood_serve.gpu_model.programs()?
+        let cuda = blood_serve.cuda.Cuda.open(programs)?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let n = blood_serve.ptx_short.MOST
+            let down = weights(264 * WIDE, 1)?
+            let up = weights(WIDE * 256, 2)?
+            let norm = floats(noise(WIDE, 3))?
+            let residual = noise(n * WIDE, 4)
+            let x = floats(residual)?
+            let branch = floats(noise(n * 2048, 5))?
+            let logits = floats(noise(n * 4, 6))?
+            let to = floats(Vec.filled(n * WIDE, 9.0f32))?
+            let to_logits = floats(Vec.filled(n * 4, 9.0f32))?
+            let room = blood_serve.ptx_short.Room { branch, low: floats(Vec.filled(n * 256, 9.0f32))?, roots: floats(Vec.filled(n * 4, 9.0f32))?, mixed: floats(Vec.filled(n * 2048, 9.0f32))? }
+            // The old ones, a row at a time, in place in `x`.
+            let normed = floats(Vec.filled(WIDE, 0.0f32))?
+            let low = floats(Vec.filled(256, 0.0f32))?
+            let gate = floats(Vec.filled(WIDE, 0.0f32))?
+            let mixed = floats(Vec.filled(2048, 0.0f32))?
+            let old_logits = floats(Vec.filled(4, 0.0f32))?
+            for owed in [false, true] {
+                blood_serve.gpu.Accelerator.write_floats(x, residual)?
+                blood_serve.ptx_short.mix(x, logits, owed, to, to_logits, down, up, norm, room, n)?
+                assert read(x, n * WIDE)? == residual
+                for t in 0..n {
+                    let row = x + t * WIDE * 4
+                    if owed { blood_serve.gpu.Accelerator.start("gmi_inject", (8, 1), (256, 1), [row, branch + t * 8192, logits + t * 16, 1])? }
+                    blood_serve.gpu.Accelerator.start("gm_norm", (4, 1), (256, 1), [row, norm, normed])?
+                    let o = blood_serve.ptx_split.to(low, 1024)
+                    o.split = 256
+                    o.out2 = old_logits
+                    o.out2_stride = 16
+                    blood_serve.ptx_split.start("gmd_down", normed, WIDE * 4, down, 260, 1, o)?
+                    let short = blood_serve.ptx_split.to(gate, WIDE * 4)
+                    short.short = true
+                    blood_serve.ptx_split.start("gmu_up", low, 1024, up, WIDE, 1, short)?
+                    blood_serve.gpu.Accelerator.start("gmo_out", (8, 1), (256, 1), [normed, gate, mixed, 1])?
+                    assert read(to + t * WIDE * 4, WIDE)? == read(row, WIDE)?
+                    assert read(room.low + t * 1024, 256)? == read(low, 256)?
+                    assert read(to_logits + t * 16, 4)? == read(old_logits, 4)?
+                    let out = read(room.mixed + t * 8192, 2048)?
+                    assert out == read(mixed, 2048)?
+                    assert out[0] != 0.0 && out[0] != 9.0 && out[0] == out[0]
+                }
+            }
+            for at in [down, up, norm, x, branch, logits, to, to_logits, room.low, room.roots, room.mixed, normed, low, gate, mixed, old_logits] { blood_serve.gpu.Accelerator.release(at) }
+        }
+    }
+}
