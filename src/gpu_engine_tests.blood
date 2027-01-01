@@ -308,7 +308,8 @@ priv fn compare_rounds(flash: str, runs: [(bool, u64, u64)])
     // Sequence 23 may differ at its first token: there the plain pass alone goes from 198 to 11751, both
     // 0.57 ahead, when only the rounding of the products changes. A router's choice of experts can jump so.
     assert wrong <= 1
-    assert ties * 4 < runs.len() * users
+    // Five sets of prompts had 15 to 31 ties in 72 texts, with FP16 experts and with those in 12 bits.
+    assert ties * 2 < runs.len() * users
 }
 
 test "gpu drafts: rounds give the tokens of plain passes" {

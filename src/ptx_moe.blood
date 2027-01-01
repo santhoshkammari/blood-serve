@@ -1,5 +1,5 @@
-/// PTX programs for one Qwen4-35B-A3B mixture-of-experts block. The weights are BF16 as in the
-/// checkpoint and every sum is FP32. Six programs, started in this order (`launch_all`):
+/// PTX programs for one Qwen4-35B-A3B mixture-of-experts block. The weights are the
+/// checkpoint's BF16 numbers, the experts' packed in 12 bits (`ptx_twelve`), and every sum is FP32. Six programs, started in this order (`launch_all`):
 ///
 /// - `moe_router`: the 256 router scores of each token, a `ptx_split` product.
 /// - `moe_route`: the 8 best experts of a token and their softmax weights, and the gate of the
@@ -10,7 +10,7 @@
 /// - `moe_gate_up_*` and `moe_down_*`: the SwiGLU of the experts, a tile at a time.
 /// - `moe_blend`: each token's nine results times their weights, likeliest first, shared last.
 ///
-/// The weight layout is the checkpoint's: expert `e` has rows `[e * 1024, (e + 1) * 1024)` of
+/// The order of the weights is the checkpoint's: expert `e` has rows `[e * 1024, (e + 1) * 1024)` of
 /// `[256, 1024, 2048]`, gate first, then up, and `down_proj` is `[256 * 2048, 512]`. The shared
 /// expert's three matrices follow as expert 256. The `_four` programs are for experts in 4 bits, which `ptx_four` explains.
 namespace blood_serve.ptx_moe
@@ -287,7 +287,7 @@ pub fn buffers(tokens: u64) -> Bufs needs { blood_serve.gpu.Accelerator } fails 
     Bufs { base: at, x: at, logits, act, y, out, tiles, order, weights: order + list, sorted: order + 2 * list, places: order + 3 * list }
 }
 
-/// The device's copy of one block's MoE weights: the router and the experts as FP16 (`ptx.to_half`), the shared expert behind the others, and the shared router as F32.
+/// The device's copy of one block's MoE weights: the router as FP16 (`ptx.to_half`), the experts as `ptx_twelve` or `ptx_four` has them, the shared expert behind the others, and the shared router as F32.
 pub struct Dev {
     pub router: u64,
     pub gate_up: u64,

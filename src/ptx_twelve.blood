@@ -3,7 +3,7 @@
 /// A BF16 weight has 8 bits for its exponent, but the weights of a matrix need far fewer. Here a weight is a
 /// sign, 4 bits of exponent and the 7 bits of its fraction, and each matrix has an F32 unit: the power of two
 /// of its largest weight. All weights down to 2^-14 of that power keep every bit. The others, about 1 in
-/// 15,000, are rounded by at most 2^-22 of it, as subnormal numbers are.
+/// 3,000 and in no matrix more than 1 in 300, are rounded by at most 2^-22 of it, as subnormal numbers are.
 ///
 /// With its exponent in the low 4 of the 5 bits of an FP16 number, a weight is that number, and 4 of the
 /// 16 bits are always 0. Eight weights are four words of two such numbers: three words stay as

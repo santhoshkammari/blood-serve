@@ -58,6 +58,31 @@ These are two runs each of `serve --users 16 --context 8192`, 500 new tokens for
 
 The drafter proposes up to 15 tokens for one or two users and up to 7 for more. It was trained for 7. NVIDIA reports about the same accuracy for its checkpoint as for BF16; we did not measure accuracy.
 
+### BF16 experts in 12 bits
+
+Since 2 January 2027 the BF16 experts are packed in 12 bits a weight on the GPU, so a pass reads a quarter fewer bytes of them. The exponents of a matrix need only 4 of their 8 bits, and sign and fraction stay whole. One weight in 3,000, always a very small one, loses some of its last bits: the error is at most 2^-22 of the largest weight of the matrix. Against the CPU reference, layer 0 has the same relative error as before, 0.00059. Passes of up to 16 tokens also load more weights at once.
+
+Both builds ran the same test on the same day: one chat, 600 new tokens, the middle one of three runs, in tokens per second after the first token.
+
+| Prompt | v0.4.0 | 12-bit experts |
+|---|---:|---:|
+| Story | 203 | 215 |
+| Explanation | 250 | 276 |
+| Python code | 350 | 374 |
+| Go code | 366 | 431 |
+| JSON list | 442 | 493 |
+| Thinking | 478 | 525 |
+| **All six** | **318** | **349** |
+
+| | v0.4.0 | 12-bit experts |
+|---|---:|---:|
+| GPU memory, two users of 262,144 tokens | 88.9 GB | 73.6 GB |
+| Two users at once, new text, total tok/s | 302 | 327 |
+| A file of 2,631 tokens with one class renamed, tok/s | 2,787 | 2,921 |
+| Prompt of 76,178 tokens, tok/s, middle one of three | 7,589 | 7,968 |
+
+The renamed file was the same text from both builds. Some answers in fresh prose and code took another path after a close choice. The tables before and after this part are from v0.4.0 and older.
+
 ### With the model's own draft layer
 
 These are older runs, with up to 7 drafts.
