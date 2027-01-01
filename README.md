@@ -1,41 +1,27 @@
-# blood-serve
+<p align="center"><img src="docs/icon.svg" width="96" alt="blood-serve"></p>
 
-A model server written in Blood. It does the job of `vllm serve`: load a model and serve it over an API.
+<h1 align="center">blood-serve</h1>
 
-Status: no server code yet. This repository holds the goal and the numbers to beat.
-v0.1 adds a pure-Blood CPU inference path for Qwen4-35B-A3B (BF16 safetensors): a 40-block
-forward pass and greedy generation on kept cache state, gated by
-`blood run tests/check.blood -- <blood-0.0.28>`, which rebuilds from clean and checks 5 fixed
-prompts (32 tokens each) token by token against a recorded CPU-transformers reference.
+<p align="center">
+  <a href="https://github.com/santhoshkammari/blood-serve/stargazers"><img src="https://img.shields.io/github/stars/santhoshkammari/blood-serve?style=flat" alt="Stars"></a>
+  <a href="https://github.com/santhoshkammari/blood-serve/forks"><img src="https://img.shields.io/github/forks/santhoshkammari/blood-serve?style=flat" alt="Forks"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat" alt="License: MIT"></a>
+</p>
 
-## Goal
+<p align="center">An LLM engine for Qwen4-35B-A3B written only in <a href="https://blood.so">Blood</a>, GPU programs included: no Python, no C++, no CUDA toolkit</p>
 
-Serve Qwen4-35B-A3B on one RTX PRO 6000 at:
+![Total tokens per second on a code edit, with and without copied drafts, for 1, 4, 8 and 16 users](docs/bench.png)
 
-- **10,000 tokens per second** in total, over all users
-- **1 ms** to the first token
-- **Only Blood.** All code and every dependency is written in Blood, including the programs that run on the GPU.
+<p align="center"><b>10,187 tok/s</b> with 16 users · <b>3,171 tok/s</b> with 1 · original BF16 weights, no quantization · one 96 GB GPU</p>
 
-We get as close to these speeds as we can, one release at a time. See [PLAN.md](PLAN.md).
+<p align="center">This is the best case, text that repeats its source. Fresh prose runs at about 197 tok/s for 1 user. <a href="docs/BENCHMARKS.md">All numbers and limits</a></p>
 
-The server writes its GPU programs as PTX, NVIDIA's assembly language, and the NVIDIA driver runs them. The driver and Linux are the only parts that are not Blood.
+**Try it** on Linux with [Blood 0.0.28](https://blood.so), an NVIDIA driver, a free 96 GB GPU and the Qwen4-35B-A3B safetensors:
 
-## Numbers to beat: vLLM
+```sh
+git clone https://github.com/santhoshkammari/blood-serve && cd blood-serve
+blood build --release -o blood-serve
+./blood-serve gputext /path/to/Qwen4-35B-A3B bench/edit.txt 1500 16 255
+```
 
-| Users | Total tok/s (min-max) | Decode tok/s per user | First token |
-|---:|---:|---:|---:|
-| 1 | 195 (192-201) | 222 | 79 ms |
-| 8 | 714 (668-724) | 127 | 385 ms |
-| 16 | 937 (919-943) | 89 | 662 ms |
-
-The gap at vLLM's best results: 10.7 times more total speed (937 to 10,000), and a first token 79 times faster (79 ms to 1 ms).
-
-## How this was measured
-
-- Model: Qwen4-35B-A3B, FP8, with multi-token prediction (3 tokens) and prefix caching on.
-- GPU: one RTX PRO 6000 Blackwell Max-Q, 96 GB.
-- Load: about 3,450 prompt tokens and up to 128 new tokens per user, greedy, streaming.
-- About 3,000 of the prompt tokens are a system prompt that all users share, and it was already in the cache. Only each user's own question was new. The first request, before the warm-up, took 132 ms to the first token.
-- Each figure is the median of 5 rounds. No other requests ran on the model server.
-
-Every round is in [`bench/results/vllm-qwen4-35b-a3b.json`](bench/results/vllm-qwen4-35b-a3b.json).
+**Status:** early. The GPU engine runs from the command line; the OpenAI-style `serve` command still uses the slow CPU engine. Next steps are in the [plan](PLAN.md), and reused code is credited in [THIRD_PARTY.md](THIRD_PARTY.md).

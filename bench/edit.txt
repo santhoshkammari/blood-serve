@@ -1,0 +1,98 @@
+Rename the function parameter or variable `files` to `shards` everywhere in this file and change nothing else. Give the whole file back.
+
+```
+/// MTP (multi-token prediction) for Qwen4-35B-A3B: one full-attention draft layer sharing the
+/// main model's embedding table and lm_head. A draft row at position q pairs `embed(t_q)` with
+/// the wide residual `h_{q-1}` of the preceding position (zeros for q = 0), projects the pair per
+/// stream, runs the MTP decoder block, and feeds its own wide residual back as the next row's
+/// hidden input (vLLM scheme A). `catch_up` fills the draft attention cache with the prompt rows
+/// (attention branch only, no FFN or head); `step` runs one full draft row. `generate_mtp` drives
+/// the loop: draft three tokens, verify all four with the main model, keep the longest correct
+/// prefix, and roll the main and draft state back to the last committed position. The maths
+/// follows vLLM `qwen4_exp/nvidia/mtp.py`, transformers `MtpLayerHC`/`MtpModel`, and the
+/// llama.cpp-verified hemogoblin `eng-q4-nextn/draft.blood`.
+namespace blood_serve.q4
+
+/// The bound MTP weights: the two pre-projection norms, the embedding/hidden projections, the
+/// decoder block (shape-identical to a main full-attention block, so it reuses `Block` and
+/// `Indexed`), the final hyper-connection mixer (no block-inject rows), and the shared head.
+pub struct MtpModel {
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub e_proj: blood_serve.mats.AnyMat,
+    pub h_proj: blood_serve.mats.AnyMat,
+    pub block: Block,
+    pub indexed: Indexed,
+    pub head: Mix,
+    pub indexer: attention.Indexer,
+    pub embd: str,
+    pub output: blood_serve.mats.AnyMat,
+    pub used: u64,
+    pub eps: f32,
+}
+
+/// What one draft sequence keeps: the MTP attention KV cache (one slot, one sequence) and the
+/// MoE scratch. The MTP layer is full attention only, so there is no recurrent state.
+pub struct MtpState {
+    pub cache: attention.Cache,
+    pub scratch: q4moe.Scratch,
+}
+
+pub fn MtpState.new() -> MtpState fails { attention.Error } {
+    MtpState {
+        cache: attention.Cache.new(
+            attention.Config { embed: 2048, heads: 16, kv_heads: 2, head_size: 256, rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 },
+            1, 1)?,
+        scratch: q4moe.Scratch.new(),
+    }
+}
+
+/// Bind the MTP tensors. Same `BorrowedReturn` discipline as `bind_model`: view helpers get
+/// resolved `Loc`s, owned-Vec helpers may take names.
+pub fn bind_mtp(files: blood_serve.st.Files) -> MtpModel from { files } fails { blood_serve.st.Err } {
+    let lp = "mtp.layers.0.attn_hyper_connection"
+    let mp = "mtp.layers.0.mlp_hyper_connection"
+    let mlp = "mtp.layers.0.mlp"
+    let sa = "mtp.layers.0.self_attn"
+    let hm = "mtp.hyper_connection_mixer"
+    MtpModel {
+        enorm: floats_gain(files, "mtp.pre_fc_norm_embedding.weight", 2048)?,
+        hnorm: floats_gain(files, "mtp.pre_fc_norm_hidden.weight", 8192)?,
+        e_proj: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "mtp.fc_embedding.weight")?, 2048, 2048)?),
+        h_proj: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "mtp.fc_hidden.weight")?, 2048, 2048)?),
+        block: Block {
+            attn: Mix {
+                norm: floats_gain(files, "$lp.hc_norm.weight", 8192)?,
+                down: blood_serve.mats.AnyMat.Concat(blood_serve.mats.Concat2 {
+                    a: bf16_mat(files, blood_serve.st.loc(files, "$lp.input_mix_weight_down.weight")?, 8192, 256)?,
+                    b: bf16_mat(files, blood_serve.st.loc(files, "$lp.block_inject_weight.weight")?, 8192, 4)?,
+                }),
+                up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$lp.input_mix_weight_up.weight")?, 256, 8192)?),
+            },
+            ffn: Mix {
+                norm: floats_gain(files, "$mp.hc_norm.weight", 8192)?,
+                down: blood_serve.mats.AnyMat.Concat(blood_serve.mats.Concat2 {
+                    a: bf16_mat(files, blood_serve.st.loc(files, "$mp.input_mix_weight_down.weight")?, 8192, 256)?,
+                    b: bf16_mat(files, blood_serve.st.loc(files, "$mp.block_inject_weight.weight")?, 8192, 4)?,
+                }),
+                up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mp.input_mix_weight_up.weight")?, 256, 8192)?),
+            },
+            recurrent: false,
+            at: 0,
+            router: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.gate.weight")?, 2048, 256)?),
+            gate: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 0, 131072)?),
+            up: blood_serve.mats.AnyMat.Fused(fused_mat(files, blood_serve.st.loc(files, "$mlp.experts.gate_up_proj")?, 2048, 512, 512, 131072)?),
+            down: blood_serve.mats.AnyMat.Dense(bf16_flat(files, blood_serve.st.loc(files, "$mlp.experts.down_proj")?, 512, 524288)?),
+            shared_router: floats(files, "$mlp.shared_expert_gate.weight", 2048)?,
+            shared_gate: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.gate_proj.weight")?, 2048, 512)?),
+            shared_up: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.up_proj.weight")?, 2048, 512)?),
+            shared_down: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$mlp.shared_expert.down_proj.weight")?, 512, 2048)?),
+        },
+        indexed: Indexed {
+            q: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.q_proj.weight")?, 2048, 8192)?),
+            k: blood_serve.mats.AnyMat.Dense(bf16_mat(files, blood_serve.st.loc(files, "$sa.k_proj.weight")?, 2048, 512)?),
+```
+
+Here is the whole file after the change:
+
+```

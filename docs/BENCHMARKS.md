@@ -1,0 +1,49 @@
+# Benchmarks
+
+Measured on 1 January 2027 on one RTX PRO 6000 Blackwell Max-Q (96 GB, 300 W), with the original BF16 weights of Qwen4-35B-A3B and greedy decoding. No other job used the GPU.
+
+## Code edit: the best case
+
+Each user asks for a whole file back with one variable renamed ([`bench/edit.txt`](../bench/edit.txt)), 1,500 new tokens each. Most of the answer is already in the prompt.
+
+| Users | With copied drafts (tok/s) | Without (tok/s) | Gain | Same tokens |
+|---:|---:|---:|---:|---:|
+| 1 | 3,171 | 228 | 13.9× | 1,500 of 1,500 |
+| 4 | 7,247 | 562 | 12.9× | 6,000 of 6,000 |
+| 8 | 9,079 | 915 | 9.9× | 12,000 of 12,000 |
+| 16 | 10,187 | 1,775 | 5.7× | 24,000 of 24,000 |
+
+With 16 users, three runs gave 10,243, 10,187 and 10,191 tok/s, and the table has the lowest. The other rows are one run each. The time to read the prompt is not included. All users send the same file, each with a first line of its own.
+
+To run it again:
+
+```sh
+./blood-serve gputext /path/to/Qwen4-35B-A3B bench/edit.txt 1500 USERS 255
+```
+
+## Fresh text
+
+With little to copy, one user gets about 197 tok/s, and copied drafts do not help.
+
+## How copied drafts work
+
+The engine looks for the place in the earlier text that the answer seems to repeat, and proposes the tokens that follow there. One pass of the model then checks up to 255 of them for each user, and only tokens that the model itself would choose are kept. After a wrong guess the next draft starts short again. Where nothing can be copied, the model's own multi-token prediction layer makes the drafts.
+
+## Limits
+
+- **The output can differ from a run without drafts.** Logits depend a little on how many tokens share a pass, so a close choice can fall the other way. In this code edit all tokens were the same. In a longer text and in fresh prose, some runs took another path after such a choice.
+- **10,000 tok/s needs 16 users and repeating text.** One or four users do not reach it yet.
+- **The first token takes longer than the 1 ms goal.** The smallest passes alone take about 11 ms.
+- **The context is limited to 16,384 tokens.**
+
+## vLLM on the same GPU
+
+These are the numbers this project set out to beat. **They cannot be compared directly with the table above:** vLLM ran FP8 weights behind its HTTP server, with about 3,450 prompt tokens and up to 128 new tokens per user, on text that did not repeat its source.
+
+| Users | Total tok/s (min-max) | First token |
+|---:|---:|---:|
+| 1 | 195 (192-201) | 79 ms |
+| 8 | 714 (668-724) | 385 ms |
+| 16 | 937 (919-943) | 662 ms |
+
+Multi-token prediction (3 tokens) and prefix caching were on, and about 3,000 of the prompt tokens were already in the cache. Each figure is the median of 5 rounds, and every round is in [`bench/results/vllm-qwen4-35b-a3b.json`](../bench/results/vllm-qwen4-35b-a3b.json). A like-for-like test will follow when the GPU engine runs behind `serve`.
