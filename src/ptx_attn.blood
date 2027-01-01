@@ -69,7 +69,7 @@ fn kern(name: str, count: u64, body: str) -> str {
         loads.push("ld.param.u64 %d$i, [a$i];\n")
     }
     let out = ".visible .entry $name(${std.text.join(params, ", ")}) {\n"
-    out.push(".reg .b64 %d<48>;\n.reg .b32 %r<120>;\n.reg .f32 %f<520>;\n.reg .b16 %h<40>;\n.reg .pred %p<20>;\n")
+    out.push(".reg .b64 %d<48>;\n.reg .b32 %r<200>;\n.reg .f32 %f<520>;\n.reg .b16 %h<40>;\n.reg .pred %p<20>;\n")
     out.push("$loads${body}ret;\n}\n")
     out
 }
@@ -97,7 +97,7 @@ fn post_program() -> str {
     b.push("mul.wide.u32 %d21, %r4, 4;\nadd.u64 %d21, %d13, %d21;\nld.global.u32 %r13, [%d21];\n")
     b.push("mul.wide.u32 %d21, %r4, 4;\nadd.u64 %d21, %d12, %d21;\nld.global.u32 %r21, [%d21];\n")
     b.push("cvt.u32.u64 %r20, %d14;\nmul.wide.u32 %d30, %r21, %r20;\n")
-    b.push("post_row:\nmov.b32 %r22, 0;\nsetp.ne.u32 %p6, %r22, 0;\nmov.u64 %d33, 4;\nmov.u64 %d34, 128;\n")
+    b.push("post_row:\nmov.b32 %r22, 0;\nsetp.ne.u32 %p6, %r22, 0;\n")
     b.push("setp.lt.u32 %p1, %r6, 16;\n@%p1 bra qcase;\n")
     b.push("setp.lt.u32 %p2, %r6, 18;\n@%p2 bra kcase;\n")
     b.push("setp.ge.u32 %p2, %r6, 22;\n@%p2 bra vcase;\n")
@@ -113,44 +113,49 @@ fn post_program() -> str {
     b.push("sub.u32 %r8, %r6, 16;\n")
     b.push("mul.wide.u32 %d20, %r4, 2048;\nadd.u64 %d20, %d1, %d20;\nmul.wide.u32 %d21, %r8, 1024;\nadd.u64 %d20, %d20, %d21;\n")
     b.push("mul.wide.u32 %d22, %r13, 1024;\nadd.u64 %d22, %d5, %d22;\nmul.wide.u32 %d23, %r8, 512;\nadd.u64 %d22, %d22, %d23;\nadd.u64 %d22, %d22, %d30;\n")
-    b.push("add.u64 %d24, %d7, 0;\nmov.u32 %r12, 256;\nsetp.eq.u32 %p6, %r12, 256;\nmov.u64 %d33, 2;\nmov.u64 %d34, 64;\n")
+    b.push("add.u64 %d24, %d7, 0;\nmov.u32 %r12, 256;\nsetp.eq.u32 %p6, %r12, 256;\n")
     b.push("shared:\n")
-    // %d20 src, %d22 dst, %d24 norm, %r12 width, %r13 position
-    b.push("mov.u64 %d25, %d20;\nmov.f32 %f0, 0f00000000;\nmov.u32 %r14, %r12;\n")
-    b.push("sqloop:\nld.global.f32 %f1, [%d25];\nfma.rn.f32 %f0, %f1, %f1, %f0;\nadd.u64 %d25, %d25, 4;\n")
-    b.push("sub.u32 %r14, %r14, 1;\nsetp.ne.u32 %p3, %r14, 0;\n@%p3 bra sqloop;\n")
-    b.push("cvt.rn.f32.u32 %f2, %r12;\ndiv.rn.f32 %f2, %f0, %f2;\nadd.rn.f32 %f2, %f2, 0f358637BD;\nrsqrt.approx.f32 %f3, %f2;\n")
-    b.push("mov.u64 %d25, %d20;\nmov.u64 %d26, %d22;\nmov.u64 %d27, %d24;\nmov.u32 %r14, 0;\n")
-    b.push("pairloop:\n")
-    b.push("ld.global.f32 %f4, [%d25];\nld.global.f32 %f5, [%d25+128];\n")
-    b.push("ld.global.u16 %h0, [%d27];\ncvt.u32.u16 %r15, %h0;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f6, %r15;\nadd.rn.f32 %f6, %f6, 0f3F800000;\n")
-    b.push("ld.global.u16 %h1, [%d27+64];\ncvt.u32.u16 %r15, %h1;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f7, %r15;\nadd.rn.f32 %f7, %f7, 0f3F800000;\n")
-    b.push("mul.rn.f32 %f4, %f4, %f3;\nmul.rn.f32 %f5, %f5, %f3;\nmul.rn.f32 %f4, %f4, %f6;\nmul.rn.f32 %f5, %f5, %f7;\n")
-    b.push("mul.lo.u32 %r15, %r14, 8;\nmov.u32 %r17, %r13;\nmul.lo.u32 %r17, %r17, 256;\nadd.u32 %r17, %r17, %r15;\n")
-    b.push("cvt.u64.u32 %d28, %r17;\nadd.u64 %d28, %d9, %d28;\nld.global.f32 %f30, [%d28];\nld.global.f32 %f31, [%d28+4];\n")
-    b.push("mul.rn.f32 %f8, %f4, %f30;\nmul.rn.f32 %f9, %f5, %f31;\nsub.rn.f32 %f10, %f8, %f9;\n")
-    b.push("mul.rn.f32 %f11, %f4, %f31;\nmul.rn.f32 %f12, %f5, %f30;\nadd.rn.f32 %f13, %f11, %f12;\n")
-    b.push("add.u64 %d35, %d26, %d34;\n${stored("%d26", "%f10")}${stored("%d35", "%f13")}")
-    b.push("add.u64 %d25, %d25, 4;\nadd.u64 %d26, %d26, %d33;\nadd.u64 %d27, %d27, 2;\n")
-    b.push("add.u32 %r14, %r14, 1;\nsetp.ne.u32 %p4, %r14, 32;\n@%p4 bra pairloop;\n")
-    b.push("add.u64 %d25, %d20, 256;\nadd.u64 %d26, %d22, %d34;\nadd.u64 %d26, %d26, %d34;\nadd.u64 %d27, %d24, 128;\n")
-    b.push("mov.u32 %r14, %r12;\nsub.u32 %r14, %r14, 64;\n")
-    b.push("tailloop:\n")
-    b.push("ld.global.f32 %f4, [%d25];\n")
-    b.push("ld.global.u16 %h0, [%d27];\ncvt.u32.u16 %r15, %h0;\nshl.b32 %r15, %r15, 16;\nmov.b32 %f6, %r15;\nadd.rn.f32 %f6, %f6, 0f3F800000;\n")
-    b.push("mul.rn.f32 %f4, %f4, %f3;\nmul.rn.f32 %f4, %f4, %f6;\n${stored("%d26", "%f4")}")
-    b.push("add.u64 %d25, %d25, 4;\nadd.u64 %d26, %d26, %d33;\nadd.u64 %d27, %d27, 2;\n")
-    b.push("sub.u32 %r14, %r14, 1;\nsetp.ne.u32 %p4, %r14, 0;\n@%p4 bra tailloop;\n")
+    // %d20 src, %d22 dst, %d24 norm, %r12 width, %r13 position. A thread has a whole head, so all its loads
+    // go out before the first is used: one after the other they would each wait for the memory.
+    b.push("setp.eq.u32 %p4, %r12, 128;\nmul.wide.u32 %d28, %r13, 256;\nadd.u64 %d28, %d9, %d28;\n")
+    b.push("${blood_serve.ptx.load_floats(100, 128, "%d20", 0)}${norms(0)}${blood_serve.ptx.load_floats(400, 64, "%d28", 0)}")
+    b.push("@%p4 bra loaded;\n${blood_serve.ptx.load_floats(228, 128, "%d20", 512)}${norms(128)}loaded:\nmov.f32 %f0, 0f00000000;\n")
+    for i in 0..256u64 {
+        if i == 128 { b.push("@%p4 bra squared;\n") }
+        b.push("fma.rn.f32 %f0, %f${100 + i}, %f${100 + i}, %f0;\n")
+    }
+    b.push("squared:\ncvt.rn.f32.u32 %f2, %r12;\ndiv.rn.f32 %f2, %f0, %f2;\nadd.rn.f32 %f2, %f2, 0f358637BD;\nrsqrt.approx.f32 %f3, %f2;\n")
+    for i in 0..256u64 {
+        if i == 128 { b.push("@%p4 bra normed;\n") }
+        let word = 40 + i / 2
+        b.push(if i % 2 == 0 { "shl.b32 %r15, %r$word, 16;\n" } else { "and.b32 %r15, %r$word, 0xFFFF0000;\n" })
+        b.push("mov.b32 %f6, %r15;\nadd.rn.f32 %f6, %f6, 0f3F800000;\nmul.rn.f32 %f${100 + i}, %f${100 + i}, %f3;\nmul.rn.f32 %f${100 + i}, %f${100 + i}, %f6;\n")
+    }
+    b.push("normed:\n")
+    for j in 0..32u64 {
+        let (x, y, cos, sin) = (100 + j, 132 + j, 400 + j * 2, 401 + j * 2)
+        b.push("mul.rn.f32 %f8, %f$x, %f$cos;\nmul.rn.f32 %f9, %f$y, %f$sin;\nmul.rn.f32 %f11, %f$x, %f$sin;\nmul.rn.f32 %f12, %f$y, %f$cos;\nsub.rn.f32 %f$x, %f8, %f9;\nadd.rn.f32 %f$y, %f11, %f12;\n")
+    }
+    // Keys as FP16, and they are all 256 wide.
+    b.push("@%p6 bra half;\n")
+    for i in 0..64u64 {
+        if i == 32 { b.push("@%p4 ret;\n") }
+        b.push(blood_serve.ptx.store4(100 + i * 4, "%d22", i * 16))
+    }
+    b.push("ret;\nhalf:\n")
+    for i in 0..32u64 { b.push("${blood_serve.ptx.packed(100 + i * 8, 30)}st.global.v4.b32 [%d22+${i * 16}], {%r30, %r31, %r32, %r33};\n") }
     b.push("ret;\nvcase:\nsub.u32 %r8, %r6, 22;\nmul.wide.u32 %d20, %r4, 2048;\nadd.u64 %d20, %d16, %d20;\nmul.wide.u32 %d21, %r8, 1024;\nadd.u64 %d20, %d20, %d21;\n")
-    b.push("mul.wide.u32 %d22, %r13, 1024;\nadd.u64 %d22, %d17, %d22;\nmul.wide.u32 %d23, %r8, 512;\nadd.u64 %d22, %d22, %d23;\nadd.u64 %d22, %d22, %d30;\nmov.u32 %r14, 64;\n")
-    b.push("vloop:\nld.global.v4.f32 {%f4, %f5, %f6, %f7}, [%d20];\n")
-    for i in 0..4u64 { b.push("cvt.rn.f16.f32 %h${2 + i}, %f${4 + i};\n") }
-    b.push("st.global.v4.b16 [%d22], {%h2, %h3, %h4, %h5};\nadd.u64 %d20, %d20, 16;\nadd.u64 %d22, %d22, 8;\nsub.u32 %r14, %r14, 1;\nsetp.ne.u32 %p4, %r14, 0;\n@%p4 bra vloop;\n")
+    b.push("mul.wide.u32 %d22, %r13, 1024;\nadd.u64 %d22, %d17, %d22;\nmul.wide.u32 %d23, %r8, 512;\nadd.u64 %d22, %d22, %d23;\nadd.u64 %d22, %d22, %d30;\n${blood_serve.ptx.load_floats(100, 256, "%d20", 0)}")
+    for i in 0..32u64 { b.push("${blood_serve.ptx.packed(100 + i * 8, 30)}st.global.v4.b32 [%d22+${i * 16}], {%r30, %r31, %r32, %r33};\n") }
     kern("attn_post", 18, b)
 }
 
-/// Stores `x` at `at`, as FP16 if `%p6`. Uses `%h2`.
-fn stored(at: str, x: str) -> str { "@!%p6 st.global.f32 [$at], $x;\ncvt.rn.f16.f32 %h2, $x;\n@%p6 st.global.b16 [$at], %h2;\n" }
+/// Loads 128 norm weights from `%d24`, two a word, from number `first` on.
+priv fn norms(first: u64) -> str {
+    let out = ""
+    for i in 0..16u64 { out.push(blood_serve.ptx.load4("b32", "%r", 40 + first / 2 + i * 4, "%d24", first * 2 + i * 16)) }
+    out
+}
 
 /// The indexer pool of a token that closes a group of four: mean of the last four raw rows,
 /// RMS norm, rope at the pool's first position, written over the raw row of that token: a raw row has

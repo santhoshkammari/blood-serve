@@ -11,8 +11,9 @@ priv const DOWN_GROUPS: u64 = 33
 /// Rounds of 256 columns whose weights are loaded together.
 priv const AHEAD: u64 = 16
 
-/// The most rows of a pass these programs are for.
-pub const MOST: u64 = 4
+/// The most rows of a pass these programs are for. With 6 both ways take the same time, and with 8 the old
+/// one is faster: it reads the down weights once for all rows, and `gms_down` once a row.
+pub const MOST: u64 = 5
 
 /// A group (`ctaid.x`) has eight down rows of one token (`ctaid.y`), one a warp. It makes the whole normed
 /// residual in shared memory, as FP16: a thread has eight channels of all four streams. `%d0` the residual, `%d1` the
