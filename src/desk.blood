@@ -111,17 +111,19 @@ pub layer Jobs(move all: std.sync.Mutex<Vec<Job>>): Desk {
     }
 }
 
-/// The web side of the GPU engine. `room` is the most tokens a prompt and its answer may have; an
+/// The web side of the GPU engine. `limit` is the most tokens a prompt and its answer may have; an
 /// answer that would go past it ends there, as by `max_tokens`. Every answer is greedy.
-pub layer GpuEngine(room: u64): Engine needs { Desk } {
+pub layer GpuEngine(limit: u64): Engine needs { Desk } {
     fn model_id() -> str { "qwen4-35b-a3b" }
+
+    fn room() -> u64 { limit }
 
     fn start(req: GenRequest) -> Session fails { EngineError } {
         let n = req.prompt_ids.len()
-        if n == 0 || n >= room || req.max_tokens == 0 { fail .BadInput }
+        if n == 0 || n >= limit || req.max_tokens == 0 { fail .BadInput }
         for id in req.prompt_ids { if id.to_u64() >= blood_serve.ptx_head.VOCAB { fail .BadInput } }
-        let limit = if req.max_tokens < room - n { req.max_tokens } else { room - n }
-        Session { pending: [Desk.add(req.prompt_ids, limit)], limit, emitted: 0 }
+        let most = if req.max_tokens < limit - n { req.max_tokens } else { limit - n }
+        Session { pending: [Desk.add(req.prompt_ids, most)], limit: most, emitted: 0 }
     }
 
     fn next(mut session: Session) -> GenStep fails { EngineError } { Desk.take(session.pending[0])? }

@@ -357,6 +357,10 @@ pub fn parse_completion(body: str) -> CompletionRequest fails { ParseError, std.
 // Response builders
 // ---------------------------------------------------------------------------
 
+pub fn too_long_json(tokens: u64, room: u64) -> str {
+    "{\"error\":{\"message\":\"This model's maximum context length is $room tokens. However, your messages resulted in $tokens tokens.\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"context_length_exceeded\"}}"
+}
+
 pub fn error_json(message: str, err_type: str) -> str {
     let out = std.bytes.Bytes.with_capacity(160)
     out.push_str("{\"error\":{\"message\":")

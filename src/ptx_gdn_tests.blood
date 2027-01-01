@@ -98,13 +98,13 @@ test "gdn in blocks of tokens matches token by token, with rows that are not sur
                     blood_serve.gpustate.pass_write(at, seqs.view_of(), Vec.filled(n, 0u32).view_of())?
                     blood_serve.gpu.Accelerator.write_numbers(turns_at, turns)?
                     let dev = if pass == 0 { on_rows(own, own_rows(own), other) } else { on_rows(own, other, own_rows(own)) }
-                    run_seqs_at(dev, own.xbuf, own.out, n, blood_serve.gpustate.seqs_at(at), pool.seq_bytes, turns_at, near)?
+                    run_seqs_at(dev, own.xbuf, own.out, n, blood_serve.gpustate.seqs_at(at), pool.gdn_stride, turns_at, near)?
                     let out = Vec.filled(n * 2048, 0.0f32)
                     blood_serve.gpu.Accelerator.read_floats(mut out, own.out)?
                     outs.push(out)
                     for s in 0..3u64 {
                         let state = Vec.filled(VHD * D, 0.0f32)
-                        blood_serve.gpu.Accelerator.read_floats(mut state, own.mat + s * pool.seq_bytes)?
+                        blood_serve.gpu.Accelerator.read_floats(mut state, own.mat + s * pool.gdn_stride)?
                         outs.push(state)
                     }
                     blood_serve.gpustate.pass_free(at)
@@ -161,7 +161,7 @@ test "gdn history: many sequences in one pass match passes of their own, again a
                         blood_serve.gpustate.pass_write(at, seqs.view_of(), Vec.filled(each, 0u32).view_of())?
                         let first = pass * rows + from
                         blood_serve.gpu.Accelerator.write_floats(dev.xbuf, x[first * 2048..(first + each) * 2048])?
-                        run_seqs_at(dev, dev.xbuf, dev.out, each, blood_serve.gpustate.seqs_at(at), pool.seq_bytes, dev.seq0, false)?
+                        run_seqs_at(dev, dev.xbuf, dev.out, each, blood_serve.gpustate.seqs_at(at), pool.gdn_stride, dev.seq0, false)?
                         let out = Vec.filled(each * 2048, 0.0f32)
                         blood_serve.gpu.Accelerator.read_floats(mut out, dev.out)?
                         blood_serve.gpustate.pass_free(at)

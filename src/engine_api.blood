@@ -52,6 +52,8 @@ pub struct Session {
 pub service Engine {
     /// The model id shown by `/v1/models`.
     fn model_id() -> str
+    /// The most tokens of a prompt and its answer together, 0 if there is no limit. A prompt has to be shorter.
+    fn room() -> u64
     /// Submit prompt token ids; returns the session to pull tokens from.
     fn start(req: GenRequest) -> Session fails { EngineError }
     /// Receive the next token id. One call per token; `Length` when `max_tokens` is hit.
@@ -94,6 +96,8 @@ pub fn fake_tokens() -> Vec<u32> {
 
 pub layer FakeEngine: Engine {
     fn model_id() -> str { "qwen4-35b-a3b-fake" }
+
+    fn room() -> u64 { 1024 }
 
     fn start(req: GenRequest) -> Session fails { EngineError } {
         if req.prompt_ids.len() == 0 { fail .BadInput }

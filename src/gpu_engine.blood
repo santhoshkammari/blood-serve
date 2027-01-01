@@ -134,14 +134,15 @@ priv fn layer_bytes(phys: u64, rows: u64, ctx: u64, shared: bool) -> u64 {
         b += nmax * (8192 * 4 + 4096 * 4 * 2 + 8192 * 4 + 16)
         b += nmax * blood_serve.ptxgdn.ROW_BYTES
     } else {
-        // The attention weights: q, k, v, o, the two norms, the fused indexer, its two norms, rope.
-        b += 8192 * 2048 * 2 + 512 * 2048 * 2 * 2 + 4096 * 2048 * 2 + 256 * 2 * 2 + 640 * 2048 * 2 + 128 * 2 * 2 + ctx * 64 * 4
-        // The attention scratch: qfull, ktmp, iqraw, qn, iqbuf, att, then the
+        // The attention weights: q, k, v, o, the two norms, the fused indexer, its two norms.
+        b += 8192 * 2048 * 2 + 512 * 2048 * 2 * 2 + 4096 * 2048 * 2 + 256 * 2 * 2 + 640 * 2048 * 2 + 128 * 2 * 2
+        // The rope table, then the attention scratch: qfull, ktmp, vtmp, iqraw, qn, iqbuf, att, then the
         // selection's iscore, selbuf, kept and counts.
         let mk = blood_serve.ptx_attn.MAXKEEP
         let nmax = if shared && phys > 3 { 0 } else { rows }
-        b += nmax * (8192 * 4 + 512 * 4 + 640 * 4 + 16 * 256 * 4 + 4 * 128 * 4 + 16 * 256 * 4)
-        b += nmax * (((ctx + 3) / 4) * 4 + (blood_serve.ptx_attn.SELPOOLS + 128) * 4 + mk * 4 + 4)
+        if !shared || phys == 3 { b += ctx * 64 * 4 }
+        b += nmax * (8192 * 4 + 512 * 4 * 2 + 640 * 4 + 16 * 256 * 4 + 4 * 128 * 4 + 16 * 256 * 4)
+        b += nmax * (((ctx + 3) / 4) * 4 + blood_serve.ptx_attn.SELBUF + mk * 4 + 4)
     }
     if phys == 1 {
         // Layer 1's PLE: the two projections, the three norms, the conv, its own ring and the
@@ -159,7 +160,6 @@ priv fn attn_carry(pool: blood_serve.gpustate.SeqPool, ai: u64) -> blood_serve.g
             k: blood_serve.gpustate.attn_k_at(pool, ai),
             v: blood_serve.gpustate.attn_v_at(pool, ai),
             raw: blood_serve.gpustate.attn_raw_at(pool, ai),
-            pooled: blood_serve.gpustate.attn_pooled_at(pool, ai),
             slots: pool.ctx,
         }),
         attn_len: 0,

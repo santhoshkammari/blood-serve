@@ -255,8 +255,12 @@ test "broken, unknown and oversized requests get 4xx and the server stays up" {
         let unknown = client_open(port, http_get("/nope")) ?
         let huge = client_open(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n") ?
         let empty = client_open(port, http_post("/v1/chat/completions", "{\"model\":\"m\",\"messages\":[]}")) ?
+        let long = client_open(port, http_post("/v1/completions", "{\"model\":\"m\",\"prompt\":\"${std.text.repeat("a", 1024)}\"}")) ?
         let ok = client_open(port, http_get("/health")) ?
         drive_until_idle(mut poll, raw)
+        let why = client_read(long)
+        assert std.text.contains(why, "400 Bad Request")
+        assert std.text.contains(why, "maximum context length is 1024 tokens. However, your messages resulted in 1024 tokens.")
         assert std.text.contains(client_read(bad), "400 Bad Request")
         assert std.text.contains(client_read(unknown), "404 Not Found")
         assert std.text.contains(client_read(huge), "413 Payload Too Large")

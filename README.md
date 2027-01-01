@@ -21,7 +21,8 @@
 ```sh
 git clone https://github.com/santhoshkammari/blood-serve && cd blood-serve
 blood build --release -o blood-serve
-./blood-serve gputext /path/to/Qwen4-35B-A3B bench/edit.txt 1500 16 255
+./blood-serve gputext /path/to/Qwen4-35B-A3B bench/edit.txt 1500 16 255            # the speed test
+./blood-serve serve --model /path/to/Qwen4-35B-A3B --users 1 --context 262144    # OpenAI API on 127.0.0.1
 ```
 
-**Status:** early. The GPU engine runs from the command line; the OpenAI-style `serve` command still uses the slow CPU engine. Next steps are in the [plan](PLAN.md), and reused code is credited in [THIRD_PARTY.md](THIRD_PARTY.md).
+**Status:** early. `serve` has chat, completions, streaming and tool calls, with up to 262,144 tokens of context. Answers are always greedy (`temperature` is ignored), and there is no prompt cache yet. Next steps are in the [plan](PLAN.md), and reused code is credited in [THIRD_PARTY.md](THIRD_PARTY.md).

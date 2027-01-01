@@ -80,6 +80,8 @@ pub layer CpuEngine(move sessions: std.sync.Mutex<Vec<Running>>, move dir: str, 
 
     fn model_id() -> str { "qwen4-35b-a3b" }
 
+    fn room() -> u64 { 0 }
+
     fn start(req: GenRequest) -> Session fails { EngineError } {
         if req.prompt_ids.len() == 0 { fail .BadInput }
         if req.max_tokens == 0 { fail .BadInput }

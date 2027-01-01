@@ -34,7 +34,19 @@ The engine looks for the place in the earlier text that the answer seems to repe
 - **The output can differ from a run without drafts.** Logits depend a little on how many tokens share a pass, so a close choice can fall the other way. In this code edit all tokens were the same. In a longer text and in fresh prose, some runs took another path after such a choice.
 - **10,000 tok/s needs 16 users and repeating text.** One or four users do not reach it yet.
 - **The first token takes longer than the 1 ms goal.** The smallest passes alone take about 11 ms.
-- **The context is limited to 16,384 tokens.**
+- **The context is limited to 262,144 tokens, and one user with all of it needs about 80 GB of GPU memory.** More users need a smaller `--context`.
+- **A prompt is read from its start every time.** There is no prompt cache yet, so each turn of a long chat waits for the whole text again.
+
+## Long prompts over HTTP
+
+One user of `serve --users 1 --context 262144`, one run each. Each prompt is a list of made-up notes with three secret codes, near its start, middle and end. The answer had all three codes every time.
+
+| Prompt tokens | First token | Prompt tok/s | Answer tok/s |
+|---:|---:|---:|---:|
+| 848 | 0.2 s | 4,015 | 158 |
+| 12,059 | 1.4 s | 8,545 | 110 |
+| 53,838 | 6.5 s | 8,228 | 104 |
+| 260,806 | 42.7 s | 6,112 | 92 |
 
 ## vLLM on the same GPU
 

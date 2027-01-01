@@ -294,7 +294,10 @@ fn sse_headers() -> str {
 }
 
 fn push_reply(mut c: Conn, status: str, message: str) {
-    let body = blood_serve.openai.error_json(message, "invalid_request_error")
+    push_body(mut c, status, blood_serve.openai.error_json(message, "invalid_request_error"))
+}
+
+fn push_body(mut c: Conn, status: str, body: str) {
     let m = http_msg(status, "application/json", body)
     append_str(mut c.outbox, m)
     c.state = ST_WRITING
@@ -528,6 +531,12 @@ fn start_generation(mut s: Server, mut poll: std.sys.Poller, fd: i32, move c: Co
     }
     let .Some(f) = fields else {
         push_reply(mut c, "400 Bad Request", "request could not be parsed")
+        finish_write(mut s, mut poll, fd, move c)
+        return
+    }
+    let room = blood_serve.engine.Engine.room()
+    if room > 0 && f.prompt_ids.len() >= room {
+        push_body(mut c, "400 Bad Request", blood_serve.openai.too_long_json(f.prompt_ids.len(), room))
         finish_write(mut s, mut poll, fd, move c)
         return
     }

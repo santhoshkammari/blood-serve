@@ -141,12 +141,13 @@ priv fn attn_scratch(mut allocs: Vec<u64>, nmax: u64, ctx: u64) -> blood_serve.p
     blood_serve.ptx_attn.Scratch {
         qfull: take(mut allocs, nmax * blood_serve.ptx_attn.QROWS * 4)?,
         ktmp: take(mut allocs, nmax * blood_serve.ptx_attn.KROWS * 4)?,
+        vtmp: take(mut allocs, nmax * blood_serve.ptx_attn.KROWS * 4)?,
         iqraw: take(mut allocs, nmax * blood_serve.ptx_attn.IQKROWS * 4)?,
         qn: take(mut allocs, nmax * H * HD * 4)?,
         iqbuf: take(mut allocs, nmax * blood_serve.ptx_attn.IDX_HEADS * blood_serve.ptx_attn.IDX_HEAD * 4)?,
         att: take(mut allocs, nmax * H * HD * 4)?,
         iscore: take(mut allocs, nmax * maxp * 4)?,
-        selbuf: take(mut allocs, nmax * (blood_serve.ptx_attn.SELPOOLS + 128) * 4)?,
+        selbuf: take(mut allocs, nmax * blood_serve.ptx_attn.SELBUF)?,
         kept: take(mut allocs, nmax * MK * 4)?,
         counts: take(mut allocs, nmax * 4)?,
     }
@@ -213,9 +214,10 @@ pub fn load_block(files: blood_serve.st.Files, b: blood_serve.q4.Block, base: st
     // The scratch another layer of the same kind has.
     let gdn_before: Option<blood_serve.ptxgdn.Dev> = .None
     let scr_before: Option<blood_serve.ptx_attn.Scratch> = .None
+    let rope: u64 = 0
     for l in before {
         if l.gdn is .Some(d) { if gdn_before is .None { gdn_before = .Some(d.clone()) } }
-        if l.attn_scr is .Some(s) { scr_before = .Some(s.clone()) }
+        if l.attn_scr is .Some(s) { scr_before = .Some(s.clone()); rope = l.attn_rope }
     }
     let gdn: Option<blood_serve.ptxgdn.Dev> = if rec {
         if carry is .Some(c) { .Some(blood_serve.ptxgdn.init_with_state(files, phys, nmax, c.hist, c.mat, gdn_before)?) }
@@ -224,12 +226,15 @@ pub fn load_block(files: blood_serve.st.Files, b: blood_serve.q4.Block, base: st
     // The full-attention half: weights, rope table, the cache (fresh, or the caller's from a
     // `Carry`), and scratch; nothing on a recurrent layer.
     let aw: Option<blood_serve.ptx_attn.Weights> = .None
-    let rope: u64 = 0
     let gc: Option<blood_serve.ptx_attn.Cache> = .None
     let scr: Option<blood_serve.ptx_attn.Scratch> = .None
     let attn_len: u64 = 0
     if !rec {
-        let (w, r) = blood_serve.ptx_attn.setup_at(files, "$base.self_attn", ctx) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+        let w = blood_serve.ptx_attn.weights_at(files, "$base.self_attn") catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+        if rope == 0 {
+            rope = blood_serve.ptx_attn.rope_new(ctx) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+            allocs.push(rope)
+        }
         let cch: blood_serve.ptx_attn.Cache = if carry is .Some(c) {
             if c.cache is .Some(k) { k } else { fail blood_serve.gpu.GpuError { why: "a carried attention layer needs a cache" } }
         } else {
@@ -237,7 +242,6 @@ pub fn load_block(files: blood_serve.st.Files, b: blood_serve.q4.Block, base: st
         }
         let s = if scr_before is .Some(o) { o } else { attn_scratch(mut allocs, nmax, ctx)? }
         aw = .Some(w)
-        rope = r
         gc = .Some(cch)
         scr = .Some(s)
         if carry is .Some(c) { attn_len = c.attn_len }
@@ -393,7 +397,7 @@ priv fn attn_dev(w: blood_serve.ptx_attn.Weights, c: blood_serve.ptx_attn.Cache,
     needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
     if len + n > c.slots { fail blood_serve.gpu.GpuError { why: "the cache is full" } }
     let maxp = (len + n + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
-    blood_serve.ptx_attn.launch(w, rope, s, c.k, c.v, c.raw, c.pooled, 0, 0, 0, len, maxp, x_at, out_at, n, 0, false) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+    blood_serve.ptx_attn.launch(w, rope, s, c.k, c.v, c.raw, 0, 0, 0, len, maxp, x_at, out_at, n, 0, false) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
 }
 
 /// Runs the layer over the `n` rows of `WIDE` f32 in `l.x`, in place, waiting after every
@@ -503,15 +507,15 @@ pub fn run_batch(l: Layer, poss: [u32], n: u64, seqs_at: u64, poss_at: u64, turn
     let long = n >= blood_serve.ptx_mix.LONG
     if long { blood_serve.ptx_mix.roots(l.x, l.U, n)?; mix_long(l, l.attn_mix, n)? } else { mix_go(l, l.attn_mix, n)? }
     if l.gdn is .Some(d) {
-        blood_serve.ptxgdn.run_seqs_at(d, l.mixed, l.branch, n, seqs_at, pool.seq_bytes, turns, blood_serve.ptx_attn.many_near(poss, n))?
+        blood_serve.ptxgdn.run_seqs_at(d, l.mixed, l.branch, n, seqs_at, pool.gdn_stride, turns, blood_serve.ptx_attn.many_near(poss, n))?
     } else if l.attn_w is .Some(w) {
         if l.attn_gcache is .Some(cch) { if l.attn_scr is .Some(s) {
             let maxlen: u64 = 0
             for i in 0..n { let p: u64 = poss[i].to_u64(); if p + 1 > maxlen { maxlen = p + 1 } }
             if maxlen > pool.ctx { fail blood_serve.gpu.GpuError { why: "the cache is full" } }
             let maxp = (maxlen + blood_serve.ptx_attn.POOL - 1) / blood_serve.ptx_attn.POOL
-            blood_serve.ptx_attn.launch(w, l.attn_rope, s, cch.k, cch.v, cch.raw, cch.pooled,
-                pool.seq_bytes, seqs_at, poss_at, 0, maxp, l.mixed, l.branch, n, 1, blood_serve.ptx_attn.many_near(poss, n)) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
+            blood_serve.ptx_attn.launch(w, l.attn_rope, s, cch.k, cch.v, cch.raw,
+                pool.attn_stride, seqs_at, poss_at, 0, maxp, l.mixed, l.branch, n, 1, blood_serve.ptx_attn.many_near(poss, n)) catch { blood_serve.ptx_attn.Error { why } => fail blood_serve.gpu.GpuError { why } }
         } }
     }
     if long {
@@ -538,11 +542,10 @@ pub fn free(l: Layer) needs { blood_serve.gpu.Accelerator } {
     if l.gdn is .Some(d) { blood_serve.ptxgdn.free(d) }
     if l.ple_dev is .Some(d) { blood_serve.ptxple.free(d) }
     if !l.carried {
-        if l.attn_gcache is .Some(cch) { for at in [cch.k, cch.v, cch.raw, cch.pooled] { blood_serve.gpu.Accelerator.release(at) } }
+        if l.attn_gcache is .Some(cch) { for at in [cch.k, cch.v, cch.raw] { blood_serve.gpu.Accelerator.release(at) } }
     }
     if l.attn_w is .Some(w) {
         for at in [w.q, w.k, w.v, w.o, w.q_norm, w.k_norm, w.iqk, w.iq_norm, w.ik_norm] { blood_serve.gpu.Accelerator.release(at) }
-        blood_serve.gpu.Accelerator.release(l.attn_rope)
     }
     if !l.guest { blood_serve.gpu.Accelerator.release(l.moe_bufs.base) }
     blood_serve.ptx_moe.free(l.moe)

@@ -59,6 +59,7 @@ test "a chat request brings tools, earlier calls and their results" {
 /// An engine that gives the tokens of its text, where `{` and `}` are the tokens around a call and `~` ends the thinking.
 layer Says(text: str, whole: bool): blood_serve.engine.Engine {
     fn model_id() -> str { "says" }
+    fn room() -> u64 { 0 }
     fn start(req: blood_serve.engine.GenRequest) -> blood_serve.engine.Session fails { blood_serve.engine.EngineError } {
         blood_serve.engine.Session { pending: [], limit: req.max_tokens, emitted: 0 }
     }

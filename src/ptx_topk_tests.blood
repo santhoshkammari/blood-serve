@@ -196,7 +196,7 @@ test "topk: run_seqs with one 2600-token sequence among short ones equals solo r
             let pool = blood_serve.gpustate.pool_new(0, 1, slots, 2)?
             let pass = blood_serve.gpustate.pass_new(total)?
             let got = Vec.filled(total * 2048, 0.0f32)
-            blood_serve.ptx_attn.run_seqs(w, rope, blood_serve.gpustate.attn_k_at(pool, 0), blood_serve.gpustate.attn_v_at(pool, 0), blood_serve.gpustate.attn_raw_at(pool, 0), blood_serve.gpustate.attn_pooled_at(pool, 0), pool.seq_bytes, slots, pass.at, seqs.view_of(), poss.view_of(), x.view_of(), total, mut got) catch { blood_serve.ptx_attn.Error { why } => { dbg("run_seqs: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            blood_serve.ptx_attn.run_seqs(w, rope, blood_serve.gpustate.attn_k_at(pool, 0), blood_serve.gpustate.attn_v_at(pool, 0), blood_serve.gpustate.attn_raw_at(pool, 0), pool.attn_stride, slots, pass.at, seqs.view_of(), poss.view_of(), x.view_of(), total, mut got) catch { blood_serve.ptx_attn.Error { why } => { dbg("run_seqs: $why"); fail blood_serve.ptx_attn.Error { why } } }
             for s in 0..2 {
                 let at = if s == 0 { 0 } else { long }
                 let len = if s == 0 { long } else { short }
@@ -206,6 +206,63 @@ test "topk: run_seqs with one 2600-token sequence among short ones equals solo r
             }
             blood_serve.gpustate.pass_free(pass)
             blood_serve.gpustate.pool_free(pool)
+        }
+    }
+}
+
+test "topk: the last tokens of 250,000 keep the keys the CPU keeps, and rows alone match rows together" {
+    provide { std.sys.Host, std.Unsafe, blood_serve.cuda.Driver, std.tasks.PoolTasks } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let n: u64 = 250000
+        let part: u64 = 1000
+        let last: u64 = 8
+        let base = "model.language_model.layers.3.self_attn"
+        let iqf = dec(files, "$base.indexer.index_qk_proj.weight")?
+        let iq_norm = gndec(files, "$base.indexer.q_layernorm.weight")?
+        let ik_norm = gndec(files, "$base.indexer.k_layernorm.weight")?
+        let x = blood_serve.bind.start(files, ids(n).view_of(), "model.language_model.embed_tokens.weight", 2048, 1)?
+        let cuda = blood_serve.cuda.Cuda.open("${blood_serve.ptx.HEAD}${blood_serve.ptx_attn.program()}")?
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let (w, rope) = blood_serve.ptx_attn.setup(files, 3, n) catch { blood_serve.ptx_attn.Error { why } => { dbg("setup: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let cache = blood_serve.ptx_attn.cache_new(n) catch { blood_serve.ptx_attn.Error { why } => { dbg("cache_new: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let out = Vec.filled(part * 2048, 0.0f32)
+            for i in 0..n / part {
+                blood_serve.ptx_attn.run(w, mut cache, rope, i * part, x[i * part * 2048..(i + 1) * part * 2048], part, mut out) catch { blood_serve.ptx_attn.Error { why } => { dbg("run $i: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            }
+            dbg("cache filled")
+            let first = n - last
+            let near = Vec.filled(last * 2048, 0.0f32)
+            let (kv, cv) = blood_serve.ptx_attn.run_keep(w, mut cache, rope, first, x[first * 2048..n * 2048], last, mut near) catch { blood_serve.ptx_attn.Error { why } => { dbg("run_keep: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            let (whole, _) = compare(near.view_of(), out[(part - last) * 2048..part * 2048])
+            let alone = Vec.filled(last * 2048, 0.0f32)
+            for t in 0..last {
+                blood_serve.ptx_attn.run(w, mut cache, rope, first + t, x[(first + t) * 2048..(first + t + 1) * 2048], 1, mut alone[t * 2048..(t + 1) * 2048]) catch { blood_serve.ptx_attn.Error { why } => { dbg("alone $t: $why"); fail blood_serve.ptx_attn.Error { why } } }
+            }
+            let (rel, _) = compare(near.view_of(), alone.view_of())
+            dbg("8 rows against 1000 rows $whole, against rows alone $rel")
+            assert whole < 0.002
+            assert rel < 0.002
+            let pooled = cpu_pools(x.view_of(), iqf.view_of(), ik_norm.view_of(), 1.0e-6)?
+            let high: u64 = 0
+            for t in 0..last {
+                let cnt = cv[t].to_u64()
+                assert cnt == 2048 + (first + t + 1) % 4
+                let gmark: Vec<bool> = Vec.filled(n, false)
+                for j in 0..cnt {
+                    gmark[kv[t * 2051 + j].to_u64()] = true
+                    if kv[t * 2051 + j] >= 16384.0 { high += 1 }
+                }
+                let cmark: Vec<bool> = Vec.filled(n, false)
+                cpu_keep(pooled.view_of(), x.view_of(), iqf.view_of(), iq_norm.view_of(), 1.0e-6, first + t, mut cmark)?
+                let diff: u64 = 0
+                for j in 0..n { if gmark[j] != cmark[j] { diff += 1 } }
+                dbg("token ${first + t} keeps $cnt, $diff keys differ")
+                // Two pools with nearly the same score may change places.
+                assert diff <= 8
+            }
+            dbg("kept keys after 16,384: $high")
+            assert high > last * 1024
         }
     }
 }
