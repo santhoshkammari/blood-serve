@@ -1,0 +1,47 @@
+/// The test: packed experts, read back from the GPU and taken apart number by number, are the BF16 weights.
+namespace blood_serve.ptx_twelve
+
+priv fn same_weights() needs { blood_serve.gpu.Accelerator, std.sys.Host } fails { blood_serve.st.Err, blood_serve.gpu.GpuError } {
+    let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+    defer { files.close() }
+    let b = blood_serve.q4.bind_model(files, 1)?.blocks[0]
+    let given = [blood_serve.ptx_moe.bytes(b.down)?, blood_serve.ptx_moe.bytes(b.shared_down)?]
+    let at = upload(given, 1)?
+    for e in [0u64, 77, 255, 256] {
+        let own = if e < 256 { given[0][e * SIZE * 2..(e + 1) * SIZE * 2] } else { given[1] }
+        let words = Vec.filled(SIZE * 3 / 8, 0.0f32)
+        blood_serve.gpu.Accelerator.read_floats(mut words, at + e * MATRIX)?
+        let unit = [0.0f32]
+        blood_serve.gpu.Accelerator.read_floats(mut unit, at + units(1) + e * 4)?
+        let (near, large): (u64, u64) = (0, 0)
+        for i in 0..SIZE {
+            // The 16-bit half with this weight: one of three words, or bits from all of them.
+            let side = (i % 2 * 16).to_u32()
+            let word = [words[i / 8 * 3].to_bits() >> side & 65535, words[i / 8 * 3 + 1].to_bits() >> side & 65535, words[i / 8 * 3 + 2].to_bits() >> side & 65535]
+            let k = i % 8 / 2
+            let bits = if k < 3 { word[k] & 0xBFF8 } else {
+                (word[0] & 7) << 3 | (word[0] & 0x4000) << 1 | (word[1] & 7) << 6 | (word[1] & 0x4000) >> 1 | (word[2] & 7) << 9 | (word[2] & 0x4000) >> 2
+            }
+            let power = bits >> 10 & 15
+            // FP16's numbers: 2^-24 times the fraction, which has a bit more from power 1 on.
+            let size = (if power == 0 { bits & 1023 } else { (bits & 1023 | 1024) << (power - 1) }).to_f32() * 0.000000059604644775390625f32 * unit[0]
+            let got = if bits > 32767 { -size } else { size }
+            let want = std.f32.from_bits((own[i * 2].to_u32() | own[i * 2 + 1].to_u32() << 8) << 16)
+            if got == want { continue }
+            let off = if got > want { got - want } else { want - got }
+            assert off <= unit[0] * 0.0000002384185791015625f32 // 2^-22
+            near += 1
+            if want * 16384.0 >= unit[0] || want * -16384.0 >= unit[0] { large += 1 }
+        }
+        assert large == 0
+        assert near < SIZE / 5000
+    }
+    blood_serve.gpu.Accelerator.release(at)
+}
+
+test "experts in 12 bits are the BF16 weights, but for the last bits of very small ones" {
+    provide { std.Unsafe, std.tasks.PoolTasks, blood_serve.cuda.Driver, std.os.Libc, std.sys.Host } {
+        let cuda = blood_serve.cuda.Cuda.open(blood_serve.ptx_moe.programs())?
+        provide { blood_serve.cuda.Nvidia(cuda) } { same_weights()? }
+    }
+}

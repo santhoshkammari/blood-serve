@@ -1,0 +1,148 @@
+/// BF16 experts in 12 bits a weight, so that a pass reads a quarter fewer bytes.
+///
+/// A BF16 weight has 8 bits for its exponent, but the weights of a matrix need far fewer. Here a weight is a
+/// sign, 4 bits of exponent and the 7 bits of its fraction, and each matrix has an F32 unit: the power of two
+/// of its largest weight. All weights down to 2^-14 of that power keep every bit. The others, about 1 in
+/// 15,000, are rounded by at most 2^-22 of it, as subnormal numbers are.
+///
+/// With its exponent in the low 4 of the 5 bits of an FP16 number, a weight is that number, and 4 of the
+/// 16 bits are always 0. Eight weights are four words of two such numbers: three words stay as
+/// they are, and the fourth one's bits go to the places of their zeros.
+///
+/// On the device one reservation has, for gate and up or for down, the matrices of the 256 experts and the
+/// shared one, and then the units, a row an expert.
+namespace blood_serve.ptx_twelve
+
+priv const D: u64 = blood_serve.ptx_moe.D
+priv const FF: u64 = blood_serve.ptx_moe.FF
+priv const ALL: u64 = blood_serve.ptx_moe.EXPERTS + 1
+/// The weights of a matrix, and its bytes.
+priv const SIZE: u64 = FF * D
+pub const MATRIX: u64 = SIZE * 3 / 2
+
+/// The bytes of one reservation, for `mats` matrices an expert, and where the units start.
+pub fn bytes(mats: u64) -> u64 { units(mats) + ALL * mats * 4 }
+pub fn units(mats: u64) -> u64 { ALL * mats * MATRIX }
+
+/// The bits of a word that weights have, and how the fourth word's bits are spread: word, how far to the left
+/// they move to get back (to the right if `back`), and the bits there.
+priv const KEPT: str = "0xBFF8BFF8"
+@derive(Copy)
+struct Move { word: u64, far: u64, back: bool, bits: u32 }
+priv fn moves() -> Vec<Move> {
+    [
+        Move { word: 0, far: 3, back: false, bits: 0x00380038 }, Move { word: 0, far: 1, back: false, bits: 0x80008000 },
+        Move { word: 1, far: 6, back: false, bits: 0x01C001C0 }, Move { word: 1, far: 1, back: true, bits: 0x20002000 },
+        Move { word: 2, far: 9, back: false, bits: 0x0E000E00 }, Move { word: 2, far: 2, back: true, bits: 0x10001000 },
+    ]
+}
+
+/// `moe_most` leaves the units of the BF16 matrices at `%d0` in `%d1`, which starts as zeros, and `moe_pack` packs
+/// them to `%d2`. A thread has eight weights.
+pub fn packers() -> str {
+    let out = ""
+    for pack in [false, true] {
+        let b = "mov.u32 %r20, %ctaid.x;\nmov.u32 %r21, %tid.x;\nmad.lo.u32 %r22, %r20, 256, %r21;\nmul.wide.u32 %d10, %r22, 16;\nadd.u64 %d10, %d10, %d0;\n"
+        b.push("shr.u32 %r23, %r20, 9;\nmul.wide.u32 %d11, %r23, 4;\nadd.u64 %d11, %d11, %d1;\n${blood_serve.ptx.load4("b32", "%r", 30, "%d10", 0)}")
+        if !pack {
+            b.push("mov.u32 %r24, 0;\n")
+            for i in 0..4u64 { for far in [0u64, 16] { b.push("shl.b32 %r25, %r${30 + i}, $far;\nand.b32 %r25, %r25, 0x7F800000;\nmax.u32 %r24, %r24, %r25;\n") } }
+            b.push("atom.global.max.u32 %r25, [%d11], %r24;\n")
+            out.push(blood_serve.ptx.kernel("moe_most", 2, b))
+            continue
+        }
+        // `%f2` is 2^21 over the unit: all weights that fit are whole numbers after it.
+        b.push("ld.global.u32 %r24, [%d11];\nsub.u32 %r24, 0x7F000000, %r24;\nmov.b32 %f2, %r24;\nmul.rn.f32 %f2, %f2, 0f4A000000;\n")
+        for i in 0..4u64 {
+            b.push("shl.b32 %r25, %r${30 + i}, 16;\nmov.b32 %f0, %r25;\nand.b32 %r25, %r${30 + i}, 0xFFFF0000;\nmov.b32 %f1, %r25;\n")
+            for h in 0..2u64 { b.push("mul.rn.f32 %f$h, %f$h, %f2;\ncvt.rni.f32.f32 %f$h, %f$h;\nmul.rn.f32 %f$h, %f$h, 0f35000000;\ncvt.rn.f16.f32 %h$h, %f$h;\n") }
+            b.push("mov.b32 %r${40 + i}, {%h0, %h1};\n")
+        }
+        for m in moves() {
+            b.push("and.b32 %r25, %r43, ${m.bits};\n${if m.back { "shl" } else { "shr" }}.${if m.back { "b32" } else { "u32" }} %r25, %r25, ${m.far};\nor.b32 %r${40 + m.word}, %r${40 + m.word}, %r25;\n")
+        }
+        b.push("mul.wide.u32 %d12, %r22, 12;\nadd.u64 %d12, %d12, %d2;\n")
+        for i in 0..3u64 { b.push("st.global.b32 [%d12+${i * 4}], %r${40 + i};\n") }
+        out.push(blood_serve.ptx.kernel("moe_pack", 3, b))
+    }
+    out
+}
+
+/// Packs the BF16 matrices of `parts`, `mats` an expert, the shared expert's last.
+pub fn upload(parts: [[u8]], mats: u64) -> u64 needs { blood_serve.gpu.Accelerator } fails { blood_serve.gpu.GpuError } {
+    let total: u64 = 0
+    for p in parts { total += p.len() }
+    if total != ALL * mats * SIZE * 2 { fail blood_serve.gpu.GpuError { why: "the experts have $total bytes" } }
+    let at = blood_serve.gpu.Accelerator.reserve(bytes(mats))?
+    let from = blood_serve.gpu.Accelerator.reserve(total)?
+    let to = from
+    for p in parts { blood_serve.gpu.Accelerator.write(to, p)?; to += p.len() }
+    let list = at + units(mats)
+    blood_serve.gpu.Accelerator.zero(list, ALL * mats * 4)?
+    blood_serve.gpu.Accelerator.start("moe_most", (total / 4096, 1), (256, 1), [from, list])?
+    blood_serve.gpu.Accelerator.start("moe_pack", (total / 4096, 1), (256, 1), [from, list, at])?
+    // Reading waits for the programs, which still need `from`.
+    let first = [0.0f32]
+    blood_serve.gpu.Accelerator.read_floats(mut first, list)?
+    blood_serve.gpu.Accelerator.release(from)
+    at
+}
+
+/// Finds the weights of row `row` of the expert `%r28`, `per` columns a lane, for the lane `lane`: `%d20`, and
+/// `%d21` eight rows further on. `%f290` and `%f291` the units of its matrices. Uses `%d53` and `%d54`.
+pub fn find_rows(gate_up: bool, row: str, lane: str, per: u64) -> str {
+    let (cols, mats): (u64, u64) = if gate_up { (D, 2) } else { (FF, 1) }
+    let b = "mul.wide.u32 %d54, %r28, ${mats * 4};\nadd.u64 %d54, %d54, %d3;\n"
+    for m in 0..mats { b.push("ld.global.f32 %f${290 + m}, [%d54+${units(mats) + m * 4}];\n") }
+    b.push("mul.wide.u32 %d20, %r28, ${mats * MATRIX};\nadd.u64 %d20, %d20, %d3;\n")
+    for (index, size) in [(row.clone(), cols * 3 / 2), (lane.clone(), per * 3 / 2)] { b.push("mul.wide.u32 %d53, $index, $size;\nadd.u64 %d20, %d20, %d53;\n") }
+    b.push("add.u64 %d21, %d20, ${cols * 12};\n")
+    b
+}
+
+/// To the next columns, `8 * steps` for each of four lanes.
+pub fn step(steps: u64) -> str { "add.u64 %d20, %d20, ${steps * 48};\nadd.u64 %d21, %d21, ${steps * 48};\n" }
+
+/// Starts the loads of `8 * steps` columns, for an even `steps`, of `rows` rows of a lane to `%r300` and on.
+pub fn fetch(mats: u64, rows: u64, steps: u64) -> str {
+    let b = ""
+    for m in 0..mats { for r in 0..rows {
+        let first = 300 + (m * rows + r) * steps * 3
+        // A lane's columns start at a multiple of 16 bytes only if it has 32 or more.
+        let wide: u64 = if steps % 4 == 0 { 4 } else { 2 }
+        for i in 0..steps * 3 / wide {
+            let at = first + i * wide
+            let from = "%d${20 + r}"
+            b.push(if wide == 4 { blood_serve.ptx.load4("b32", "%r", at, from, m * MATRIX + i * 16) } else { "ld.global.v2.b32 {%r$at, %r${at + 1}}, [$from+${m * MATRIX + i * 8}];\n" })
+        }
+    } }
+    b
+}
+
+/// Makes FP16 weights in `%r<to>` and on of what `fetch` loaded, in the order of `ptx.tensor`. Uses `%r360`.
+pub fn unpack(mats: u64, rows: u64, steps: u64, to: u64) -> str {
+    let b = ""
+    let back = moves()
+    for m in 0..mats { for r in 0..rows { for u in 0..steps {
+        let from = 300 + ((m * rows + r) * steps + u) * 3
+        let out = to + ((m * steps + u) * rows + r) * 4
+        for i in 0..back.len() {
+            let go = back[i]
+            let part = if i == 0 { "%r${out + 3}" } else { "%r360" }
+            b.push("${if go.back { "shr.u32" } else { "shl.b32" }} $part, %r${from + go.word}, ${go.far};\nand.b32 $part, $part, ${go.bits};\n")
+            if i > 0 { b.push("or.b32 %r${out + 3}, %r${out + 3}, %r360;\n") }
+        }
+        for i in 0..3u64 { b.push("and.b32 %r${out + i}, %r${from + i}, $KEPT;\n") }
+    } } }
+    b
+}
+
+/// The product of one row with one token's input at `%d30`, `per` columns a lane, in `%f0` and for the up row in `%f8`.
+pub fn one_row(mats: u64, per: u64) -> str {
+    let b = "${fetch(mats, 1, per / 8)}${blood_serve.ptx.load_floats(160, per, "%d30", 0)}${blood_serve.ptx.rounded(160, per)}${unpack(mats, 1, per / 8, 60)}"
+    for m in 0..mats { for i in 0..per / 2 {
+        b.push(blood_serve.ptx.two_weights(60 + m * per / 2 + i, 30))
+        for k in 0..2u64 { b.push("fma.rn.f32 %f${m * 8}, %f${30 + k}, %f${160 + i * 2 + k}, %f${m * 8};\n") }
+    } }
+    b
+}
