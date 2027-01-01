@@ -4,41 +4,59 @@ Measured on 1 January 2027 on one RTX PRO 6000 Blackwell Max-Q (96 GB, 300 W), w
 
 ## Code edit: the best case
 
-Each user asks for a whole file back with one variable renamed ([`bench/edit.txt`](../bench/edit.txt)), 1,500 new tokens each. Most of the answer is already in the prompt.
+Each user asks for a whole file back with one variable renamed ([`bench/edit.txt`](../bench/edit.txt)), 1,500 new tokens each. Most of the answer is already in the prompt. These runs use NVIDIA's 4-bit experts and the DFlash 2 drafter.
 
-| Users | With copied drafts (tok/s) | Without (tok/s) | Gain | Same tokens |
-|---:|---:|---:|---:|---:|
-| 1 | 3,171 | 228 | 13.9× | 1,500 of 1,500 |
-| 4 | 7,247 | 562 | 12.9× | 6,000 of 6,000 |
-| 8 | 9,079 | 915 | 9.9× | 12,000 of 12,000 |
-| 16 | 10,187 | 1,775 | 5.7× | 24,000 of 24,000 |
+| Users | Total tok/s, lowest of three runs | Highest | Same tokens as without drafts |
+|---:|---:|---:|---:|
+| 1 | 3,926 | 3,957 | 1,500 of 1,500 |
+| 4 | 8,489 | 8,644 | 6,000 of 6,000 |
+| 8 | 9,839 | 10,038 | 12,000 of 12,000 |
+| 16 | 10,689 | 10,769 | 24,000 of 24,000 |
 
-With 16 users, three runs gave 10,243, 10,187 and 10,191 tok/s, and the table has the lowest. The other rows are one run each. The time to read the prompt is not included. All users send the same file, each with a first line of its own.
+With BF16 weights and the drafter, one run each gave 3,257 tok/s for one user and 7,449 for 4. An earlier version with BF16 and no drafter shows what copied drafts bring:
+
+| Users | With copied drafts (tok/s) | Without (tok/s) | Gain |
+|---:|---:|---:|---:|
+| 1 | 3,171 | 228 | 13.9× |
+| 4 | 7,247 | 562 | 12.9× |
+| 8 | 9,079 | 915 | 9.9× |
+| 16 | 10,187 | 1,775 | 5.7× |
+
+The time to read the prompt is not included. All users send the same file, each with a first line of its own.
 
 To run it again:
 
 ```sh
-./blood-serve gputext /path/to/Qwen4-35B-A3B bench/edit.txt 1500 USERS 255
+./blood-serve gputext /path/to/Qwen4-35B-A3B-NVFP4 bench/edit.txt 1500 USERS 255 /path/to/Qwen4-35B-A3B-DFlash2-Agent
 ```
 
 ## Fresh text
 
 One chat with `serve --users 2 --context 262144 --drafter` (DFlash 2) over HTTP, in tokens per second with the time to the first token included. The 4-bit column is NVIDIA's [Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4): 4-bit experts, the rest in BF16.
 
-| Prompt | BF16 | 4-bit experts |
-|---|---:|---:|
-| Story | 191 | 227 |
-| Explanation | 299 | 384 |
-| Python code | 404 | 517 |
-| Go code | 350 | 470 |
-| JSON list | 452 | 553 |
-| Thinking | 452 | 568 |
-| **All six** | **327** | **409** |
-| GPU memory | 88 GB | 44 GB |
+| Prompt | BF16 | 4-bit experts | 4-bit experts in vLLM |
+|---|---:|---:|---:|
+| Story | 190 | 222 | 188 |
+| Explanation | 296 | 367 | 295 |
+| Python code | 391 | 518 | 333 |
+| Go code | 354 | 471 | 327 |
+| JSON list | 448 | 554 | 342 |
+| Thinking | 444 | 566 | 343 |
+| **All six** | **325** | **404** | **291** |
 
-Five runs in a row gave 327 or 328 with BF16, and the last three with 4-bit experts gave 408 to 410. A few earlier runs were slower, down to 202 for all six. Another program used the same GPU at about that time, which is the likely cause but not a proven one.
+Each number is the middle one of three runs, or the lower middle one of four for BF16. With two users of 262,144 tokens the server needs 88 GB of GPU memory with BF16 and 44 GB with 4-bit experts.
 
-The drafter proposes up to 15 tokens for one or two users and up to 7 for more. It was trained for 7. For one chat with 4-bit experts, 15 gave 409 tok/s and 7 gave 380. NVIDIA reports about the same accuracy for its checkpoint as for BF16; we did not measure accuracy.
+vLLM ran the same checkpoint and the same prompts on the same GPU, with its built-in prediction of 3 tokens and without the DFlash 2 drafter, so part of the gap comes from the drafter. It was a development build of vLLM.
+
+| Users at once, 4-bit experts, new text | Total tok/s |
+|---:|---:|
+| 4 | 545-570 |
+| 8 | 796-839 |
+| 16 | 1,154-1,163 |
+
+These are two runs each of `serve --users 16 --context 8192`, 500 new tokens for each user.
+
+The drafter proposes up to 15 tokens for one or two users and up to 7 for more. It was trained for 7. NVIDIA reports about the same accuracy for its checkpoint as for BF16; we did not measure accuracy.
 
 ### With the model's own draft layer
 
@@ -69,7 +87,7 @@ The engine looks for the place in the earlier text that the answer seems to repe
 ## Limits
 
 - **The output can differ from a run without drafts.** Logits depend a little on how many tokens share a pass, so a close choice can fall the other way. In this code edit all tokens were the same. In a longer text and in fresh prose, some runs took another path after such a choice.
-- **10,000 tok/s needs 16 users and repeating text.** One or four users do not reach it yet.
+- **10,000 tok/s needs 8 to 16 users and repeating text.** One or four users do not reach it, and new text is far slower.
 - **The first token takes longer than the 1 ms goal.** The smallest passes alone take about 11 ms.
 - **The context is limited to 262,144 tokens, and one user with all of it needs about 80 GB of GPU memory.** More users need a smaller `--context`.
 - **The prompt cache holds one text for each user place.** Another chat in the same place replaces it, and the places do not share a system prompt yet.
@@ -106,4 +124,4 @@ These are the numbers this project set out to beat. **They cannot be compared di
 | 8 | 714 (668-724) | 385 ms |
 | 16 | 937 (919-943) | 662 ms |
 
-Multi-token prediction (3 tokens) and prefix caching were on, and about 3,000 of the prompt tokens were already in the cache. Each figure is the median of 5 rounds, and every round is in [`bench/results/vllm-qwen4-35b-a3b.json`](../bench/results/vllm-qwen4-35b-a3b.json). A like-for-like test will follow when the GPU engine runs behind `serve`.
+Multi-token prediction (3 tokens) and prefix caching were on, and about 3,000 of the prompt tokens were already in the cache. Each figure is the median of 5 rounds, and every round is in [`bench/results/vllm-qwen4-35b-a3b.json`](../bench/results/vllm-qwen4-35b-a3b.json). The fresh-text table above has a closer comparison.

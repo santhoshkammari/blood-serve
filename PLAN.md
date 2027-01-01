@@ -1,5 +1,7 @@
 # Plan
 
+**This project is finished with v0.4.0.** No more speed work is planned. This page stays as a record of the goal and of what the card allows. The results are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md): 10,689 tok/s for 16 users on a code edit, and 404 tok/s for new text in one chat. The goal of 1 ms to the first token was not reached.
+
 The goal is 10,000 tokens per second in total and 1 ms to the first token. We get as close as we can, one release at a time.
 
 ## What the card allows
