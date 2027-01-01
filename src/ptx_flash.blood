@@ -19,8 +19,9 @@ priv const D: u64 = 2048
 priv const LAYERS: u64 = 5
 /// The layers of the model whose mixed attention input the drafter reads.
 pub const TAPS: [u64; 5] = [20, 24, 28, 32, 36]
-/// The rows of a block: a token and the drafts after it.
-pub const ROWS: u64 = 8
+/// The most rows of a block: a token and the drafts after it. The drafter was trained with 8, but also gets many
+/// of the next eight right.
+pub const ROWS: u64 = 16
 /// The most tokens drafted for a sequence.
 pub const MOST: u64 = ROWS - 1
 priv const MASK: u32 = 248077
@@ -171,8 +172,9 @@ priv fn gate_program() -> str {
 priv fn exp(to: u64, x: u64) -> str { "mul.rn.f32 %f$to, %f$x, ${blood_serve.ptx.float(1.4426950408889634f32)};\nex2.approx.f32 %f$to, %f$to;\n" }
 
 /// The attention of one head (`ctaid.x`) of one row. Each of the eight warps has every eighth position
-/// of the window, and one row of the block if it is not after this one. It adds the values up with
-/// weights relative to its largest score, `%f30`; `%f31` is the sum of the weights. Warp 0 joins them.
+/// of the window, and of the block one of the first eight rows and the one eight further on, if they are not
+/// after this one. It adds the values up with weights relative to its largest score, `%f30`; `%f31` is the sum
+/// of the weights. Warp 0 joins them.
 /// `%d0` queries, keys and values of the rows, `%d1` and `%d2` the gains of queries and keys, `%d3` and `%d4` the
 /// rope tables, `%d5` the cache of the layer, `%d6` bytes of a slot, `%d7` and `%d8` slot and position of each
 /// block, `%d9` out, `%r10` rows of a block.
@@ -181,12 +183,22 @@ priv fn attention_program() -> str {
     b.push("${at(20, 7, 25, 4)}${at(21, 8, 25, 4)}ld.global.u32 %r27, [%d20];\nld.global.u32 %r28, [%d21];\n")
     b.push("${at(22, 0, 24, 10240)}mul.wide.u32 %d23, %r23, 512;\nadd.u64 %d22, %d22, %d23;\nadd.u32 %r30, %r28, %r26;\n${angles(30, 20, 3, 4)}${key(10, 22, 1, 20)}")
     for i in 10..14u64 { b.push("mul.rn.f32 %f$i, %f$i, ${blood_serve.ptx.float(0.08838834764831845f32)};\n") }
-    // The row of the block.
+    // The first row of the block.
     b.push("mov.f32 %f30, $LOW;\n${blood_serve.ptx.clear_floats(31, 5)}setp.gt.u32 %p1, %r22, %r26;\n@%p1 bra window;\n")
     b.push("sub.u32 %r31, %r24, %r26;\nadd.u32 %r31, %r31, %r22;\n${at(24, 0, 31, 10240)}mul.wide.u32 %d25, %r29, 512;\nadd.u64 %d24, %d24, %d25;\nadd.u64 %d24, %d24, 8192;\nadd.u32 %r30, %r28, %r22;\n${angles(30, 20, 3, 4)}${key(40, 24, 2, 20)}")
     b.push("mul.wide.u32 %d25, %r21, 16;\nadd.u64 %d25, %d25, %d24;\n${blood_serve.ptx.load_floats(32, 4, "%d25", 1024)}mov.f32 %f30, 0f00000000;\n")
     for i in 0..4u64 { b.push("fma.rn.f32 %f30, %f${10 + i}, %f${40 + i}, %f30;\n") }
     b.push("${blood_serve.ptx.sum_lanes([30], 44)}mov.f32 %f31, 0f3F800000;\nwindow:\n")
+    // The one eight further on.
+    b.push("add.u32 %r45, %r22, 8;\nsetp.gt.u32 %p6, %r45, %r26;\n@%p6 bra alone;\n")
+    b.push("sub.u32 %r31, %r24, %r26;\nadd.u32 %r31, %r31, %r45;\n${at(24, 0, 31, 10240)}mul.wide.u32 %d25, %r29, 512;\nadd.u64 %d24, %d24, %d25;\nadd.u64 %d24, %d24, 8192;\nadd.u32 %r30, %r28, %r45;\n${angles(30, 20, 3, 4)}${key(40, 24, 2, 20)}")
+    b.push("mul.wide.u32 %d25, %r21, 16;\nadd.u64 %d25, %d25, %d24;\n${blood_serve.ptx.load_floats(56, 4, "%d25", 1024)}mov.f32 %f54, 0f00000000;\n")
+    for i in 0..4u64 { b.push("fma.rn.f32 %f54, %f${10 + i}, %f${40 + i}, %f54;\n") }
+    b.push("${blood_serve.ptx.sum_lanes([54], 44)}max.f32 %f50, %f30, %f54;\nsub.rn.f32 %f51, %f30, %f50;\n${exp(51, 51)}")
+    for i in 31..36u64 { b.push("mul.rn.f32 %f$i, %f$i, %f51;\n") }
+    b.push("sub.rn.f32 %f51, %f54, %f50;\n${exp(51, 51)}add.rn.f32 %f31, %f31, %f51;\n")
+    for i in 0..4u64 { b.push("fma.rn.f32 %f${32 + i}, %f51, %f${56 + i}, %f${32 + i};\n") }
+    b.push("mov.f32 %f30, %f50;\nalone:\n")
     // `%r40` the warp's next position, `%r41` the rounds left.
     b.push("max.u32 %r40, %r28, $WINDOW;\nsub.u32 %r40, %r40, $WINDOW;\nsub.u32 %r41, %r28, %r40;\nadd.u32 %r41, %r41, ${AHEAD * 8 - 1};\ndiv.u32 %r41, %r41, ${AHEAD * 8};\nadd.u32 %r40, %r40, %r22;\n")
     b.push("cvt.u64.u32 %d26, %r27;\nmul.lo.u64 %d26, %d26, %d6;\nadd.u64 %d26, %d26, %d5;\n${at(27, 26, 40, PLACE)}mul.wide.u32 %d28, %r29, 256;\nadd.u64 %d27, %d27, %d28;\nmul.wide.u32 %d28, %r21, 8;\nadd.u64 %d27, %d27, %d28;\n")

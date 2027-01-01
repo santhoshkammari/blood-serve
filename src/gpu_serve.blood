@@ -67,7 +67,7 @@ fn work(mut eng: blood_serve.gpu_engine.Engine, files: blood_serve.st.Files, m: 
 pub fn serve(dir: str, host: str, port: u16, slots: u64, ctx: u64, rows: u64, flash: str) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator } {
     let room = 2 * blood_serve.gpu_engine.DRAFTS + 1
-    if slots == 0 || rows < CHUNK || rows / slots < 1 + blood_serve.gpu_engine.DRAFTS || ctx <= room + 1 { say("serve: bad --users, --context or --rows\n"); return 1 }
+    if slots == 0 || rows < CHUNK || rows / slots < 1 + blood_serve.gpu_engine.SHORT_DRAFTS || ctx <= room + 1 { say("serve: bad --users, --context or --rows\n"); return 1 }
     let .Some(at) = blood_serve.http.address(host) else { say("serve: --host must be an IPv4 address\n"); return 1 }
     let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("serve: $why\n"); return 1 } }
     defer { files.close() }

@@ -115,6 +115,9 @@ pub struct Drafter {
 /// The most tokens drafted for a sequence between two passes, by the block drafter and by the draft layer.
 pub const DRAFTS: u64 = blood_serve.ptx_flash.MOST
 pub const LAYER_DRAFTS: u64 = blood_serve.ptxdraft.DRAFTS
+/// With more sequences than `LONG_USERS`, `SHORT_DRAFTS` tokens each are faster than `DRAFTS`.
+priv const LONG_USERS: u64 = 2
+pub const SHORT_DRAFTS: u64 = 7
 /// The parts of the logits a draft is picked from, of `ptx_head.PARTS`.
 priv const DRAFT_PARTS: u64 = 3
 
@@ -550,15 +553,16 @@ priv fn draft_block(mut eng: Engine, f: blood_serve.ptx_flash.Dev, seqs: [u32], 
         at.push(eng.lens[s].to_u32())
     }
     if users.len() == 0 { return () }
-    let drafts = blood_serve.ptx_flash.draft(f, eng.hd, users, last, at, most + 1, false)?
+    let count = if users.len() > LONG_USERS && most > SHORT_DRAFTS { SHORT_DRAFTS } else { most }
+    let drafts = blood_serve.ptx_flash.draft(f, eng.hd, users, last, at, count + 1, false)?
     let chances: Vec<Vec<f32>> = []
     for u in 0..users.len() {
         let s: u64 = users[u].to_u64()
-        for i in 0..most { eng.guesses[s * DRAFTS + i] = drafts[u].ids[i] }
+        for i in 0..count { eng.guesses[s * DRAFTS + i] = drafts[u].ids[i] }
         let copied = eng.copiers[s].draft.len()
         let agree: u64 = 0
-        while agree < copied && agree < most && eng.copiers[s].draft[agree] == eng.guesses[s * DRAFTS + agree] { agree += 1 }
-        if agree < copied && agree < most {
+        while agree < copied && agree < count && eng.copiers[s].draft[agree] == eng.guesses[s * DRAFTS + agree] { agree += 1 }
+        if agree < copied && agree < count {
             if agree == 0 && eng.copiers[s].unsure { blood_serve.copying.drop(mut eng.copiers[s]) } else { blood_serve.copying.hold(mut eng.copiers[s]) }
             copied = 0
         }

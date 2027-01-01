@@ -219,7 +219,7 @@ priv fn compare_rounds(flash: str, runs: [(bool, u64, u64)])
     let m = blood_serve.q4.bind_model(files, 40)?
     let users = 24u64
     let steps = 24u64
-    let eng = open_with(files, m, 40, users, 64, 256, true, true, flash)?
+    let eng = open_with(files, m, 40, users, 64, users * (DRAFTS + 1), true, true, flash)?
     let prompt: [u32] = [760, 6511, 314, 9338, 369]
     let who: Vec<u32> = []
     let seqs: Vec<u32> = []
@@ -236,7 +236,7 @@ priv fn compare_rounds(flash: str, runs: [(bool, u64, u64)])
     let (ids, _, _) = pass_batch(mut eng, files, m, seqs, toks)?
     let leads: Vec<Vec<f32>> = []
     for u in 0..users { plain.push([ids[u]]); leads.push([lead(eng, u)?]) }
-    for step in 1..steps + 13 {
+    for step in 1..steps + DRAFTS + 1 {
         let (next, _, _) = pass_batch(mut eng, files, m, who, ids)?
         for u in 0..users { plain[u].push(next[u]); leads[u].push(lead(eng, u)?) }
         ids = next
