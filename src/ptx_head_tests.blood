@@ -1,6 +1,6 @@
 /// The tests of the two ends, against the CPU paths they replace: `bind.start` for the start and
 /// `q4moe.head_all` + the first-largest choice for the head. Needs the checkpoint, the recorded
-/// prompt-0 hidden states of `/disk2/santhosh/blood-serve-data/reference/hidden_prompt0.bin` and
+/// prompt-0 hidden states of `../blood-serve-data/reference/hidden_prompt0.bin` and
 /// a GPU; on a machine without them the tests fail on purpose, like the other ptx tests.
 namespace blood_serve.ptx_head
 
@@ -100,7 +100,7 @@ test "gpu head matches cpu head on real residuals" {
         // its part 39 is one block short of the mixer; hidden() gives the real mixer input. Part
         // 40 (HF's recorded h) is kept only as a sanity reference for the mixer output.
         let xf = blood_serve.q4.hidden(files, m, ids, 4)?
-        let hpath = "/disk2/santhosh/blood-serve-data/reference/hidden_prompt0.bin"
+        let hpath = "../blood-serve-data/reference/hidden_prompt0.bin"
         let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(hpath))?
         let data = map.view_of()
         let x38 = rows_of(data, 38 * 81920, 3)
