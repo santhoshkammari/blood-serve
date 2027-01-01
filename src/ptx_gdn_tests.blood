@@ -128,3 +128,64 @@ test "gdn in blocks of tokens matches token by token, with rows that are not sur
         }
     }
 }
+
+/// The groups of `gdn_conv` that share a sequence run in any order, and the history that one pass
+/// stores is the one that the next pass reads. After a sequence of 13 rows come sequences of four:
+/// in the large pass each fourth of them has a second group, which has one row and is done soon.
+test "gdn history: many sequences in one pass match passes of their own, again and again" {
+    provide { std.Unsafe, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_serve.cuda.Driver } {
+        let files = blood_serve.st.open("/disk1/models/Qwen4-35B-A3B")?
+        defer { files.close() }
+        let many: u64 = 240
+        let rows = many * 4 + 9
+        let starts: Vec<u64> = [0]
+        for s in 0..many { starts.push(13 + s * 4) }
+        let ids: Vec<u32> = []
+        for i in 0..rows * 2 { ids.push((1000 + i * 7919 % 90000).to_u32()) }
+        let x = blood_serve.bind.start(files, ids, "model.language_model.embed_tokens.weight", 2048, 1)?
+        let cuda = blood_serve.cuda.Cuda.open(program()) catch { blood_serve.gpu.GpuError { why } => { dbg("open: $why"); fail blood_serve.gpu.GpuError { why } } }
+        provide { blood_serve.cuda.Nvidia(cuda) } {
+            let pool = blood_serve.gpustate.pool_new(1, 0, 8, many)?
+            let dev = init_with_state(files, 0, rows, blood_serve.gpustate.gdn_hist_at(pool, 0), blood_serve.gpustate.gdn_mat_at(pool, 0), .None)?
+            let want: Vec<f32> = []
+            let wrong: u64 = 0
+            for turn in 0..9u64 {
+                for s in 0..many { blood_serve.gpustate.zero_slot(pool, s)? }
+                                for pass in 0..2u64 {
+                    for part in 0..if turn == 0 { many } else { 1 } {
+                        let from = starts[part]
+                        let each = if turn == 0 { starts[part + 1] - from } else { rows }
+                        let seqs: Vec<u32> = []
+                        for r in from..from + each { seqs.push(if r < 13 { 0 } else { ((r - 9) / 4).to_u32() }) }
+                        let at = blood_serve.gpustate.pass_new(each)?
+                        blood_serve.gpustate.pass_write(at, seqs.view_of(), Vec.filled(each, 0u32).view_of())?
+                        let first = pass * rows + from
+                        blood_serve.gpu.Accelerator.write_floats(dev.xbuf, x[first * 2048..(first + each) * 2048])?
+                        run_seqs_at(dev, dev.xbuf, dev.out, each, blood_serve.gpustate.seqs_at(at), pool.seq_bytes, dev.seq0, false)?
+                        let out = Vec.filled(each * 2048, 0.0f32)
+                        blood_serve.gpu.Accelerator.read_floats(mut out, dev.out)?
+                        blood_serve.gpustate.pass_free(at)
+                        if turn == 0 { for v in out { want.push(v) } } else {
+                            for s in 0..many {
+                                let (off, all) = (0.0f32, 0.0f32)
+                                for j in starts[s] * 2048..starts[s + 1] * 2048 {
+                                    let d = out[j] - want[pass * rows * 2048 + j]
+                                    off += d * d
+                                    all += out[j] * out[j]
+                                }
+                                if !((off / all).sqrt() < 1.0e-3) {
+                                    wrong += 1
+                                    dbg("turn $turn, pass $pass, sequence $s: relrms ${(off / all).sqrt()}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dbg("$wrong of ${8 * 2 * many} sequences differ from their own passes")
+            assert wrong == 0
+            free(dev)
+            blood_serve.gpustate.pool_free(pool)
+        }
+    }
+}

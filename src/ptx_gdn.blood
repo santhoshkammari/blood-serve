@@ -71,7 +71,8 @@ priv fn all_sure(store: str) -> str { "setp.ne.u32 %p8, %r42, 0;\n@%p8 ret;\n$st
 ///
 /// A row needs only the three before it, so groups share the rows of a long sequence: one ends
 /// before each multiple of `RUN` that has three rows of the sequence before it, and the group of
-/// that row goes on, with those three as its history. Of the rows to repeat, the last three do.
+/// that row goes on, with those three as its history. The groups run in any order, so only the first
+/// one of a sequence reads and stores the history. Of the rows to repeat, the last three do.
 priv const RUN: u64 = 16
 
 priv fn conv_program() -> str {
@@ -85,13 +86,10 @@ priv fn conv_program() -> str {
     let shift = ""
     for c in 0..4u64 { for i in 0..3u64 { shift.push("mov.f32 %f${40 + i * 4 + c}, %f${44 + i * 4 + c};\n") } }
     let repeat = "mul.wide.u32 %d41, %r40, ${QKVZ_BYTES};\nadd.u64 %d41, %d41, %d8;\nadd.u64 %d41, %d41, %d20;\n${blood_serve.ptx.load4("f32", "%f", 52, "%d41", 0)}$shift"
-    // A group that goes on: `%r44` becomes the rows of the sequence before its first, if there are drafts.
+    // A group that goes on never stores the history: the first group may not have read the old one yet.
     let goes_on = "sub.u32 %r40, %r30, 3;\nmul.wide.u32 %d41, %r40, ${QKVZ_BYTES};\nadd.u64 %d41, %d41, %d0;\nadd.u64 %d41, %d41, %d20;\n"
     for i in 0..3u64 { goes_on.push(blood_serve.ptx.load4("f32", "%f", 40 + i * 4, "%d41", i * QKVZ_BYTES)) }
-    goes_on.push("mul.wide.u32 %d40, %r31, 16;\nadd.u64 %d40, %d40, %d7;\nld.global.u32 %r42, [%d40+8];\nmov.u32 %r44, 0;\nsetp.eq.u32 %p8, %r42, 0;\n@%p8 bra row_next;\n")
-    // The first row of the sequence is from `%r46` to `%r45`.
-    goes_on.push("mov.u32 %r45, %r40;\nmov.u32 %r46, 0;\nfind:\nsetp.ge.u32 %p8, %r46, %r45;\n@%p8 bra found;\nadd.u32 %r47, %r45, %r46;\nshr.u32 %r47, %r47, 1;\n")
-    goes_on.push("mul.wide.u32 %d41, %r47, 4;\nadd.u64 %d41, %d41, %d5;\nld.global.u32 %r48, [%d41];\nsetp.eq.u32 %p8, %r48, %r31;\n@%p8 mov.u32 %r45, %r47;\n@!%p8 add.u32 %r46, %r47, 1;\nbra find;\nfound:\nsub.u32 %r44, %r30, %r45;\nbra row_next;\n")
+    goes_on.push("mov.u32 %r42, 4294967295;\nmov.u32 %r44, 0;\nbra row_next;\n")
     let row = "mul.wide.u32 %d25, %r30, ${QKVZ_BYTES};\nadd.u64 %d25, %d25, %d0;\nadd.u64 %d25, %d25, %d20;\n"
     row.push(blood_serve.ptx.load4("f32", "%f", 52, "%d25", 0))
     for c in 0..4u64 {
@@ -113,7 +111,14 @@ priv fn conv_program() -> str {
     let last_three = "setp.gt.u32 %p8, %r41, 3;\n@%p8 add.u32 %r40, %r40, %r41;\n@%p8 sub.u32 %r40, %r40, 3;\n@%p8 mov.u32 %r41, 3;\n"
     body.push("${setup}@%p7 bra goes_on;\n${take_turn("%d7", last_three, repeat)}row_next:\n${row}")
     body.push("add.u32 %r30, %r30, 1;\nadd.u64 %d30, %d30, 4;\nsetp.ge.u32 %p2, %r30, %r4;\n@%p2 bra row_done;\nld.global.u32 %r32, [%d30];\nsetp.ne.u32 %p2, %r32, %r31;\n@%p2 bra row_done;\n")
-    body.push("${shared("next")}@%p7 ret;\nbra row_next;\ngoes_on:\n${goes_on}row_done:\n${all_sure(store)}")
+    // Where the first group stops and others go on, it stores the last three sure rows of them all.
+    // `%r45` is the row after those: by the table, or the first one of another sequence.
+    let keep = "setp.eq.u32 %p8, %r42, 0;\n@%p8 bra to_end;\nsetp.le.u32 %p8, %r42, %r44;\n@%p8 ret;\nsub.u32 %r45, %r30, %r44;\nadd.u32 %r45, %r45, %r42;\nbra found;\n"
+    keep.push("to_end:\nadd.u32 %r46, %r30, 1;\nmov.u32 %r45, %r4;\nfind:\nsetp.ge.u32 %p8, %r46, %r45;\n@%p8 bra found;\nadd.u32 %r47, %r45, %r46;\nshr.u32 %r47, %r47, 1;\n")
+    keep.push("mul.wide.u32 %d41, %r47, 4;\nadd.u64 %d41, %d41, %d5;\nld.global.u32 %r48, [%d41];\nsetp.ne.u32 %p8, %r48, %r31;\n@%p8 mov.u32 %r45, %r47;\n@!%p8 add.u32 %r46, %r47, 1;\nbra find;\n")
+    keep.push("found:\nsub.u32 %r45, %r45, 3;\nmul.wide.u32 %d41, %r45, ${QKVZ_BYTES};\nadd.u64 %d41, %d41, %d0;\nadd.u64 %d41, %d41, %d20;\n")
+    for i in 0..3u64 { keep.push(blood_serve.ptx.load4("f32", "%f", 40 + i * 4, "%d41", i * QKVZ_BYTES)) }
+    body.push("${shared("next")}@!%p7 bra row_next;\nsetp.eq.u32 %p8, %r42, 4294967295;\n@%p8 ret;\n${keep}${store}ret;\ngoes_on:\n${goes_on}row_done:\n${all_sure(store)}")
     blood_serve.ptx.kernel("gdn_conv", 9, body)
 }
 

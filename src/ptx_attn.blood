@@ -420,6 +420,52 @@ fn heads_program(heads: u64, keys: u64) -> str {
     blood_serve.ptx.kernel("attn_heads_$heads", 10, b)
 }
 
+/// For a group that takes up to `most` rows of one sequence: `%r30` the first row, `%r31` its
+/// sequence, `%r27` how many rows and `%r28` one less. `ctaid.y` is a row; the group of the first
+/// row of a sequence, or of a multiple of `most`, takes the rows up to the next one, and the others
+/// return. `%d5` the rows' sequences and `%r7` 0 for a single one.
+fn rows_of_group(most: u64) -> str {
+    let b = "mov.u32 %r30, %ctaid.y;\nmov.u32 %r31, 0;\nsetp.eq.u32 %p2, %r7, 0;\nmul.wide.u32 %d20, %r30, 4;\nadd.u64 %d20, %d20, %d5;\n@!%p2 ld.global.u32 %r31, [%d20];\n"
+    b.push("and.b32 %r33, %r30, ${most - 1};\nsetp.eq.u32 %p3, %r33, 0;\n@%p3 bra mine;\n@%p2 ret;\nsub.u64 %d21, %d20, 4;\nld.global.u32 %r32, [%d21];\nsetp.eq.u32 %p3, %r32, %r31;\n@%p3 ret;\n")
+    b.push("mine:\nmov.u32 %r34, %nctaid.y;\nor.b32 %r35, %r30, ${most - 1};\nadd.u32 %r35, %r35, 1;\nmin.u32 %r34, %r34, %r35;\nmov.u32 %r35, %r30;\n")
+    b.push("more:\nadd.u32 %r35, %r35, 1;\nadd.u64 %d20, %d20, 4;\nsetp.ge.u32 %p3, %r35, %r34;\n@%p3 bra all_rows;\n@%p2 bra more;\nld.global.u32 %r32, [%d20];\nsetp.eq.u32 %p3, %r32, %r31;\n@%p3 bra more;\nall_rows:\nsub.u32 %r27, %r35, %r30;\nsub.u32 %r28, %r27, 1;\n")
+    b
+}
+
+/// The scores of `iscore_program`, to the bit, for a pass with many rows of one sequence: a group
+/// takes up to 16 rows and reads the pooled keys once for them. A thread has one pool, and the
+/// rows' queries are in shared memory, 16 rows for each channel. `ctaid.x` counts 256 pools.
+fn iscores_program() -> str {
+    // %d0 iqbuf, %d1 pooled, %d2 scores, %d3 maxp, %d4 poss, %d5 seqs, %d6 pooled_stride, %d7 mode, %d8 len
+    let b = ".shared .align 16 .b8 sh[32768];\nmov.u32 %r22, %tid.x;\nmov.u32 %r25, sh;\n${rows_of_group(16)}"
+    b.push("mov.u32 %r40, %ctaid.x;\nshl.b32 %r40, %r40, 8;\nadd.u32 %r40, %r40, %r22;\n")
+    b.push("and.b32 %r41, %r22, 15;\nmin.u32 %r42, %r41, %r28;\nadd.u32 %r42, %r42, %r30;\nshr.u32 %r43, %r22, 4;\nmul.wide.u32 %d20, %r42, 2048;\nadd.u64 %d20, %d20, %d0;\nmul.wide.u32 %d21, %r43, 128;\nadd.u64 %d20, %d20, %d21;\n")
+    b.push("shl.b32 %r44, %r43, 11;\nshl.b32 %r45, %r41, 2;\nadd.u32 %r44, %r44, %r45;\nadd.u32 %r44, %r44, %r25;\n")
+    for i in 0..8u64 { b.push(blood_serve.ptx.load4("f32", "%f", 20 + i * 4, "%d20", i * 16)) }
+    for i in 0..32u64 { b.push("st.shared.f32 [%r44+${i * 64}], %f${20 + i};\n") }
+    // `%r(60 + i)`: the pools of row `i`. The last row has the most.
+    b.push("add.u32 %r46, %r30, %r8;\nmul.wide.u32 %d22, %r30, 4;\nadd.u64 %d22, %d22, %d4;\n")
+    for i in 0..16u64 { b.push("mov.u32 %r${60 + i}, 0;\n") }
+    for i in 0..16u64 {
+        b.push("setp.gt.u32 %p3, %r27, $i;\n@!%p3 bra counted;\nadd.u32 %r${60 + i}, %r46, $i;\n@!%p2 ld.global.u32 %r${60 + i}, [%d22+${i * 4}];\nadd.u32 %r${60 + i}, %r${60 + i}, 1;\nshr.u32 %r${60 + i}, %r${60 + i}, 2;\nmov.u32 %r47, %r${60 + i};\n")
+    }
+    b.push("counted:\nbar.sync 0;\nsetp.ge.u32 %p3, %r40, %r47;\n@%p3 ret;\n")
+    b.push("shl.b32 %r48, %r40, 2;\nadd.u32 %r48, %r48, 3;\nmul.wide.u32 %d23, %r48, 512;\nadd.u64 %d23, %d23, %d1;\nmul.wide.u32 %d24, %r31, %r6;\nadd.u64 %d23, %d23, %d24;\nmov.u32 %r49, %r25;\n")
+    b.push("${blood_serve.ptx.clear_floats(100, 16)}mov.u32 %r50, 4;\nheads:\n${blood_serve.ptx.clear_floats(120, 16)}mov.u32 %r51, 8;\nchannels:\n")
+    for c in 0..4u64 { b.push(blood_serve.ptx.load4("f32", "%f", 140 + c * 4, "%d23", c * 16)) }
+    for c in 0..16u64 {
+        for r in 0..4u64 { b.push("ld.shared.v4.f32 {%f${160 + r * 4}, %f${161 + r * 4}, %f${162 + r * 4}, %f${163 + r * 4}}, [%r49+${c * 64 + r * 16}];\n") }
+        for r in 0..16u64 { b.push("fma.rn.f32 %f${120 + r}, %f${160 + r}, %f${140 + c}, %f${120 + r};\n") }
+    }
+    b.push("add.u64 %d23, %d23, 64;\nadd.u32 %r49, %r49, 1024;\nsub.u32 %r51, %r51, 1;\nsetp.ne.u32 %p3, %r51, 0;\n@%p3 bra channels;\n")
+    for r in 0..16u64 { b.push("max.f32 %f${120 + r}, %f${120 + r}, 0f00000000;\nadd.rn.f32 %f${100 + r}, %f${100 + r}, %f${120 + r};\n") }
+    // The four heads have queries of their own and the same pooled key.
+    b.push("sub.u64 %d23, %d23, 512;\nsub.u32 %r50, %r50, 1;\nsetp.ne.u32 %p3, %r50, 0;\n@%p3 bra heads;\nsqrt.rn.f32 %f0, 0f43000000;\ndiv.rn.f32 %f0, 0f3F800000, %f0;\n")
+    b.push("mul.wide.u32 %d25, %r30, %r3;\nmul.wide.u32 %d26, %r40, 1;\nadd.u64 %d25, %d25, %d26;\nshl.b64 %d25, %d25, 2;\nadd.u64 %d25, %d25, %d2;\nmul.wide.u32 %d27, %r3, 4;\n")
+    for r in 0..16u64 { b.push("setp.lt.u32 %p3, %r40, %r${60 + r};\nmul.rn.f32 %f${100 + r}, %f${100 + r}, %f0;\n@%p3 st.global.f32 [%d25], %f${100 + r};\nadd.u64 %d25, %d25, %d27;\n") }
+    blood_serve.ptx.kernel("attn_iscores", 9, b)
+}
+
 /// The attention of up to eight rows of one sequence at a time, for a pass that has many of them.
 /// The rows keep mostly the same keys, so a group reads each key and value once for its rows and
 /// the eight query heads that share them, and the tensor cores do the products, with keys, values,
@@ -438,11 +484,7 @@ fn rows_program() -> str {
     let shares = values + 8192
     let inf = "0fFF800000"
     let b = ".shared .align 16 .b8 sh[${shares + 2048}];\nmov.u32 %r22, %tid.x;\nshr.u32 %r23, %r22, 5;\nand.b32 %r21, %r22, 31;\nshr.u32 %r24, %r21, 2;\nand.b32 %r26, %r21, 3;\nmov.u32 %r25, sh;\n"
-    // `%r30` the first row, `%r31` its sequence, `%r27` how many rows.
-    b.push("mov.u32 %r30, %ctaid.y;\nmov.u32 %r31, 0;\nsetp.eq.u32 %p2, %r7, 0;\nmul.wide.u32 %d20, %r30, 4;\nadd.u64 %d20, %d20, %d5;\n@!%p2 ld.global.u32 %r31, [%d20];\n")
-    b.push("and.b32 %r33, %r30, ${NEAR - 1};\nsetp.eq.u32 %p3, %r33, 0;\n@%p3 bra mine;\n@%p2 ret;\nsub.u64 %d21, %d20, 4;\nld.global.u32 %r32, [%d21];\nsetp.eq.u32 %p3, %r32, %r31;\n@%p3 ret;\n")
-    b.push("mine:\nmov.u32 %r34, %nctaid.y;\nor.b32 %r35, %r30, ${NEAR - 1};\nadd.u32 %r35, %r35, 1;\nmin.u32 %r34, %r34, %r35;\nmov.u32 %r35, %r30;\n")
-    b.push("more:\nadd.u32 %r35, %r35, 1;\nadd.u64 %d20, %d20, 4;\nsetp.ge.u32 %p3, %r35, %r34;\n@%p3 bra all_rows;\n@%p2 bra more;\nld.global.u32 %r32, [%d20];\nsetp.eq.u32 %p3, %r32, %r31;\n@%p3 bra more;\nall_rows:\nsub.u32 %r27, %r35, %r30;\nsub.u32 %r28, %r27, 1;\n")
+    b.push(rows_of_group(NEAR))
     // Warp `w` marks the keys of row `w`.
     b.push("shl.b32 %r40, %r22, 4;\nadd.u32 %r40, %r40, %r25;\nmov.u32 %r41, 0;\n")
     for i in 0..MOST_KEYS / 4096 { b.push("st.shared.v4.u32 [%r40+${i * 4096}], {%r41, %r41, %r41, %r41};\n") }
@@ -630,7 +672,7 @@ fn keepf_program() -> str {
 /// Every program of the attention block, as one PTX text.
 pub fn program() -> str {
     let products = "${blood_serve.ptx_split.programs("attn_in", EMBED, false)}${blood_serve.ptx_split.programs("attn_back", HEADS * HEAD, false)}"
-    "$products${post_program()}${pool_program()}${iscore_program()}${sel_program()}${heads_program(1, 8)}${heads_program(4, 4)}${rows_program()}${keepf_program()}"
+    "$products${post_program()}${pool_program()}${iscore_program()}${iscores_program()}${sel_program()}${heads_program(1, 8)}${heads_program(4, 4)}${rows_program()}${keepf_program()}"
 }
 
 /// The rope table: 64 floats a position, pair `j` at `[pos * 64 + j * 2]` and `+ 1`, the cos and
@@ -812,6 +854,8 @@ fn cached(at: u64, stride: u64, slot_stride: u64, seqs: u64, poss: u64, len: u64
 pub fn launch(w: Weights, rope: u64, s: Scratch, k_at: u64, v_at: u64, raw_at: u64, pooled_at: u64,
     slot_stride: u64, seqs_at: u64, poss_at: u64, len: u64, maxp: u64,
     x_at: u64, out_at: u64, tokens: u64, mode: u64, near: bool) needs { blood_serve.gpu.Accelerator } fails { Error } {
+    // The bitmaps of the selection and of `attn_rows` have a place for so many.
+    if maxp * POOL > MOST_KEYS { fail bad("a sequence can have $MOST_KEYS tokens, not ${maxp * POOL}") }
     project_q(w, s, x_at, tokens)?
     project_k(w, s, x_at, tokens)?
     project_v(w, v_at, slot_stride, seqs_at, poss_at, len, x_at, tokens, mode)?
@@ -819,7 +863,11 @@ pub fn launch(w: Weights, rope: u64, s: Scratch, k_at: u64, v_at: u64, raw_at: u
     project_raw(w, raw_at, slot_stride, seqs_at, poss_at, len, x_at, tokens, mode)?
     go("attn_post", tokens * 22, [s.qfull, s.ktmp, s.iqraw, s.qn, s.iqbuf, k_at, w.q_norm, w.k_norm, w.iq_norm, rope, len, tokens * 22, seqs_at, poss_at, slot_stride, mode])?
     go("attn_pool", tokens, [raw_at, pooled_at, w.ik_norm, rope, len, tokens, seqs_at, poss_at, slot_stride, slot_stride, mode])?
-    go("attn_iscore", tokens * maxp, [s.iqbuf, pooled_at, s.iscore, maxp, tokens, len, seqs_at, poss_at, slot_stride, mode])?
+    if near {
+        blood_serve.gpu.Accelerator.start("attn_iscores", ((maxp + 255) / 256, tokens), (256, 1), [s.iqbuf, pooled_at, s.iscore, maxp, poss_at, seqs_at, slot_stride, mode, len]) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
+    } else {
+        go("attn_iscore", tokens * maxp, [s.iqbuf, pooled_at, s.iscore, maxp, tokens, len, seqs_at, poss_at, slot_stride, mode])?
+    }
     blood_serve.gpu.Accelerator.start("attn_sel", (tokens, 1), (256, 1), [s.iscore, s.selbuf, s.kept, s.counts, len, tokens, poss_at, mode, maxp]) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
     if near {
         blood_serve.gpu.Accelerator.start("attn_rows", (KV_HEADS, tokens), (256, 1), [s.qn, k_at, v_at, s.kept, s.counts, seqs_at, slot_stride, mode, s.qfull, s.att]) catch { blood_serve.gpu.GpuError { why } => fail bad("$why") }
