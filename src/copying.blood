@@ -191,7 +191,7 @@ pub fn took(mut c: Copier, tried: u64, new: [u32]) {
         c.from = c.steps[i].from
         c.done = before + c.steps[i].tokens
     }
-    let reach = if right == tried { c.reach * GROWTH } else { (c.reach + 2 * right) / 2 }
+    let reach = if right == tried { c.reach * GROWTH } else { REACH }
     c.reach = if reach < REACH { REACH } else if reach > 4096 { 4096 } else { reach }
     c.misses = if right > 0 { 0 } else { c.misses + 1 }
     if c.misses == MISSES { c.from = 0; c.misses = 0 }
