@@ -121,11 +121,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
             let flash = if args.len() > 6 { args[6] } else { "" }
             provide { blood_serve.cuda.Nvidia(cuda) } {
                 if args[0] == "serve" {
-                    // serve [--model DIR] [--drafter DIR] [--port N] [--users N] [--context N] [--rows N]
+                    // serve [--model DIR] [--drafter DIR] [--host ADDRESS] [--port N] [--users N] [--context N] [--rows N]
                     let port = option(args, "--port", 18200)
                     if port > 65535 { say("serve: port out of range\n"); return 1 }
                     provide { std.sys.Net.Live, std.sys.Poll.Live } {
-                        blood_serve.gpu_serve.serve(text_option(args, "--model", dir), port.to_u16(), option(args, "--users", 4), option(args, "--context", 8192), option(args, "--rows", 1024), text_option(args, "--drafter", ""))
+                        blood_serve.gpu_serve.serve(text_option(args, "--model", dir), text_option(args, "--host", "127.0.0.1"), port.to_u16(), option(args, "--users", 4), option(args, "--context", 8192), option(args, "--rows", 1024), text_option(args, "--drafter", ""))
                     }
                 } else if args[0] == "gpubench" {
                     // gpubench DIR USERS NEW_TOKENS CONTEXT [DRAFTS] [DRAFTER]

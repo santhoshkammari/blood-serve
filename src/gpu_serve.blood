@@ -63,11 +63,12 @@ fn work(mut eng: blood_serve.gpu_engine.Engine, files: blood_serve.st.Files, m: 
 
 /// Serves up to `slots` users at the same time, with `ctx` tokens each, until the process is stopped;
 /// more requests wait for a free slot. A pass has up to `rows` tokens. `flash` is the folder of the block
-/// drafter, or empty for the model's own draft layer.
-pub fn serve(dir: str, port: u16, slots: u64, ctx: u64, rows: u64, flash: str) -> u8
+/// drafter, or empty for the model's own draft layer. `host` is the address to listen on.
+pub fn serve(dir: str, host: str, port: u16, slots: u64, ctx: u64, rows: u64, flash: str) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks, std.sys.Clock, blood_serve.gpu.Accelerator } {
     let room = 2 * blood_serve.gpu_engine.DRAFTS + 1
     if slots == 0 || rows < CHUNK || rows / slots < 1 + blood_serve.gpu_engine.DRAFTS || ctx <= room + 1 { say("serve: bad --users, --context or --rows\n"); return 1 }
+    let .Some(at) = blood_serve.http.address(host) else { say("serve: --host must be an IPv4 address\n"); return 1 }
     let files = blood_serve.st.open(dir) catch { blood_serve.st.Err { why } => { say("serve: $why\n"); return 1 } }
     defer { files.close() }
     let tok = blood_serve.tokenizer.Tokenizer.load_dir(dir) catch { _ => { say("serve: cannot load the tokenizer in $dir\n"); return 1 } }
@@ -82,13 +83,13 @@ pub fn serve(dir: str, port: u16, slots: u64, ctx: u64, rows: u64, flash: str) -
         blood_serve.gpu_engine.keep_saves(mut eng, SAVES)?
         provide { blood_serve.engine.Jobs(std.sync.Mutex.new(Vec.new())), blood_serve.engine.CpuCodec(tok) } {
             provide { blood_serve.engine.GpuEngine(ctx - room) } {
-                let .Some(listener) = blood_serve.http.bind(port)? else { fail blood_serve.gpu.GpuError { why: "cannot listen" } }
+                let .Some(listener) = blood_serve.http.bind(at, port)? else { fail blood_serve.gpu.GpuError { why: "cannot listen" } }
                 let poll = std.sys.Poll.open()?
                 // The ids go on from the clock, so that a client never sees one twice after a restart.
                 let web = blood_serve.http.Server { conns: Map.new(), next_id: std.sys.Clock.now() / 1000000 }
                 let ready = Vec.with_capacity(std.sys.POLL_BATCH)
                 let _ = blood_serve.http.watch_token(mut poll, listener, blood_serve.http.LISTENER, std.sys.Interest.of(.Readable))
-                say("serving on http://127.0.0.1:$port for $slots users with $ctx tokens each, ${eng.peak / 1048576} MiB\n")
+                say("serving on http://$host:$port for $slots users with $ctx tokens each, ${eng.peak / 1048576} MiB\n")
                 while true {
                     let busy = blood_serve.engine.Desk.waits()
                     for id in owner { if id != NOBODY { busy = true } }

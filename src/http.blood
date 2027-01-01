@@ -693,10 +693,36 @@ pub fn run(listener: i32, mut poll: std.sys.Poller) -> std.sys.IoError needs { s
     }
 }
 
-/// Listens on `127.0.0.1:port` (port 0 picks an ephemeral one) and returns the raw listener
+/// The number of an IPv4 address such as `0.0.0.0` (every network of the machine), or none.
+pub fn address(host: str) -> Option<u32> {
+    if host == "localhost" { return .Some(LOOPBACK) }
+    let bits: u32 = 0
+    let part: u32 = 0
+    let digits: u64 = 0
+    let dots: u64 = 0
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c == 46 {
+            if digits == 0 || dots == 3 { return .None }
+            bits = bits * 256 + part
+            part = 0
+            digits = 0
+            dots = dots + 1
+        } else {
+            if c < 48 || c > 57 || digits == 3 { return .None }
+            part = part * 10 + (c - 48).to_u32()
+            digits = digits + 1
+            if part > 255 { return .None }
+        }
+    }
+    if digits == 0 || dots != 3 { return .None }
+    .Some(bits * 256 + part)
+}
+
+/// Listens on `port` of the address `host` (port 0 picks an ephemeral one) and returns the raw listener
 /// descriptor, or none when the bind or the non-blocking switch failed.
-pub fn bind(port: u16) -> Option<i32> needs { std.sys.Net } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), std.sys.ListenOptions {})?
+pub fn bind(host: u32, port: u16) -> Option<i32> needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host), port), std.sys.ListenOptions {})?
     let blocked: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
         .None
@@ -713,7 +739,7 @@ pub fn bind(port: u16) -> Option<i32> needs { std.sys.Net } fails { std.sys.IoEr
 
 /// Binds `127.0.0.1:port`, opens a poll queue and serves until waiting fails.
 pub fn serve(port: u16) needs { std.sys.Poll, std.sys.Net, blood_serve.engine.Engine, blood_serve.engine.Codec } fails { std.sys.IoError } {
-    let bound = bind(port)?
+    let bound = bind(LOOPBACK, port)?
     let .Some(raw) = bound else {
         fail std.sys.io(std.sys.IoKind.Invalid, "bind")
     }

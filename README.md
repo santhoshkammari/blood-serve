@@ -22,7 +22,8 @@
 git clone https://github.com/santhoshkammari/blood-serve && cd blood-serve
 blood build --release -o blood-serve
 ./blood-serve gputext /path/to/Qwen4-35B-A3B bench/edit.txt 1500 16 255            # the speed test
-./blood-serve serve --model /path/to/Qwen4-35B-A3B --users 1 --context 262144    # OpenAI API on 127.0.0.1
+./blood-serve serve --model /path/to/Qwen4-35B-A3B --users 1 --context 262144    # OpenAI API on 127.0.0.1:18200
+./blood-serve serve --model /path/to/Qwen4-35B-A3B --host 0.0.0.0 --port 8000     # the same for your whole network, as with vLLM; it has no password
 ```
 
 **Faster new text:** download the [DFlash 2 drafter](https://huggingface.co/dari-ai/Qwen4-35B-A3B-DFlash2-Agent) by dari-ai (Apache-2.0) and add `--drafter /path/to/Qwen4-35B-A3B-DFlash2-Agent` to `serve`. It proposes up to 7 tokens at a time and the model checks them.
